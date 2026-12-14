@@ -1,11 +1,11 @@
 # CPU-Only Headless Roblox Runtime Plan
 
-Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `libjnivm`, strict `cordial`/`host`/`stub` symbol routing, multi-instance isolation) with **Mocktail's** graphics/windowing flexibility (SDL3 offscreen/windowed, Vulkan + OpenGL ES). Built for cheap, GPU-less Linux VPSs.
+Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `libjnivm`, strict `cordial`/`host`/`stub` symbol routing, multi-instance isolation) with **Mocktail's** offscreen Vulkan + OpenGL ES patterns. Built for cheap, GPU-less Linux VPSs.
 
 ## Core Requirements
 
 - **Pure CPU:** No hardware GPU (`/dev/dri`) or nested KVM virtualization required.
-- **Headless by default, optional view:** Runs without a display server or audio daemon; renders or opens/streams a view only on demand.
+- **Headless by default, optional view:** Runs without a display server or audio daemon; enables full CPU frame rendering and browser streaming only on demand.
 - **Scalable:** One isolated Linux process per instance, managed by a single supervisor with separate state, cache, logs, and control sockets.
 - **Dual-arch (`x86_64` + `arm64`):** Native-on-native APK matching host CPU (`x86_64` APK on `x86_64`; `arm64-v8a` APK on `arm64`).
 
@@ -20,11 +20,10 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 2. **Worker Runtime (C/C++)**
    - Ported AOSP Bionic linker + `glibc` shim (`cordial` / `host` / `stub` symbol routing).
    - Fake-JNI (`libjnivm`) + virtual `GameActivity` keeping window focus and lifecycle alive when headless.
-   - Null `AAudio` / `OpenSL ES` sink by default (no PipeWire/PulseAudio needed on servers); optional PipeWire when interactive.
-   - **3-Mode Graphics Adapter:**
-     1. `minimal` (default headless): valid GLES 3.x / Vulkan context, tiny offscreen target or skipped draw/present work, throttled FPS (`2-5 FPS`), normal virtual `ViewportSize`.
-     2. `cpu-render`: Mesa `Lavapipe` (Vulkan) or `llvmpipe` / `SwiftShader` (GLES) offscreen for screenshots or frame streaming.
-     3. `window`: SDL3 / Wayland / X11 interactive window (CPU software driver or host GPU if available).
+   - Null `AAudio` / `OpenSL ES` sink (no PipeWire/PulseAudio daemon required).
+   - **CPU Offscreen Graphics Adapter (`Lavapipe` Vulkan / `llvmpipe` or `SwiftShader` GLES, 2 modes):**
+     1. `minimal` (default): valid offscreen context with tiny target or skipped draw/present work, throttled FPS (`2-5 FPS`), normal virtual `ViewportSize`.
+     2. `cpu-render` (on-demand): full offscreen CPU rendering + frame readback for screenshots or Phase 4 browser streaming.
 
 ## Host Baseline
 
