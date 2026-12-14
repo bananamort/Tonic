@@ -33,12 +33,12 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 ## CI & Testing (Public Repo)
 
 - **Runners:** GitHub Actions free CPU-only Linux runners (`ubuntu-24.04` for `x86_64`; `ubuntu-24.04-arm` for `arm64` in Phase 5), running inside the Ubuntu 24.04 container.
-- **PR CI (offline):** Build, unit tests, linker/JNI/`GameActivity`/Mesa/null-audio smoke tests, and local mock-server tests. Never commit APKs, tokens, or secrets; never upload session state as public artifacts or expose secrets to `pull_request` / `pull_request_target`.
+- **PR CI (offline):** Build, `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, native Clang tests, Mesa CPU driver checks, and time-boxed `cargo-fuzz` / Clang `libFuzzer` runs inside the Ubuntu 24.04 container—no local macOS testing required. Never commit APKs, tokens, or secrets; never upload session state as public artifacts or expose secrets to `pull_request` / `pull_request_target`.
 - **Live-join tests (manual `workflow_dispatch`):** Test with a pre-authenticated **cookie first** (masked GitHub Secret). If datacenter IP blocking occurs, route outbound TCP + UDP test traffic through a **paid residential proxy** (SOCKS5 UDP or WireGuard).
 
 ## Build Phases
 
-- **Phase 0 — Baseline & Container:** Fork base repo, build a GPU-less/display-less Ubuntu 24.04 test container, and wire GitHub Actions CI (`ubuntu-24.04`).
+- **Phase 0 — Baseline & Container:** Scaffold workspace + licenses, build a GPU-less/display-less Ubuntu 24.04 test container, and wire GitHub Actions CI + fuzzing (`ubuntu-24.04`).
 - **Phase 1 — Single `x86_64` Headless Boot:** Add null audio sink, virtual `GameActivity` focus, and offscreen `Lavapipe` / `llvmpipe` / `SwiftShader` graphics; verify joining and staying past the kick window via manual `workflow_dispatch` using cookie auth first (falling back to a paid residential proxy if IP-blocked).
 - **Phase 2 — Cheap-VPS CPU Tuning:** Add low-detail `fflags.json` preset, configurable frame pacing, and internal downscaling / draw-skipping; measure vCPU % and RSS per instance.
 - **Phase 3 — Multi-Instance Orchestrator:** Add Rust supervisor, isolated per-instance dirs, Unix control sockets, restart policies, and per-instance proxy support; verify `N` concurrent instances without collisions.

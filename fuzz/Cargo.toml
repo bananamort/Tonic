@@ -1,0 +1,40 @@
+[package]
+name = "tonic-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tonic-core = { path = "../crates/tonic-core" }
+
+[[bin]]
+name = "fuzz_deeplink"
+path = "fuzz_targets/fuzz_deeplink.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cookies"
+path = "fuzz_targets/fuzz_cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fflags"
+path = "fuzz_targets/fuzz_fflags.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ipc"
+path = "fuzz_targets/fuzz_ipc.rs"
+test = false
+doc = false
+bench = false
