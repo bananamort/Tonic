@@ -77,6 +77,8 @@ jobs:
             --user "$(id -u):$(id -g)" \
             -e HOME=/tmp \
             -e CARGO_HOME=/cargo-home \
+            -e DISPLAY= \
+            -e WAYLAND_DISPLAY= \
             -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
@@ -87,7 +89,7 @@ jobs:
                 -DCMAKE_CXX_COMPILER=clang++ \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DTONIC_BUILD_NATIVE_TESTS=ON
-              cmake --build /tmp/build-native --target tonic_native_test
+              cmake --build /tmp/build-native --target tonic_native_test tonic_headless_test
               ctest --test-dir /tmp/build-native --output-on-failure
             '
 

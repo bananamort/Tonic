@@ -2,6 +2,10 @@
 // libjnivm, and ELF probe shims.
 #![allow(unsafe_code)]
 
+pub mod audio_null;
+pub mod game_activity;
+pub mod headless;
+
 use std::ffi::c_void;
 use std::sync::{Mutex, Once};
 
