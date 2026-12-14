@@ -137,9 +137,7 @@ pub fn configure(
     virtual_height: i32,
 ) -> Result<(), String> {
     // SAFETY: configure only receives integers and touches no caller-owned memory.
-    let rc = unsafe {
-        tonic_headless_egl_configure(mode.as_i32(), virtual_width, virtual_height)
-    };
+    let rc = unsafe { tonic_headless_egl_configure(mode.as_i32(), virtual_width, virtual_height) };
     if rc == 0 {
         Ok(())
     } else {
@@ -179,12 +177,7 @@ fn cleanup_display(display: *mut c_void, surface: *mut c_void, context: *mut c_v
     // SAFETY: each non-null handle was created by the EGL shim for this display
     // and is released in dependency order (current context, then objects).
     unsafe {
-        eglMakeCurrent(
-            display,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        );
+        eglMakeCurrent(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
         if !context.is_null() {
             eglDestroyContext(display, context);
         }
@@ -291,20 +284,16 @@ impl HeadlessEgl {
         if surface.is_null() {
             let err = egl_error_code();
             cleanup_display(display, ptr::null_mut(), ptr::null_mut());
-            return Err(format!("eglCreateWindowSurface failed (EGL error {err:#x})"));
+            return Err(format!(
+                "eglCreateWindowSurface failed (EGL error {err:#x})"
+            ));
         }
 
         let context_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
         // SAFETY: display/config are valid, share_context is EGL_NO_CONTEXT, and
         // the attribute list is NUL-terminated.
-        let context = unsafe {
-            eglCreateContext(
-                display,
-                config,
-                EGL_NO_CONTEXT,
-                context_attribs.as_ptr(),
-            )
-        };
+        let context =
+            unsafe { eglCreateContext(display, config, EGL_NO_CONTEXT, context_attribs.as_ptr()) };
         if context.is_null() {
             let err = egl_error_code();
             cleanup_display(display, surface, ptr::null_mut());
@@ -345,8 +334,7 @@ impl HeadlessEgl {
         // SAFETY: `proc` was resolved from host libGLESv2 as glGetString, whose
         // GLES3 signature is `const GLubyte *glGetString(GLenum name)`.
         let raw = unsafe {
-            let get_string: unsafe extern "C" fn(u32) -> *const u8 =
-                std::mem::transmute(proc);
+            let get_string: unsafe extern "C" fn(u32) -> *const u8 = std::mem::transmute(proc);
             get_string(name)
         };
         if raw.is_null() {

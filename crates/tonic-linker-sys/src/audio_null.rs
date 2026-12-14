@@ -38,10 +38,7 @@ extern "C" {
 
     fn AAudio_createStreamBuilder(builder: *mut *mut c_void) -> i32;
     fn AAudioStreamBuilder_delete(builder: *mut c_void) -> i32;
-    fn AAudioStreamBuilder_openStream(
-        builder: *mut c_void,
-        stream_out: *mut *mut c_void,
-    ) -> i32;
+    fn AAudioStreamBuilder_openStream(builder: *mut c_void, stream_out: *mut *mut c_void) -> i32;
     fn AAudioStreamBuilder_setDirection(builder: *mut c_void, direction: i32);
     fn AAudioStreamBuilder_setFormat(builder: *mut c_void, format: i32);
     fn AAudioStreamBuilder_setBufferCapacityInFrames(builder: *mut c_void, num_frames: i32);
@@ -138,7 +135,9 @@ pub fn backend_name() -> String {
         return String::new();
     }
     // SAFETY: non-null pointer is NUL-terminated by the C API contract.
-    unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn aaudio_streams_opened() -> u64 {
@@ -316,12 +315,7 @@ impl AaudioStream {
         unsafe { AAudioStream_getXRunCount(self.raw) }
     }
 
-    pub fn read(
-        &mut self,
-        buffer: &mut [u8],
-        num_frames: i32,
-        timeout_nanoseconds: i64,
-    ) -> i32 {
+    pub fn read(&mut self, buffer: &mut [u8], num_frames: i32, timeout_nanoseconds: i64) -> i32 {
         // SAFETY: stream handle is live and `buffer` is valid for its full length.
         unsafe {
             AAudioStream_read(
@@ -345,8 +339,7 @@ impl AaudioStream {
         };
         let channels = usize::try_from(self.get_channel_count())
             .map_err(|_| "invalid channel count".to_string())?;
-        let frames = usize::try_from(num_frames)
-            .map_err(|_| "invalid frame count".to_string())?;
+        let frames = usize::try_from(num_frames).map_err(|_| "invalid frame count".to_string())?;
         let len = frames
             .checked_mul(channels)
             .and_then(|samples| samples.checked_mul(bytes_per_sample))
@@ -375,27 +368,17 @@ struct SlObjectVtable {
     realize: Option<unsafe extern "C" fn(*const *const SlObjectVtable, u32) -> u32>,
     resume: Option<unsafe extern "C" fn(*const *const SlObjectVtable, u32) -> u32>,
     get_state: Option<unsafe extern "C" fn(*const *const SlObjectVtable, *mut u32) -> u32>,
-    get_interface: Option<
-        unsafe extern "C" fn(
-            *const *const SlObjectVtable,
-            *mut c_void,
-            *mut c_void,
-        ) -> u32,
-    >,
-    register_callback: Option<
-        unsafe extern "C" fn(*const *const SlObjectVtable, *mut c_void, *mut c_void) -> u32,
-    >,
+    get_interface:
+        Option<unsafe extern "C" fn(*const *const SlObjectVtable, *mut c_void, *mut c_void) -> u32>,
+    register_callback:
+        Option<unsafe extern "C" fn(*const *const SlObjectVtable, *mut c_void, *mut c_void) -> u32>,
     abort_async_operation: Option<unsafe extern "C" fn(*const *const SlObjectVtable)>,
     destroy: Option<unsafe extern "C" fn(*const *const SlObjectVtable)>,
-    set_priority: Option<
-        unsafe extern "C" fn(*const *const SlObjectVtable, i32, u32) -> u32,
-    >,
-    get_priority: Option<
-        unsafe extern "C" fn(*const *const SlObjectVtable, *mut i32, *mut u32) -> u32,
-    >,
-    set_loss_of_control_interfaces: Option<
-        unsafe extern "C" fn(*const *const SlObjectVtable, i16, *mut c_void, u32) -> u32,
-    >,
+    set_priority: Option<unsafe extern "C" fn(*const *const SlObjectVtable, i32, u32) -> u32>,
+    get_priority:
+        Option<unsafe extern "C" fn(*const *const SlObjectVtable, *mut i32, *mut u32) -> u32>,
+    set_loss_of_control_interfaces:
+        Option<unsafe extern "C" fn(*const *const SlObjectVtable, i16, *mut c_void, u32) -> u32>,
 }
 
 #[allow(dead_code)]
@@ -666,12 +649,7 @@ extern "C" fn dummy_data_callback(
     0
 }
 
-extern "C" fn dummy_error_callback(
-    _stream: *mut c_void,
-    _user_data: *mut c_void,
-    _error: i32,
-) {
-}
+extern "C" fn dummy_error_callback(_stream: *mut c_void, _user_data: *mut c_void, _error: i32) {}
 
 fn run_aaudio_smoke() -> Result<AaudioSmokeReport, String> {
     let opened_before = aaudio_streams_opened();
@@ -707,9 +685,7 @@ fn run_aaudio_smoke() -> Result<AaudioSmokeReport, String> {
     if stream.get_state() != AAUDIO_STREAM_STATE_OPEN {
         return Err("AAudio output stream did not open in OPEN state".to_string());
     }
-    if stream.set_buffer_size_in_frames(512) != 512
-        || stream.get_buffer_size_in_frames() != 512
-    {
+    if stream.set_buffer_size_in_frames(512) != 512 || stream.get_buffer_size_in_frames() != 512 {
         return Err("AAudio setBufferSizeInFrames did not take effect".to_string());
     }
     if stream.request_start() != AAUDIO_OK
@@ -718,14 +694,10 @@ fn run_aaudio_smoke() -> Result<AaudioSmokeReport, String> {
     {
         return Err("AAudio requestStart did not enter STARTED state".to_string());
     }
-    if stream.request_pause() != AAUDIO_OK
-        || stream.get_state() != AAUDIO_STREAM_STATE_PAUSED
-    {
+    if stream.request_pause() != AAUDIO_OK || stream.get_state() != AAUDIO_STREAM_STATE_PAUSED {
         return Err("AAudio requestPause did not enter PAUSED state".to_string());
     }
-    if stream.request_stop() != AAUDIO_OK
-        || stream.get_state() != AAUDIO_STREAM_STATE_STOPPED
-    {
+    if stream.request_stop() != AAUDIO_OK || stream.get_state() != AAUDIO_STREAM_STATE_STOPPED {
         return Err("AAudio requestStop did not enter STOPPED state".to_string());
     }
     stream.close()?;
@@ -775,16 +747,8 @@ fn run_opensl_smoke() -> Result<OpenSlSmokeReport, String> {
     let mut raw_engine = ptr::null_mut();
     // SAFETY: raw_engine is a valid out pointer and zero options/interfaces may
     // be passed with null descriptor arrays.
-    let rc = unsafe {
-        slCreateEngine(
-            &mut raw_engine,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            ptr::null(),
-        )
-    };
+    let rc =
+        unsafe { slCreateEngine(&mut raw_engine, 0, ptr::null(), 0, ptr::null(), ptr::null()) };
     if rc != SL_RESULT_SUCCESS || raw_engine.is_null() {
         return Err(format!("slCreateEngine failed: {rc}"));
     }
@@ -821,8 +785,7 @@ fn run_opensl_smoke() -> Result<OpenSlSmokeReport, String> {
         output_mix: mix.raw,
     };
     let mut source = SlDataSource {
-        locator: (&mut src_locator as *mut SlDataLocatorAndroidSimpleBufferQueue)
-            .cast::<c_void>(),
+        locator: (&mut src_locator as *mut SlDataLocatorAndroidSimpleBufferQueue).cast::<c_void>(),
         format: (&mut format as *mut SlDataFormatPcm).cast::<c_void>(),
     };
     let mut sink = SlDataSource {

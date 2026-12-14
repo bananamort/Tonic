@@ -1,7 +1,7 @@
 //! Safe Rust wrapper around the virtual GameActivity / ANativeWindow bridge.
 
-pub use tonic_linker_sys::game_activity::LifecycleState;
 use tonic_linker_sys::game_activity as ffi;
+pub use tonic_linker_sys::game_activity::LifecycleState;
 
 pub const DEFAULT_WIDTH: i32 = 1280;
 pub const DEFAULT_HEIGHT: i32 = 720;
@@ -92,12 +92,7 @@ impl VirtualWindow {
         ffi::anative_window_release(self.handle);
     }
 
-    pub fn set_buffers_geometry(
-        &self,
-        width: i32,
-        height: i32,
-        format: i32,
-    ) -> Result<(), String> {
+    pub fn set_buffers_geometry(&self, width: i32, height: i32, format: i32) -> Result<(), String> {
         let rc = ffi::anative_window_set_buffers_geometry(self.handle, width, height, format);
         if rc == 0 {
             Ok(())

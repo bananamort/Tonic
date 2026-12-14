@@ -9,10 +9,12 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 #[test]
 fn minimal_egl_reports_virtual_viewport_and_skips_swaps() {
-    let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let graphics = HeadlessGraphics::start(GraphicsMode::Minimal)
-        .expect("minimal headless EGL must start");
+    let graphics =
+        HeadlessGraphics::start(GraphicsMode::Minimal).expect("minimal headless EGL must start");
     assert_eq!(graphics.mode(), GraphicsMode::Minimal);
     assert!(graphics::software_env_forced());
 
@@ -66,7 +68,9 @@ fn minimal_egl_reports_virtual_viewport_and_skips_swaps() {
 
 #[test]
 fn cpu_render_egl_clears_to_exact_rgba_bytes() {
-    let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let graphics = HeadlessGraphics::start(GraphicsMode::CpuRender)
         .expect("cpu-render headless EGL must start");
@@ -128,7 +132,9 @@ fn cpu_render_egl_clears_to_exact_rgba_bytes() {
 
 #[test]
 fn null_audio_shim_handles_aaudio_and_opensl() {
-    let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     assert!(audio::available());
     assert_eq!(audio::backend_name(), "null");
@@ -160,7 +166,9 @@ fn null_audio_shim_handles_aaudio_and_opensl() {
 
 #[test]
 fn virtual_game_activity_window_lifecycle() {
-    let _guard = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     window::reset_virtual_window();
     let initial = window::current_window_snapshot();
@@ -194,7 +202,10 @@ fn virtual_game_activity_window_lifecycle() {
     win.set_buffers_geometry(960, 540, FORMAT_RGBA_8888)
         .expect("set buffers geometry");
     let resized = win.snapshot();
-    assert_eq!((resized.width, resized.height, resized.format), (960, 540, 1));
+    assert_eq!(
+        (resized.width, resized.height, resized.format),
+        (960, 540, 1)
+    );
 
     win.pause().expect("pause");
     assert_eq!(win.snapshot().lifecycle, LifecycleState::Paused);

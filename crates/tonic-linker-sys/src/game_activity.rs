@@ -174,7 +174,9 @@ pub fn state_name() -> String {
         return "unknown".to_string();
     }
     // SAFETY: non-null pointer is NUL-terminated by the C API contract.
-    unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn has_focus() -> bool {
@@ -215,9 +217,7 @@ pub fn native_window() -> usize {
 pub fn anative_window_from_surface() -> usize {
     // SAFETY: null env/surface are ignored by the shim, which returns the
     // process-global virtual ANativeWindow pointer.
-    unsafe {
-        ANativeWindow_fromSurface(ptr::null_mut(), ptr::null_mut()) as usize
-    }
+    unsafe { ANativeWindow_fromSurface(ptr::null_mut(), ptr::null_mut()) as usize }
 }
 
 pub fn anative_window_acquire(handle: usize) {
@@ -258,9 +258,7 @@ pub fn anative_window_set_buffers_geometry(
 ) -> i32 {
     // SAFETY: `handle` is expected to be a virtual ANativeWindow token; the
     // shim validates null and updates atomic state without dereferencing memory.
-    unsafe {
-        ANativeWindow_setBuffersGeometry(handle as *mut c_void, width, height, format)
-    }
+    unsafe { ANativeWindow_setBuffersGeometry(handle as *mut c_void, width, height, format) }
 }
 
 pub fn anative_window_lock(handle: usize) -> i32 {
