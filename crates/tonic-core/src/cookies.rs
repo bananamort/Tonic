@@ -68,7 +68,10 @@ fn is_valid_cookie_name(name: &str) -> bool {
 }
 
 fn is_valid_cookie_value(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b';')
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| (0x21..0x7f).contains(&b) && b != b';')
 }
 
 #[cfg(test)]
