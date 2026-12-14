@@ -4,6 +4,7 @@ description = "Headless CPU-only runtime worker entrypoint and bootstrap checks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
