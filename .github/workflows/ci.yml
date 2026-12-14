@@ -36,7 +36,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run container checks, Rust tests, and native Clang tests
+      - name: Mesa CPU driver check (surfaceless EGL + Vulkan summary)
         run: |
           mkdir -p "${{ runner.temp }}/cargo-home"
           docker run --rm \
@@ -52,14 +52,36 @@ jobs:
             bash -euo pipefail -c '
               echo "=== Verify CPU-only / no /dev/dri ==="
               test ! -e /dev/dri
-              LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo -B
+              LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo -p surfaceless -B
               vulkaninfo --summary
+            '
 
-              echo "=== Rust formatting and lints ==="
+      - name: Rust formatting and lints (cargo fmt --check, clippy)
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-ci:latest \
+            bash -euo pipefail -c '
               cargo fmt --all -- --check
               cargo clippy --workspace --all-targets -- -D warnings
+            '
 
-              echo "=== Native C/C++ Clang build & CTest ==="
+      - name: Native C/C++ Clang build and CTest
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-ci:latest \
+            bash -euo pipefail -c '
               cmake -S native -B /tmp/build-native -G Ninja \
                 -DCMAKE_C_COMPILER=clang \
                 -DCMAKE_CXX_COMPILER=clang++ \
@@ -67,8 +89,21 @@ jobs:
                 -DTONIC_BUILD_NATIVE_TESTS=ON
               cmake --build /tmp/build-native --target tonic_native_test
               ctest --test-dir /tmp/build-native --output-on-failure
+            '
 
-              echo "=== Rust workspace tests & binary smoke ==="
+      - name: Rust workspace tests and tonic-runtime smoke
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -e DISPLAY= \
+            -e WAYLAND_DISPLAY= \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-ci:latest \
+            bash -euo pipefail -c '
               cargo test --workspace
               cargo run -p tonic-runtime
             '
