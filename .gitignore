@@ -1,0 +1,42 @@
+# Local upstream reference clones
+references/
+
+# Rust
+target/
+
+# C / C++ / CMake / Ninja builds
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.la
+*.lo
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Android APKs and extracted assets
+*.apk
+*.apks
+*.xapk
+*.aab
+*.dex
+
+# Runtime state, sockets, caches, logs, and credentials
+instances/
+cache/
+logs/
+*.log
+*.sock
+*.cookie
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
