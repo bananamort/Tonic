@@ -76,15 +76,23 @@ pub fn parse_and_validate(raw: &str) -> Result<BTreeMap<String, FlagValue>, Ffla
 /// Starter CPU-minimal preset for headless instances.
 pub fn low_detail_headless_preset(target_fps: u16) -> BTreeMap<String, FlagValue> {
     let mut map = BTreeMap::new();
-    map.insert("DFIntTaskSchedulerTargetFps".to_string(), FlagValue::Int(i64::from(target_fps)));
-    map.insert("FFlagDebugDisableTelemetryV2Stat".to_string(), FlagValue::Bool(true));
+    map.insert(
+        "DFIntTaskSchedulerTargetFps".to_string(),
+        FlagValue::Int(i64::from(target_fps)),
+    );
+    map.insert(
+        "FFlagDebugDisableTelemetryV2Stat".to_string(),
+        FlagValue::Bool(true),
+    );
     map
 }
 
 fn is_valid_flag_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 256
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 #[cfg(test)]
@@ -93,9 +101,12 @@ mod tests {
 
     #[test]
     fn parses_valid_fflags_and_rejects_nested_objects() {
-        let ok = parse_and_validate(r#"{"DFIntTaskSchedulerTargetFps": 4, "FFlagTest": true}"#)
-            .unwrap();
-        assert_eq!(ok.get("DFIntTaskSchedulerTargetFps"), Some(&FlagValue::Int(4)));
+        let ok =
+            parse_and_validate(r#"{"DFIntTaskSchedulerTargetFps": 4, "FFlagTest": true}"#).unwrap();
+        assert_eq!(
+            ok.get("DFIntTaskSchedulerTargetFps"),
+            Some(&FlagValue::Int(4))
+        );
 
         assert_eq!(
             parse_and_validate(r#"{"BadKey": {"nested": 1}}"#),
@@ -107,6 +118,9 @@ mod tests {
     #[test]
     fn builds_minimal_preset() {
         let preset = low_detail_headless_preset(3);
-        assert_eq!(preset.get("DFIntTaskSchedulerTargetFps"), Some(&FlagValue::Int(3)));
+        assert_eq!(
+            preset.get("DFIntTaskSchedulerTargetFps"),
+            Some(&FlagValue::Int(3))
+        );
     }
 }

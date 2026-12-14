@@ -68,7 +68,9 @@ fn build_start_url_from_query(query: &str) -> Result<String, DeeplinkError> {
         };
         let val = percent_decode(v)?;
         if k.eq_ignore_ascii_case("placeId") {
-            let parsed = val.parse::<u64>().map_err(|_| DeeplinkError::MissingPlaceId)?;
+            let parsed = val
+                .parse::<u64>()
+                .map_err(|_| DeeplinkError::MissingPlaceId)?;
             if parsed == 0 {
                 return Err(DeeplinkError::MissingPlaceId);
             }
@@ -101,7 +103,8 @@ fn build_start_url_from_query(query: &str) -> Result<String, DeeplinkError> {
 fn is_safe_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn percent_decode(input: &str) -> Result<String, DeeplinkError> {
@@ -146,19 +149,28 @@ mod tests {
     fn translates_desktop_launcher_link_and_drops_ticket() {
         let input = "roblox-player:1+launchmode:play+gameinfo:SECRET_TICKET+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestGame%26placeId%3D1818%26jobId%3Dabc-123";
         let out = translate(input).unwrap();
-        assert_eq!(out, "roblox://experiences/start?placeId=1818&gameInstanceId=abc-123");
+        assert_eq!(
+            out,
+            "roblox://experiences/start?placeId=1818&gameInstanceId=abc-123"
+        );
         assert!(!out.contains("SECRET_TICKET"));
     }
 
     #[test]
     fn normalizes_mobile_deeplink() {
         let out = translate("roblox://experiences/start?placeId=1818&linkCode=priv_42").unwrap();
-        assert_eq!(out, "roblox://experiences/start?placeId=1818&linkCode=priv_42");
+        assert_eq!(
+            out,
+            "roblox://experiences/start?placeId=1818&linkCode=priv_42"
+        );
     }
 
     #[test]
     fn rejects_control_chars_and_other_schemes() {
-        assert_eq!(translate("https://roblox.com"), Err(DeeplinkError::UnsupportedScheme));
+        assert_eq!(
+            translate("https://roblox.com"),
+            Err(DeeplinkError::UnsupportedScheme)
+        );
         assert_eq!(
             translate("roblox://experiences/start?placeId=1\n"),
             Err(DeeplinkError::InvalidCharacters)

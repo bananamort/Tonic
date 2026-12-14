@@ -15,9 +15,14 @@ pub enum GraphicsMode {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     Status,
-    Launch { place_id: u64, job_id: Option<String> },
+    Launch {
+        place_id: u64,
+        job_id: Option<String>,
+    },
     Leave,
-    SetMode { mode: GraphicsMode },
+    SetMode {
+        mode: GraphicsMode,
+    },
     Screenshot,
     Shutdown,
 }
@@ -77,7 +82,10 @@ mod tests {
 
     #[test]
     fn roundtrips_control_frame() {
-        let req = ControlRequest::Launch { place_id: 1818, job_id: Some("srv-1".to_string()) };
+        let req = ControlRequest::Launch {
+            place_id: 1818,
+            job_id: Some("srv-1".to_string()),
+        };
         let bytes = encode_frame(&req).unwrap();
         assert_eq!(decode_frame::<ControlRequest>(&bytes[..2]).unwrap(), None);
         let (decoded, consumed) = decode_frame::<ControlRequest>(&bytes).unwrap().unwrap();

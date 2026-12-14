@@ -5,7 +5,9 @@ pub fn host_of(url: &str) -> Option<String> {
         Some(idx) => &url[idx + 3..],
         None => url,
     };
-    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     let host_port = match authority.rfind('@') {
         Some(at) => &authority[at + 1..],
@@ -36,7 +38,10 @@ pub fn host_of(url: &str) -> Option<String> {
 /// `nativeSetMultipleCookies`.
 pub fn to_settable(netscape_records: &str) -> Vec<String> {
     let mut pairs = Vec::new();
-    for raw_line in netscape_records.split(['\n', '\r']).flat_map(|l| l.split("; ")) {
+    for raw_line in netscape_records
+        .split(['\n', '\r'])
+        .flat_map(|l| l.split("; "))
+    {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -57,7 +62,9 @@ pub fn to_settable(netscape_records: &str) -> Vec<String> {
 
 fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| b > 0x20 && b < 0x7f && b != b'=' && b != b';' && b != b',')
+        && name
+            .bytes()
+            .all(|b| b > 0x20 && b < 0x7f && b != b'=' && b != b';' && b != b',')
 }
 
 fn is_valid_cookie_value(value: &str) -> bool {

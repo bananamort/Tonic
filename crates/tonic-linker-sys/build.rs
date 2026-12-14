@@ -9,7 +9,10 @@ fn main() {
         .expect("workspace root");
     let native = root.join("native");
 
-    if !root.join("third_party/mcpelauncher-linker/bionic/linker/linker.cpp").exists() {
+    if !root
+        .join("third_party/mcpelauncher-linker/bionic/linker/linker.cpp")
+        .exists()
+    {
         panic!(
             "third_party/mcpelauncher-linker is not checked out.\n\
              Run: git submodule update --init --recursive"
@@ -22,7 +25,8 @@ fn main() {
         );
     }
 
-    let linker = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("mcpelauncher-linker");
+    let linker =
+        PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("mcpelauncher-linker");
     patched_overlay(
         &root.join("third_party/mcpelauncher-linker"),
         "bionic",
@@ -32,13 +36,18 @@ fn main() {
     );
 
     let host_wants_u128 = cfg!(target_arch = "aarch64")
-        && ["/usr/include/asm/sigcontext.h", "/usr/include/aarch64-linux-gnu/asm/sigcontext.h"]
-            .iter()
-            .any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("__u128")));
+        && [
+            "/usr/include/asm/sigcontext.h",
+            "/usr/include/aarch64-linux-gnu/asm/sigcontext.h",
+        ]
+        .iter()
+        .any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("__u128")));
 
     let mut config = cmake::Config::new(&native);
     if host_wants_u128 {
-        config.cflag("-D__u128=__uint128_t").cxxflag("-D__u128=__uint128_t");
+        config
+            .cflag("-D__u128=__uint128_t")
+            .cxxflag("-D__u128=__uint128_t");
     }
 
     let dst = config
@@ -49,7 +58,11 @@ fn main() {
         .define("TONIC_BUILD_NATIVE_TESTS", "OFF")
         .define(
             "TONIC_JNI_TRACE",
-            if std::env::var_os("TONIC_JNI_TRACE").is_some() { "ON" } else { "OFF" },
+            if std::env::var_os("TONIC_JNI_TRACE").is_some() {
+                "ON"
+            } else {
+                "OFF"
+            },
         )
         .build();
 
