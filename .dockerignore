@@ -1,0 +1,13 @@
+.git/
+references/
+target/
+build/
+instances/
+cache/
+logs/
+*.apk
+*.apks
+*.xapk
+*.cookie
+.env
+.env.*

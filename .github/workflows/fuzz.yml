@@ -1,0 +1,73 @@
+name: fuzz
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Max fuzz duration per target (seconds)"
+        required: false
+        default: "60"
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.duration_seconds || '15' }}
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Ubuntu 24.04 GPU-less CI container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tonic-ci:latest
+          cache-from: type=gha,scope=tonic-fuzz
+          cache-to: type=gha,scope=tonic-fuzz,mode=max
+
+      - name: Cache Cargo registry and fuzz target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.toml', 'crates/tonic-core/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+
+      - name: Run cargo-fuzz and C++ libFuzzer inside Ubuntu 24.04 container
+        run: |
+          mkdir -p "${{ runner.temp }}/cargo-home"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -e FUZZ_SECONDS="${{ env.FUZZ_SECONDS }}" \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-ci:latest \
+            bash -euo pipefail -c '
+              echo "=== C++ libFuzzer: fuzz_elf_hdr ==="
+              clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+                -fsanitize=fuzzer,address,undefined \
+                native/elf_probe.cpp native/fuzz/fuzz_elf_hdr.cpp \
+                -o /tmp/fuzz_elf_hdr
+              /tmp/fuzz_elf_hdr -max_total_time="$FUZZ_SECONDS" -max_len=4096
+
+              for target in fuzz_deeplink fuzz_cookies fuzz_fflags fuzz_ipc; do
+                echo "=== cargo-fuzz: $target ==="
+                cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -max_len=4096
+              done
+            '

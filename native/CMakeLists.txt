@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.16)
+project(tonic_native LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# AOSP bionic uses C11 _Atomic inside C++ headers, which requires Clang.
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  message(FATAL_ERROR
+    "native/ requires Clang (found ${CMAKE_CXX_COMPILER_ID}). "
+    "AOSP bionic does not build with GCC.")
+endif()
+
+if(NOT TONIC_LINKER_DIR)
+  set(TONIC_LINKER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mcpelauncher-linker)
+endif()
+
+add_subdirectory(${TONIC_LINKER_DIR}
+                 ${CMAKE_CURRENT_BINARY_DIR}/mcpelauncher-linker)
+
+# Override upstream PATH_MAX=256 so fortified glibc realpath/readlink calls on
+# host paths do not abort on stack buffer checks.
+get_target_property(_linker_defs linker COMPILE_DEFINITIONS)
+list(REMOVE_ITEM _linker_defs "PATH_MAX=256")
+list(APPEND _linker_defs "PATH_MAX=4096")
+set_target_properties(linker PROPERTIES COMPILE_DEFINITIONS "${_linker_defs}")
+
+add_library(tonic_linker_shim STATIC shim.cpp)
+target_link_libraries(tonic_linker_shim PUBLIC linker)
+target_compile_options(tonic_linker_shim PRIVATE -Wall -Wextra)
+
+add_library(tonic_elf_probe STATIC elf_probe.cpp)
+target_compile_options(tonic_elf_probe PRIVATE -Wall -Wextra)
+
+set(JNIVM_ENABLE_DEBUG ON CACHE BOOL "" FORCE)
+option(TONIC_JNI_TRACE "Log every JNI call libjnivm handles (very slow)" OFF)
+set(JNIVM_ENABLE_TRACE ${TONIC_JNI_TRACE} CACHE BOOL "" FORCE)
+set(JNIVM_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(JNIVM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+add_library(logger STATIC jnivm_logger/log.cpp)
+target_include_directories(logger PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/jnivm_logger)
+target_compile_options(logger PRIVATE -Wall -Wextra)
+
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
+                 ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
+
+add_library(tonic_jni_shim STATIC jni_shim.cpp)
+target_link_libraries(tonic_jni_shim PUBLIC jnivm logger)
+target_compile_options(tonic_jni_shim PRIVATE -Wall -Wextra)
+
+install(TARGETS tonic_linker_shim tonic_jni_shim tonic_elf_probe jnivm logger linker
+        ARCHIVE DESTINATION lib)
+
+option(TONIC_BUILD_NATIVE_TESTS "Build and run native C++ smoke tests" OFF)
+if(TONIC_BUILD_NATIVE_TESTS)
+  enable_testing()
+  add_executable(tonic_native_test test_native.cpp)
+  target_link_libraries(tonic_native_test PRIVATE
+    tonic_linker_shim
+    tonic_jni_shim
+    tonic_elf_probe
+    z
+    dl
+    pthread)
+  target_compile_options(tonic_native_test PRIVATE -Wall -Wextra -UNDEBUG)
+  add_test(NAME tonic_native_test COMMAND tonic_native_test)
+endif()

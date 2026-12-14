@@ -1,0 +1,13 @@
+[package]
+name = "tonic-runtime"
+description = "Headless CPU-only runtime worker entrypoint and bootstrap checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tonic-core = { path = "../tonic-core" }
+tonic-linker-sys = { path = "../tonic-linker-sys" }

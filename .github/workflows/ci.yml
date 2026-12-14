@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-cpu-container:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Ubuntu 24.04 GPU-less CI container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tonic-ci:latest
+          cache-from: type=gha,scope=tonic-ci
+          cache-to: type=gha,scope=tonic-ci,mode=max
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run container checks, Rust tests, and native Clang tests
+        run: |
+          mkdir -p "${{ runner.temp }}/cargo-home"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -e DISPLAY= \
+            -e WAYLAND_DISPLAY= \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-ci:latest \
+            bash -euo pipefail -c '
+              echo "=== Verify CPU-only / no /dev/dri ==="
+              test ! -e /dev/dri
+              LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo | head -n 30
+              vulkaninfo --summary
+
+              echo "=== Rust formatting and lints ==="
+              cargo fmt --all -- --check
+              cargo clippy --workspace --all-targets -- -D warnings
+
+              echo "=== Native C/C++ Clang build & CTest ==="
+              cmake -S native -B /tmp/build-native -G Ninja \
+                -DCMAKE_C_COMPILER=clang \
+                -DCMAKE_CXX_COMPILER=clang++ \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DTONIC_BUILD_NATIVE_TESTS=ON
+              cmake --build /tmp/build-native --target tonic_native_test
+              ctest --test-dir /tmp/build-native --output-on-failure
+
+              echo "=== Rust workspace tests & binary smoke ==="
+              cargo test --workspace
+              cargo run -p tonic-runtime
+            '

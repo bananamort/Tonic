@@ -1,0 +1,9 @@
+#![forbid(unsafe_code)]
+
+fn main() {
+    if let Err(err) = tonic_runtime::bootstrap_smoke() {
+        eprintln!("tonic-runtime bootstrap failed: {err}");
+        std::process::exit(1);
+    }
+    println!("tonic-runtime: phase-0 baseline ok");
+}

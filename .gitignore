@@ -3,6 +3,8 @@ references/
 
 # Rust
 target/
+fuzz/artifacts/
+fuzz/corpus/
 
 # C / C++ / CMake / Ninja builds
 build/
