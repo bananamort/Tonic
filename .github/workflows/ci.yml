@@ -68,7 +68,7 @@ jobs:
             tonic-ci:latest \
             bash -euo pipefail -c '
               cargo fmt --all -- --check
-              cargo clippy --workspace --all-targets -- -D warnings
+              cargo clippy --workspace --all-targets --locked -- -D warnings
             '
 
       - name: Native C/C++ Clang build and CTest
@@ -104,6 +104,6 @@ jobs:
             -w /work \
             tonic-ci:latest \
             bash -euo pipefail -c '
-              cargo test --workspace
-              cargo run -p tonic-runtime
+              cargo test --workspace --locked
+              cargo run -p tonic-runtime --locked
             '
