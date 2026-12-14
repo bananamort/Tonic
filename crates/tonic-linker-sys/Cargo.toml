@@ -4,6 +4,7 @@ description = "FFI bridge to the ported AOSP bionic linker, libjnivm, and ELF pr
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 links = "tonic_linker_shim"
 
 [lints]
