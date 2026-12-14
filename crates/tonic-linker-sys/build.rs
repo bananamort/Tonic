@@ -44,6 +44,7 @@ fn main() {
         .any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("__u128")));
 
     let mut config = cmake::Config::new(&native);
+    config.generator("Ninja");
     if host_wants_u128 {
         config
             .cflag("-D__u128=__uint128_t")
