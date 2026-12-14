@@ -8,14 +8,17 @@ It incorporates or adapts work from the components below, each under its own com
 ## Cordial — GPL-3.0-or-later
 
 Upstream architecture, linker/JNI shim design, and `patches/` overlay workflow derived from
-[luohoa97/cordial](https://github.com/luohoa97/cordial).
+[luohoa97/cordial](https://github.com/luohoa97/cordial). AAudio/OpenSL ES ABI boundaries,
+GameActivity lifecycle/focus sequencing, and the pure-CPU EGL/GLES3 adapter in `native/` are
+informed by Cordial's native runtime (same GPL-3.0-or-later license).
 
 ---
 
 ## Mocktail — Apache-2.0
 
 Offscreen Vulkan / OpenGL ES headless patterns informed by
-[komaruworld/mocktail](https://github.com/komaruworld/mocktail).
+[komaruworld/mocktail](https://github.com/komaruworld/mocktail), including the EGL bridge and
+window-surface interception approach used by `native/egl_headless.cpp`.
 
 ---
 
@@ -34,10 +37,10 @@ Full license text: `third_party/mcpelauncher-linker/LICENSE`.
 
 ---
 
-## Android Open Source Project (bionic / core) — Apache-2.0 and BSD
+## Android Open Source Project (bionic / core / AAudio) — Apache-2.0 and BSD
 
 Bionic linker and Android core headers carried inside `third_party/mcpelauncher-linker/`.
-The Apache-2.0 `NOTICE` is preserved at `third_party/mcpelauncher-linker/core/NOTICE`, and BSD notices are preserved in the individual source files.
+The Apache-2.0 `NOTICE` is preserved at `third_party/mcpelauncher-linker/core/NOTICE`, and BSD notices are preserved in the individual source files. The AAudio and OpenSL ES ABI values and prototypes in `native/audio_null.h` are transcribed from AOSP/Khronos public headers (Apache-2.0, android.googlesource.com).
 
 ```text
 Android Code

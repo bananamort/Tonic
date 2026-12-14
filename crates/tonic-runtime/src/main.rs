@@ -6,4 +6,5 @@ fn main() {
         std::process::exit(1);
     }
     println!("tonic-runtime: phase-0 baseline ok");
+    println!("tonic-runtime: phase-1a headless baseline ok");
 }

@@ -1,0 +1,958 @@
+// Pure-CPU headless EGL/GLES3 adapter for Tonic.
+//
+// The guest engine resolves eglGetDisplay / eglCreateWindowSurface through
+// Tonic's symbol table. This shim routes those calls onto Mesa's surfaceless
+// EGL platform so llvmpipe renders offscreen with no X11, Wayland, GPU
+// device, or Vulkan loader. Host libEGL/libGLESv2 are loaded with dlopen and
+// dlsym so nothing links a display server or Vulkan client at build time.
+
+#include "egl_headless.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using EGLBoolean = uint32_t;
+using EGLDisplay = void*;
+using EGLConfig = void*;
+using EGLSurface = void*;
+using EGLContext = void*;
+using EGLint = int32_t;
+using EGLenum = uint32_t;
+using EGLNativeDisplayType = void*;
+using EGLNativeWindowType = void*;
+
+constexpr EGLBoolean kEglFalse = 0;
+constexpr EGLBoolean kEglTrue = 1;
+constexpr EGLint kEglNotInitialized = 0x3001;
+constexpr EGLint kEglNone = 0x3038;
+constexpr EGLint kEglSurfaceType = 0x3033;
+constexpr EGLint kEglWindowBit = 0x0004;
+constexpr EGLint kEglPbufferBit = 0x0001;
+constexpr EGLint kEglWidth = 0x3057;
+constexpr EGLint kEglHeight = 0x3056;
+constexpr EGLenum kEglPlatformSurfacelessMesa = 0x31DD;
+
+constexpr uint32_t kGlRgba = 0x1908;
+constexpr uint32_t kGlUnsignedByte = 0x1401;
+constexpr uint32_t kGlPackAlignment = 0x0D05;
+constexpr uint32_t kGlFramebuffer = 0x8D40;
+
+constexpr int kMinimalTargetSize = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
+
+using PFN_eglGetPlatformDisplay = void* (*)(EGLenum, void*, const void*);
+using PFN_eglInitialize = EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*);
+using PFN_eglTerminate = EGLBoolean (*)(EGLDisplay);
+using PFN_eglChooseConfig = EGLBoolean (*)(EGLDisplay, const EGLint*, EGLConfig*,
+                                           EGLint, EGLint*);
+using PFN_eglGetConfigAttrib = EGLBoolean (*)(EGLDisplay, EGLConfig, EGLint, EGLint*);
+using PFN_eglGetConfigs = EGLBoolean (*)(EGLDisplay, EGLConfig*, EGLint, EGLint*);
+using PFN_eglCreateContext = EGLContext (*)(EGLDisplay, EGLConfig, EGLContext,
+                                            const EGLint*);
+using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
+using PFN_eglCreatePbufferSurface = EGLSurface (*)(EGLDisplay, EGLConfig,
+                                                   const EGLint*);
+using PFN_eglDestroySurface = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using PFN_eglMakeCurrent = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface,
+                                          EGLContext);
+using PFN_eglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using PFN_eglSwapInterval = EGLBoolean (*)(EGLDisplay, EGLint);
+using PFN_eglGetError = EGLint (*)();
+using PFN_eglQuerySurface = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*);
+using PFN_eglQueryString = const char* (*)(EGLDisplay, EGLint);
+using PFN_eglBindAPI = EGLBoolean (*)(EGLenum);
+using PFN_eglQueryAPI = EGLenum (*)();
+using PFN_eglGetCurrentContext = EGLContext (*)();
+using PFN_eglGetCurrentDisplay = EGLDisplay (*)();
+using PFN_eglGetCurrentSurface = EGLSurface (*)(EGLint);
+using PFN_eglGetProcAddress = void* (*)(const char*);
+using PFN_eglReleaseThread = EGLBoolean (*)();
+
+using PFN_glBindFramebuffer = void (*)(uint32_t, uint32_t);
+using PFN_glPixelStorei = void (*)(uint32_t, int32_t);
+using PFN_glFinish = void (*)();
+using PFN_glReadPixels = void (*)(int32_t, int32_t, int32_t, int32_t, uint32_t,
+                                  uint32_t, void*);
+using PFN_glGetError = uint32_t (*)();
+
+template <typename Fn>
+void* fn_to_void(Fn fn) {
+    static_assert(sizeof(Fn) == sizeof(void*), "function pointer size mismatch");
+    void* out = nullptr;
+    std::memcpy(&out, &fn, sizeof(out));
+    return out;
+}
+
+template <typename Fn>
+bool symbol_to_fn(void* sym, Fn& out) {
+    static_assert(sizeof(Fn) == sizeof(void*), "function pointer size mismatch");
+    std::memcpy(&out, &sym, sizeof(out));
+    return true;
+}
+
+template <typename Fn>
+bool load_symbol(void* handle, const char* name, Fn& out) {
+    ::dlerror();
+    void* sym = ::dlsym(handle, name);
+    if (sym == nullptr) {
+        return false;
+    }
+    return symbol_to_fn(sym, out);
+}
+
+struct HostApi {
+    bool loaded = false;
+    void* egl_handle = nullptr;
+    void* gles_handle = nullptr;
+
+    PFN_eglGetPlatformDisplay get_platform_display = nullptr;
+    PFN_eglInitialize initialize = nullptr;
+    PFN_eglTerminate terminate = nullptr;
+    PFN_eglChooseConfig choose_config = nullptr;
+    PFN_eglGetConfigAttrib get_config_attrib = nullptr;
+    PFN_eglGetConfigs get_configs = nullptr;
+    PFN_eglCreateContext create_context = nullptr;
+    PFN_eglDestroyContext destroy_context = nullptr;
+    PFN_eglCreatePbufferSurface create_pbuffer_surface = nullptr;
+    PFN_eglDestroySurface destroy_surface = nullptr;
+    PFN_eglMakeCurrent make_current = nullptr;
+    PFN_eglSwapBuffers swap_buffers = nullptr;
+    PFN_eglSwapInterval swap_interval = nullptr;
+    PFN_eglGetError get_error = nullptr;
+    PFN_eglQuerySurface query_surface = nullptr;
+    PFN_eglQueryString query_string = nullptr;
+    PFN_eglBindAPI bind_api = nullptr;
+    PFN_eglQueryAPI query_api = nullptr;
+    PFN_eglGetCurrentContext get_current_context = nullptr;
+    PFN_eglGetCurrentDisplay get_current_display = nullptr;
+    PFN_eglGetCurrentSurface get_current_surface = nullptr;
+    PFN_eglGetProcAddress get_proc_address = nullptr;
+    PFN_eglReleaseThread release_thread = nullptr;
+
+    PFN_glBindFramebuffer gl_bind_framebuffer = nullptr;
+    PFN_glPixelStorei gl_pixel_store_i = nullptr;
+    PFN_glFinish gl_finish = nullptr;
+    PFN_glReadPixels gl_read_pixels = nullptr;
+    PFN_glGetError gl_get_error = nullptr;
+};
+
+HostApi g_host;
+std::once_flag g_host_once;
+std::once_flag g_env_once;
+
+thread_local char g_last_error[256] = "";
+
+void set_error(const char* message) {
+    std::snprintf(g_last_error, sizeof(g_last_error), "%s",
+                  message != nullptr ? message : "");
+}
+
+void set_error_code(const char* prefix, int code) {
+    std::snprintf(g_last_error, sizeof(g_last_error), "%s (0x%x)", prefix,
+                  static_cast<unsigned>(code));
+}
+
+void enforce_environment() {
+    std::call_once(g_env_once, [] {
+        ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        ::unsetenv("DISPLAY");
+        ::unsetenv("WAYLAND_DISPLAY");
+        ::setenv("EGL_PLATFORM", "surfaceless", 1);
+    });
+}
+
+void load_host() {
+    enforce_environment();
+    g_host.egl_handle = ::dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (g_host.egl_handle == nullptr) {
+        const char* err = ::dlerror();
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "dlopen(libEGL.so.1) failed: %s",
+                      err != nullptr ? err : "unknown error");
+        set_error(msg);
+        return;
+    }
+    g_host.gles_handle = ::dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (g_host.gles_handle == nullptr) {
+        const char* err = ::dlerror();
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "dlopen(libGLESv2.so.2) failed: %s",
+                      err != nullptr ? err : "unknown error");
+        set_error(msg);
+        return;
+    }
+
+    bool ok = true;
+    auto require_egl = [&](const char* name, auto& out) {
+        if (!load_symbol(g_host.egl_handle, name, out)) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "missing host EGL symbol %s", name);
+            set_error(msg);
+            ok = false;
+            return false;
+        }
+        return true;
+    };
+
+    if (!load_symbol(g_host.egl_handle, "eglGetPlatformDisplay",
+                     g_host.get_platform_display) &&
+        !load_symbol(g_host.egl_handle, "eglGetPlatformDisplayEXT",
+                     g_host.get_platform_display)) {
+        set_error("missing host EGL symbol eglGetPlatformDisplay");
+        ok = false;
+    }
+    require_egl("eglInitialize", g_host.initialize);
+    require_egl("eglTerminate", g_host.terminate);
+    require_egl("eglChooseConfig", g_host.choose_config);
+    require_egl("eglGetConfigAttrib", g_host.get_config_attrib);
+    require_egl("eglCreateContext", g_host.create_context);
+    require_egl("eglDestroyContext", g_host.destroy_context);
+    require_egl("eglCreatePbufferSurface", g_host.create_pbuffer_surface);
+    require_egl("eglDestroySurface", g_host.destroy_surface);
+    require_egl("eglMakeCurrent", g_host.make_current);
+    require_egl("eglSwapBuffers", g_host.swap_buffers);
+    require_egl("eglGetError", g_host.get_error);
+    require_egl("eglQuerySurface", g_host.query_surface);
+    require_egl("eglBindAPI", g_host.bind_api);
+    require_egl("eglGetProcAddress", g_host.get_proc_address);
+
+    load_symbol(g_host.egl_handle, "eglGetConfigs", g_host.get_configs);
+    load_symbol(g_host.egl_handle, "eglSwapInterval", g_host.swap_interval);
+    load_symbol(g_host.egl_handle, "eglQueryString", g_host.query_string);
+    load_symbol(g_host.egl_handle, "eglQueryAPI", g_host.query_api);
+    load_symbol(g_host.egl_handle, "eglGetCurrentContext",
+                g_host.get_current_context);
+    load_symbol(g_host.egl_handle, "eglGetCurrentDisplay",
+                g_host.get_current_display);
+    load_symbol(g_host.egl_handle, "eglGetCurrentSurface",
+                g_host.get_current_surface);
+    load_symbol(g_host.egl_handle, "eglReleaseThread", g_host.release_thread);
+
+    if (!ok) {
+        return;
+    }
+
+    auto require_gl = [&](const char* name, auto& out) {
+        if (load_symbol(g_host.gles_handle, name, out)) {
+            return true;
+        }
+        if (g_host.get_proc_address != nullptr) {
+            void* sym = g_host.get_proc_address(name);
+            if (sym != nullptr) {
+                return symbol_to_fn(sym, out);
+            }
+        }
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "missing host GLES symbol %s", name);
+        set_error(msg);
+        ok = false;
+        return false;
+    };
+    require_gl("glBindFramebuffer", g_host.gl_bind_framebuffer);
+    require_gl("glPixelStorei", g_host.gl_pixel_store_i);
+    require_gl("glFinish", g_host.gl_finish);
+    require_gl("glReadPixels", g_host.gl_read_pixels);
+    require_gl("glGetError", g_host.gl_get_error);
+
+    if (ok) {
+        g_host.loaded = true;
+    }
+}
+
+bool ensure_host() {
+    enforce_environment();
+    std::call_once(g_host_once, load_host);
+    return g_host.loaded;
+}
+
+struct SurfaceRecord {
+    EGLSurface host_surface = nullptr;
+    int mode = TONIC_GRAPHICS_MODE_MINIMAL;
+    int target_width = 0;
+    int target_height = 0;
+    int virtual_width = 0;
+    int virtual_height = 0;
+    bool window_mapped = false;
+};
+
+std::mutex g_state_mutex;
+int g_mode = TONIC_GRAPHICS_MODE_MINIMAL;
+int g_virtual_width = TONIC_HEADLESS_DEFAULT_WIDTH;
+int g_virtual_height = TONIC_HEADLESS_DEFAULT_HEIGHT;
+uint64_t g_swap_requests = 0;
+uint64_t g_swaps_performed = 0;
+uint64_t g_swaps_skipped = 0;
+std::unordered_map<void*, SurfaceRecord*> g_surfaces;
+std::unordered_map<void*, SurfaceRecord*> g_host_surfaces;
+thread_local void* t_current_draw = nullptr;
+
+EGLSurface register_surface(EGLSurface host_surface, int mode, int target_width,
+                            int target_height, int virtual_width,
+                            int virtual_height, bool window_mapped) {
+    auto* rec = new (std::nothrow) SurfaceRecord();
+    if (rec == nullptr) {
+        set_error("out of memory creating headless surface record");
+        return nullptr;
+    }
+    rec->host_surface = host_surface;
+    rec->mode = mode;
+    rec->target_width = target_width;
+    rec->target_height = target_height;
+    rec->virtual_width = virtual_width;
+    rec->virtual_height = virtual_height;
+    rec->window_mapped = window_mapped;
+    void* handle = static_cast<void*>(rec);
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_surfaces[handle] = rec;
+        g_host_surfaces[host_surface] = rec;
+    }
+    return handle;
+}
+
+}  // namespace
+
+extern "C" {
+
+EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id);
+EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
+                                 const void* attrib_list);
+EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
+                                    const void* attrib_list);
+EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor);
+EGLBoolean eglTerminate(EGLDisplay display);
+EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
+                           EGLConfig* configs, EGLint config_size,
+                           EGLint* num_config);
+EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
+                              EGLint attribute, EGLint* value);
+EGLBoolean eglGetConfigs(EGLDisplay display, EGLConfig* configs,
+                         EGLint config_size, EGLint* num_config);
+EGLContext eglCreateContext(EGLDisplay display, EGLConfig config,
+                            EGLContext share_context,
+                            const EGLint* attrib_list);
+EGLBoolean eglDestroyContext(EGLDisplay display, EGLContext context);
+EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
+                                  EGLNativeWindowType win,
+                                  const EGLint* attrib_list);
+EGLSurface eglCreatePbufferSurface(EGLDisplay display, EGLConfig config,
+                                   const EGLint* attrib_list);
+EGLBoolean eglDestroySurface(EGLDisplay display, EGLSurface surface);
+EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw,
+                          EGLSurface read_surface, EGLContext context);
+EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+EGLBoolean eglSwapInterval(EGLDisplay display, EGLint interval);
+EGLint eglGetError(void);
+EGLBoolean eglQuerySurface(EGLDisplay display, EGLSurface surface,
+                           EGLint attribute, EGLint* value);
+const char* eglQueryString(EGLDisplay display, EGLint name);
+EGLBoolean eglBindAPI(EGLenum api);
+EGLenum eglQueryAPI(void);
+EGLContext eglGetCurrentContext(void);
+EGLDisplay eglGetCurrentDisplay(void);
+EGLSurface eglGetCurrentSurface(EGLint readdraw);
+void* eglGetProcAddress(const char* procname);
+EGLBoolean eglReleaseThread(void);
+
+}  // extern "C"
+
+namespace {
+
+struct ProcEntry {
+    const char* name;
+    void* address;
+};
+
+const ProcEntry kOurEglProcs[] = {
+    {"eglGetDisplay", fn_to_void(&eglGetDisplay)},
+    {"eglGetPlatformDisplay", fn_to_void(&eglGetPlatformDisplay)},
+    {"eglGetPlatformDisplayEXT", fn_to_void(&eglGetPlatformDisplayEXT)},
+    {"eglInitialize", fn_to_void(&eglInitialize)},
+    {"eglTerminate", fn_to_void(&eglTerminate)},
+    {"eglChooseConfig", fn_to_void(&eglChooseConfig)},
+    {"eglGetConfigAttrib", fn_to_void(&eglGetConfigAttrib)},
+    {"eglGetConfigs", fn_to_void(&eglGetConfigs)},
+    {"eglCreateContext", fn_to_void(&eglCreateContext)},
+    {"eglDestroyContext", fn_to_void(&eglDestroyContext)},
+    {"eglCreateWindowSurface", fn_to_void(&eglCreateWindowSurface)},
+    {"eglCreatePbufferSurface", fn_to_void(&eglCreatePbufferSurface)},
+    {"eglDestroySurface", fn_to_void(&eglDestroySurface)},
+    {"eglMakeCurrent", fn_to_void(&eglMakeCurrent)},
+    {"eglSwapBuffers", fn_to_void(&eglSwapBuffers)},
+    {"eglSwapInterval", fn_to_void(&eglSwapInterval)},
+    {"eglGetError", fn_to_void(&eglGetError)},
+    {"eglQuerySurface", fn_to_void(&eglQuerySurface)},
+    {"eglQueryString", fn_to_void(&eglQueryString)},
+    {"eglBindAPI", fn_to_void(&eglBindAPI)},
+    {"eglQueryAPI", fn_to_void(&eglQueryAPI)},
+    {"eglGetCurrentContext", fn_to_void(&eglGetCurrentContext)},
+    {"eglGetCurrentDisplay", fn_to_void(&eglGetCurrentDisplay)},
+    {"eglGetCurrentSurface", fn_to_void(&eglGetCurrentSurface)},
+    {"eglGetProcAddress", fn_to_void(&eglGetProcAddress)},
+    {"eglReleaseThread", fn_to_void(&eglReleaseThread)},
+};
+
+}  // namespace
+
+extern "C" {
+
+EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
+    (void)display_id;
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    EGLDisplay display = g_host.get_platform_display(
+        kEglPlatformSurfacelessMesa, nullptr, nullptr);
+    if (display == nullptr) {
+        set_error("eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA) returned null");
+    }
+    return display;
+}
+
+EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
+                                 const void* attrib_list) {
+    (void)platform;
+    (void)native_display;
+    (void)attrib_list;
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    return g_host.get_platform_display(kEglPlatformSurfacelessMesa, nullptr, nullptr);
+}
+
+EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
+                                    const void* attrib_list) {
+    return eglGetPlatformDisplay(platform, native_display, attrib_list);
+}
+
+EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    return g_host.initialize(display, major, minor);
+}
+
+EGLBoolean eglTerminate(EGLDisplay display) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    return g_host.terminate(display);
+}
+
+EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
+                           EGLConfig* configs, EGLint config_size,
+                           EGLint* num_config) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    std::vector<EGLint> rewritten;
+    bool has_surface_type = false;
+    if (attrib_list != nullptr) {
+        for (const EGLint* p = attrib_list; p[0] != kEglNone; p += 2) {
+            EGLint key = p[0];
+            EGLint value = p[1];
+            if (key == kEglSurfaceType) {
+                has_surface_type = true;
+                // Surfaceless configs only advertise pbuffer surfaces. Guests
+                // ask for EGL_WINDOW_BIT because Android has windows; our
+                // eglCreateWindowSurface maps that to a pbuffer.
+                value = kEglPbufferBit;
+            }
+            rewritten.push_back(key);
+            rewritten.push_back(value);
+        }
+    }
+    if (!has_surface_type) {
+        rewritten.push_back(kEglSurfaceType);
+        rewritten.push_back(kEglPbufferBit);
+    }
+    rewritten.push_back(kEglNone);
+    return g_host.choose_config(display, rewritten.data(), configs, config_size,
+                                num_config);
+}
+
+EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
+                              EGLint attribute, EGLint* value) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    EGLBoolean ok = g_host.get_config_attrib(display, config, attribute, value);
+    if (ok && attribute == kEglSurfaceType && value != nullptr) {
+        *value |= kEglWindowBit;
+    }
+    return ok;
+}
+
+EGLBoolean eglGetConfigs(EGLDisplay display, EGLConfig* configs,
+                         EGLint config_size, EGLint* num_config) {
+    if (!ensure_host() || g_host.get_configs == nullptr) {
+        return kEglFalse;
+    }
+    return g_host.get_configs(display, configs, config_size, num_config);
+}
+
+EGLContext eglCreateContext(EGLDisplay display, EGLConfig config,
+                            EGLContext share_context,
+                            const EGLint* attrib_list) {
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    return g_host.create_context(display, config, share_context, attrib_list);
+}
+
+EGLBoolean eglDestroyContext(EGLDisplay display, EGLContext context) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    return g_host.destroy_context(display, context);
+}
+
+EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
+                                  EGLNativeWindowType win,
+                                  const EGLint* attrib_list) {
+    (void)win;
+    (void)attrib_list;
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    int mode = TONIC_GRAPHICS_MODE_MINIMAL;
+    int virtual_width = TONIC_HEADLESS_DEFAULT_WIDTH;
+    int virtual_height = TONIC_HEADLESS_DEFAULT_HEIGHT;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        mode = g_mode;
+        virtual_width = g_virtual_width;
+        virtual_height = g_virtual_height;
+    }
+    const bool minimal = mode == TONIC_GRAPHICS_MODE_MINIMAL;
+    const int target_width = minimal ? kMinimalTargetSize : virtual_width;
+    const int target_height = minimal ? kMinimalTargetSize : virtual_height;
+    EGLint pbuffer_attribs[] = {
+        kEglWidth, target_width,
+        kEglHeight, target_height,
+        kEglNone,
+    };
+    EGLSurface host_surface =
+        g_host.create_pbuffer_surface(display, config, pbuffer_attribs);
+    if (host_surface == nullptr) {
+        return nullptr;
+    }
+    EGLSurface handle = register_surface(host_surface, mode, target_width,
+                                         target_height, virtual_width,
+                                         virtual_height, true);
+    if (handle == nullptr) {
+        g_host.destroy_surface(display, host_surface);
+    }
+    return handle;
+}
+
+EGLSurface eglCreatePbufferSurface(EGLDisplay display, EGLConfig config,
+                                   const EGLint* attrib_list) {
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    int mode = TONIC_GRAPHICS_MODE_MINIMAL;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        mode = g_mode;
+    }
+    int requested_width = 0;
+    int requested_height = 0;
+    if (attrib_list != nullptr) {
+        for (const EGLint* p = attrib_list; p[0] != kEglNone; p += 2) {
+            if (p[0] == kEglWidth) {
+                requested_width = p[1];
+            } else if (p[0] == kEglHeight) {
+                requested_height = p[1];
+            }
+        }
+    }
+    EGLSurface host_surface =
+        g_host.create_pbuffer_surface(display, config, attrib_list);
+    if (host_surface == nullptr) {
+        return nullptr;
+    }
+    EGLSurface handle = register_surface(host_surface, mode, requested_width,
+                                         requested_height, requested_width,
+                                         requested_height, false);
+    if (handle == nullptr) {
+        g_host.destroy_surface(display, host_surface);
+    }
+    return handle;
+}
+
+EGLBoolean eglDestroySurface(EGLDisplay display, EGLSurface surface) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    SurfaceRecord* rec = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_surfaces.find(surface);
+        if (it != g_surfaces.end()) {
+            rec = it->second;
+            g_surfaces.erase(it);
+            g_host_surfaces.erase(rec->host_surface);
+        }
+    }
+    if (rec == nullptr) {
+        return g_host.destroy_surface(display, surface);
+    }
+    if (t_current_draw == surface) {
+        t_current_draw = nullptr;
+    }
+    EGLBoolean ok = g_host.destroy_surface(display, rec->host_surface);
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_surfaces[surface] = rec;
+        g_host_surfaces[rec->host_surface] = rec;
+        return kEglFalse;
+    }
+    delete rec;
+    return kEglTrue;
+}
+
+EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw,
+                          EGLSurface read_surface, EGLContext context) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    EGLSurface host_draw = draw;
+    EGLSurface host_read = read_surface;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto draw_it = g_surfaces.find(draw);
+        if (draw_it != g_surfaces.end()) {
+            host_draw = draw_it->second->host_surface;
+        }
+        auto read_it = g_surfaces.find(read_surface);
+        if (read_it != g_surfaces.end()) {
+            host_read = read_it->second->host_surface;
+        }
+    }
+    EGLBoolean ok =
+        g_host.make_current(display, host_draw, host_read, context);
+    if (ok) {
+        t_current_draw = (draw == nullptr || context == nullptr) ? nullptr : draw;
+    }
+    return ok;
+}
+
+EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    EGLSurface host_surface = surface;
+    bool skip = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_surfaces.find(surface);
+        if (it != g_surfaces.end()) {
+            host_surface = it->second->host_surface;
+            skip = it->second->mode == TONIC_GRAPHICS_MODE_MINIMAL;
+        }
+        ++g_swap_requests;
+        if (skip) {
+            ++g_swaps_skipped;
+        }
+    }
+    if (skip) {
+        return kEglTrue;
+    }
+    EGLBoolean ok = g_host.swap_buffers(display, host_surface);
+    if (ok) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        ++g_swaps_performed;
+    }
+    return ok;
+}
+
+EGLBoolean eglSwapInterval(EGLDisplay display, EGLint interval) {
+    (void)interval;
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    if (g_host.swap_interval == nullptr) {
+        return kEglTrue;
+    }
+    return g_host.swap_interval(display, 0);
+}
+
+EGLint eglGetError(void) {
+    if (!ensure_host()) {
+        return kEglNotInitialized;
+    }
+    return g_host.get_error();
+}
+
+EGLBoolean eglQuerySurface(EGLDisplay display, EGLSurface surface,
+                           EGLint attribute, EGLint* value) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    bool window_mapped = false;
+    int virtual_width = 0;
+    int virtual_height = 0;
+    EGLSurface host_surface = surface;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_surfaces.find(surface);
+        if (it != g_surfaces.end()) {
+            window_mapped = it->second->window_mapped;
+            virtual_width = it->second->virtual_width;
+            virtual_height = it->second->virtual_height;
+            host_surface = it->second->host_surface;
+        }
+    }
+    if (window_mapped && attribute == kEglWidth) {
+        if (value == nullptr) {
+            return kEglFalse;
+        }
+        *value = virtual_width;
+        return kEglTrue;
+    }
+    if (window_mapped && attribute == kEglHeight) {
+        if (value == nullptr) {
+            return kEglFalse;
+        }
+        *value = virtual_height;
+        return kEglTrue;
+    }
+    return g_host.query_surface(display, host_surface, attribute, value);
+}
+
+const char* eglQueryString(EGLDisplay display, EGLint name) {
+    if (!ensure_host() || g_host.query_string == nullptr) {
+        return nullptr;
+    }
+    return g_host.query_string(display, name);
+}
+
+EGLBoolean eglBindAPI(EGLenum api) {
+    if (!ensure_host()) {
+        return kEglFalse;
+    }
+    return g_host.bind_api(api);
+}
+
+EGLenum eglQueryAPI(void) {
+    if (!ensure_host() || g_host.query_api == nullptr) {
+        return 0x30A0;  // EGL_OPENGL_ES_API
+    }
+    return g_host.query_api();
+}
+
+EGLContext eglGetCurrentContext(void) {
+    if (!ensure_host() || g_host.get_current_context == nullptr) {
+        return nullptr;
+    }
+    return g_host.get_current_context();
+}
+
+EGLDisplay eglGetCurrentDisplay(void) {
+    if (!ensure_host() || g_host.get_current_display == nullptr) {
+        return nullptr;
+    }
+    return g_host.get_current_display();
+}
+
+EGLSurface eglGetCurrentSurface(EGLint readdraw) {
+    if (!ensure_host() || g_host.get_current_surface == nullptr) {
+        return nullptr;
+    }
+    EGLSurface host_surface = g_host.get_current_surface(readdraw);
+    if (host_surface == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    auto it = g_host_surfaces.find(host_surface);
+    if (it == g_host_surfaces.end()) {
+        return host_surface;
+    }
+    return static_cast<void*>(it->second);
+}
+
+void* eglGetProcAddress(const char* procname) {
+    if (procname == nullptr) {
+        return nullptr;
+    }
+    for (const ProcEntry& entry : kOurEglProcs) {
+        if (std::strcmp(entry.name, procname) == 0) {
+            return entry.address;
+        }
+    }
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    if (g_host.get_proc_address != nullptr) {
+        void* addr = g_host.get_proc_address(procname);
+        if (addr != nullptr) {
+            return addr;
+        }
+    }
+    if (g_host.gles_handle != nullptr) {
+        ::dlerror();
+        void* addr = ::dlsym(g_host.gles_handle, procname);
+        if (addr != nullptr) {
+            return addr;
+        }
+    }
+    if (g_host.egl_handle != nullptr) {
+        ::dlerror();
+        return ::dlsym(g_host.egl_handle, procname);
+    }
+    return nullptr;
+}
+
+EGLBoolean eglReleaseThread(void) {
+    if (!ensure_host() || g_host.release_thread == nullptr) {
+        return kEglTrue;
+    }
+    return g_host.release_thread();
+}
+
+int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height) {
+    if (mode != TONIC_GRAPHICS_MODE_MINIMAL &&
+        mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
+        set_error("invalid Tonic graphics mode");
+        return -1;
+    }
+    if (virtual_width <= 0 || virtual_height <= 0) {
+        set_error("virtual viewport dimensions must be positive");
+        return -2;
+    }
+    enforce_environment();
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_mode = mode;
+        g_virtual_width = virtual_width;
+        g_virtual_height = virtual_height;
+        g_swap_requests = 0;
+        g_swaps_performed = 0;
+        g_swaps_skipped = 0;
+    }
+    g_last_error[0] = '\0';
+    return 0;
+}
+
+int tonic_headless_egl_mode(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_mode;
+}
+
+int tonic_headless_egl_virtual_width(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_virtual_width;
+}
+
+int tonic_headless_egl_virtual_height(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_virtual_height;
+}
+
+int tonic_headless_egl_target_width(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_mode == TONIC_GRAPHICS_MODE_MINIMAL
+               ? kMinimalTargetSize
+               : g_virtual_width;
+}
+
+int tonic_headless_egl_target_height(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_mode == TONIC_GRAPHICS_MODE_MINIMAL
+               ? kMinimalTargetSize
+               : g_virtual_height;
+}
+
+uint64_t tonic_headless_egl_swap_requests(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_swap_requests;
+}
+
+uint64_t tonic_headless_egl_swaps_performed(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_swaps_performed;
+}
+
+uint64_t tonic_headless_egl_swaps_skipped(void) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_swaps_skipped;
+}
+
+int tonic_headless_egl_software_env_forced(void) {
+    const char* value = ::getenv("LIBGL_ALWAYS_SOFTWARE");
+    return value != nullptr && std::strcmp(value, "1") == 0 ? 1 : 0;
+}
+
+int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
+                                       int* out_width, int* out_height) {
+    if (!ensure_host()) {
+        return -10;
+    }
+    SurfaceRecord* rec = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_surfaces.find(t_current_draw);
+        if (it != g_surfaces.end()) {
+            rec = it->second;
+        }
+    }
+    if (rec == nullptr || !rec->window_mapped) {
+        set_error("no current headless window surface");
+        return -11;
+    }
+    if (rec->mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
+        set_error("read_frame_rgba requires cpu-render mode");
+        return -12;
+    }
+    const int width = rec->virtual_width;
+    const int height = rec->virtual_height;
+    if (width <= 0 || height <= 0) {
+        set_error("invalid offscreen surface dimensions");
+        return -13;
+    }
+    if (out == nullptr) {
+        set_error("null RGBA output buffer");
+        return -14;
+    }
+    const size_t expected =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (out_len < expected) {
+        set_error("RGBA output buffer is too small");
+        return -15;
+    }
+    g_host.gl_bind_framebuffer(kGlFramebuffer, 0);
+    g_host.gl_pixel_store_i(kGlPackAlignment, 1);
+    g_host.gl_finish();
+    while (g_host.gl_get_error() != 0) {
+    }
+    g_host.gl_read_pixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, out);
+    g_host.gl_finish();
+    const uint32_t gl_error = g_host.gl_get_error();
+    if (gl_error != 0) {
+        set_error_code("glReadPixels failed", static_cast<int>(gl_error));
+        return -16;
+    }
+    if (out_width != nullptr) {
+        *out_width = width;
+    }
+    if (out_height != nullptr) {
+        *out_height = height;
+    }
+    return 0;
+}
+
+const char* tonic_headless_egl_last_error(void) {
+    return g_last_error;
+}
+
+}  // extern "C"
