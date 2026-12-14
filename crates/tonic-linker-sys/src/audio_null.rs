@@ -519,7 +519,7 @@ impl SlObject {
         let func = vtable
             .get_interface
             .ok_or_else(|| "OpenSL vtable missing GetInterface".to_string())?;
-        let mut interface = ptr::null_mut();
+        let mut interface: *mut c_void = ptr::null_mut();
         // SAFETY: interface is a valid out pointer, iid came from an exported
         // SL_IID_* symbol, and self.raw_as_itf() matches the object.
         let rc = unsafe {
