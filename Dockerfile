@@ -15,8 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     g++ \
     git \
+    libclang-rt-18-dev \
     libegl-dev \
     libegl1 \
+    libfuzzer-18-dev \
     libgl1-mesa-dri \
     libgles-dev \
     libgles2 \

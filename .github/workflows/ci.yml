@@ -52,7 +52,7 @@ jobs:
             bash -euo pipefail -c '
               echo "=== Verify CPU-only / no /dev/dri ==="
               test ! -e /dev/dri
-              LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo | head -n 30
+              LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo -B
               vulkaninfo --summary
 
               echo "=== Rust formatting and lints ==="
