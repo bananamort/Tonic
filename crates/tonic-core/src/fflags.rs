@@ -38,6 +38,8 @@ pub enum Source {
     User,
     Plugin(String),
     Builtin,
+    Performance,
+    FrameRateLimit,
 }
 
 impl Source {
@@ -46,6 +48,8 @@ impl Source {
             Source::User => "user".into(),
             Source::Plugin(id) => format!("plugin:{id}"),
             Source::Builtin => "built-in".into(),
+            Source::Performance => "performance mode".into(),
+            Source::FrameRateLimit => "frame rate limit".into(),
         }
     }
 }

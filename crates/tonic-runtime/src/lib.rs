@@ -15,18 +15,42 @@ pub mod apk;
 pub mod apk_signature;
 pub mod audio;
 pub mod bionic;
+pub mod cli;
+pub mod client_settings;
+pub mod cookies;
+pub mod deeplink;
 pub mod elf;
+pub mod engine;
 mod ffi_util;
+pub mod flag_reapply;
+pub mod flags;
+pub mod game_launch;
+pub mod game_log;
 pub mod graphics;
+pub mod identity;
+pub mod linking;
+pub mod permissions;
+pub mod post_gate;
+pub mod profile;
+pub mod roblox_api;
+mod secret_file;
 pub mod sha256;
+pub mod storage;
 pub mod stubs;
 pub mod symtab;
 pub mod unimplemented;
+pub mod update;
 pub mod version;
 pub mod window;
 
 use tonic_core::fflags;
 use tonic_core::ipc::GraphicsMode;
+
+/// Terminate without running Roblox's Android atexit handlers or destructors.
+pub fn exit_process(code: i32) -> ! {
+    // SAFETY: `_exit` is async-signal-safe and terminates without user handlers.
+    unsafe { libc::_exit(code) }
+}
 
 /// Smoke-initializes the ported AOSP Bionic linker, `libjnivm`, Phase 1A
 /// headless graphics/audio/window adapters, and Phase 1B symbol routing.

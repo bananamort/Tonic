@@ -82,6 +82,8 @@ add_library(tonic_jni_shim STATIC
   init_params.cpp
   cookies.cpp
   deeplink.cpp
+  messagebus.cpp
+  permissions_transport.cpp
   local_storage.cpp
   platform_classes.cpp
   battery.cpp

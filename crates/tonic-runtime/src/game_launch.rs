@@ -1,0 +1,474 @@
+//! `Game.launch` -> `nativeAppBridgeV2StartGameWithParam`: the Java half of a
+//! join for a bring-up driven through the app bridge directly.
+//!
+//! Adapted from Cordial's `game_launch.rs` (GPL-3.0-or-later). On the standard
+//! phone build with AGDK the engine answers `Game.launch` itself, so the CLI
+//! only arms this on the app-bridge path.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::{Mutex, OnceLock};
+use tonic_linker_sys::game_activity::StartGame;
+
+const GAME_LAUNCH: &str = "Game.launch";
+
+extern "C" {
+    fn cordial_messagebus_subscribe(
+        f: *mut c_void,
+        message_id: *const c_char,
+        sink: Option<extern "C" fn(*const c_char)>,
+        err: *mut c_char,
+        n: usize,
+    ) -> c_int;
+    fn cordial_take_game_left() -> c_int;
+}
+
+struct Armed {
+    start_game: usize,
+    leave_game: Option<usize>,
+    session: [Option<usize>; 4],
+    start_app: Option<usize>,
+    update_surface_app: Option<usize>,
+    assets: String,
+    width: i32,
+    height: i32,
+}
+
+static ARMED: OnceLock<Armed> = OnceLock::new();
+static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LEAVE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JOIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn arrived() -> bool {
+    ARRIVED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+extern "C" fn on_launch(json: *const c_char) {
+    // SAFETY: the C side passes a NUL-terminated string valid for the call.
+    let Some(raw) = (unsafe { crate::ffi_util::borrow_request(json) }) else {
+        println!("[launch] {GAME_LAUNCH} published with a null payload");
+        return;
+    };
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(raw.to_string_lossy().into_owned());
+    ARRIVED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>, assets: &str, width: i32, height: i32) {
+    if std::env::var_os("TONIC_NO_GAME_LAUNCH").is_some() {
+        println!("  launch: not subscribing to {GAME_LAUNCH} (TONIC_NO_GAME_LAUNCH)");
+        return;
+    }
+    let Some(start_game) =
+        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartGameWithParam")
+    else {
+        println!(
+            "  launch: nativeAppBridgeV2StartGameWithParam is not exported; Play will do nothing"
+        );
+        return;
+    };
+    let Some(subscribe) =
+        symbol("Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeRaw")
+    else {
+        println!("  launch: MessageBus.doSubscribeRaw is not exported; Play will do nothing");
+        return;
+    };
+    let leave_game =
+        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2LeaveGame")
+            .map(|p| p as usize);
+    let session = SESSION_NATIVES.map(|n| {
+        symbol(&format!("Java_com_roblox_engine_jni_NativeGLInterface_{n}")).map(|p| p as usize)
+    });
+    let start_app =
+        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams")
+            .map(|p| p as usize);
+    let update_surface_app = symbol(
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams",
+    )
+    .map(|p| p as usize);
+    if ARMED
+        .set(Armed {
+            start_game: start_game as usize,
+            leave_game,
+            session,
+            start_app,
+            update_surface_app,
+            assets: assets.to_owned(),
+            width,
+            height,
+        })
+        .is_err()
+    {
+        println!("  launch: arm() called twice; keeping the first");
+        return;
+    }
+    let id = CString::new(GAME_LAUNCH).expect("literal");
+    let mut err = vec![0u8; 512];
+    // SAFETY: `subscribe` is the resolved doSubscribeRaw export; buffers outlive the call.
+    let rc = unsafe {
+        cordial_messagebus_subscribe(
+            subscribe,
+            id.as_ptr(),
+            Some(on_launch),
+            err.as_mut_ptr() as *mut c_char,
+            err.len(),
+        )
+    };
+    if rc == 0 {
+        println!("  launch: subscribed to {GAME_LAUNCH}");
+    } else {
+        let end = err.iter().position(|&b| b == 0).unwrap_or(err.len());
+        println!(
+            "  launch: subscribing to {GAME_LAUNCH} failed: {}",
+            String::from_utf8_lossy(&err[..end])
+        );
+    }
+}
+
+const SESSION_NATIVES: [&str; 4] = [
+    "nativeOnExperienceSessionResume",
+    "nativeOnFragmentStart",
+    "nativeOnExperienceSessionPause",
+    "nativeOnFragmentStop",
+];
+
+fn lifecycle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TONIC_NO_GAME_LIFECYCLE").is_none())
+}
+
+fn session(armed: &Armed, which: &[usize]) {
+    for &i in which {
+        let Some(native) = armed.session[i] else {
+            println!("[launch] {} is not exported; skipped", SESSION_NATIVES[i]);
+            continue;
+        };
+        // SAFETY: `native` is a `()V` static native resolved from libroblox.so.
+        match unsafe {
+            tonic_linker_sys::game_activity::appbridge_leave_game(native as *mut c_void)
+        } {
+            Ok(()) => println!("[launch] {}", SESSION_NATIVES[i]),
+            Err(e) => println!("[launch] {} failed: {e}", SESSION_NATIVES[i]),
+        }
+    }
+}
+
+pub fn request_leave() -> Result<(), String> {
+    match ARMED.get() {
+        None => Err("not armed (only under app-bridge bring-up)".into()),
+        Some(a) if a.leave_game.is_none() => {
+            Err("nativeAppBridgeV2LeaveGame is not exported".into())
+        }
+        Some(_) => {
+            LEAVE_ASKED.store(true, std::sync::atomic::Ordering::Release);
+            LEAVE.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+}
+
+pub fn request_join(place: u64) -> Result<(), String> {
+    if ARMED.get().is_none() {
+        return Err("not armed (only under app-bridge bring-up)".into());
+    }
+    if place == 0 {
+        return Err("placeId 0".into());
+    }
+    JOIN.store(place, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+pub fn tick() {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for json in pending {
+        start(&json);
+    }
+    if LEAVE.swap(false, std::sync::atomic::Ordering::Acquire) {
+        leave();
+        if LEAVE_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            end_session();
+        }
+    }
+    let place = JOIN.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if place != 0 {
+        let id = place.to_string();
+        let url = format!("roblox://experiences/start?placeId={id}");
+        match crate::deeplink::validate(&url) {
+            Ok(url) => {
+                if let Some(lib) = LIVE_LIB.lock().ok().and_then(|g| *g) {
+                    let mut payload = String::from("{\"url\":\"");
+                    for c in url.expose().chars() {
+                        if c == '"' || c == '\\' {
+                            payload.push('\\');
+                        }
+                        payload.push(c);
+                    }
+                    payload.push_str("\"}");
+                    let _ = publish_raw(lib, &payload);
+                }
+            }
+            Err(e) => println!("[launch] could not build join URL: {e}"),
+        }
+    }
+    // SAFETY: plain atomic exchange in the native shim.
+    if unsafe { cordial_take_game_left() } != 0 {
+        left();
+    }
+}
+
+static LIVE_LIB: Mutex<Option<tonic_linker_sys::Library>> = Mutex::new(None);
+
+pub fn arm_live(lib: tonic_linker_sys::Library) {
+    *LIVE_LIB.lock().unwrap_or_else(|e| e.into_inner()) = Some(lib);
+}
+
+fn publish_raw(lib: tonic_linker_sys::Library, payload: &str) -> Result<(), String> {
+    let Some(publish) = lib.symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
+    else {
+        return Err("MessageBus.publishRaw is not exported".into());
+    };
+    // SAFETY: resolved publishRaw export; strings outlive the call.
+    unsafe {
+        tonic_linker_sys::game_activity::call_static_strings(
+            publish,
+            "com/roblox/universalapp/messagebus/MessageBus",
+            &["Linking.detectURL", payload],
+        )
+    }
+}
+
+fn left() {
+    if !lifecycle() {
+        return;
+    }
+    let Some(armed) = ARMED.get() else { return };
+    println!("[launch] game left; ending session and returning app surface");
+    session(armed, &[2, 3]);
+    leave();
+    give_the_app_its_surface(armed);
+}
+
+fn end_session() {
+    if !lifecycle() {
+        return;
+    }
+    let Some(armed) = ARMED.get() else { return };
+    session(armed, &[2, 3]);
+    if std::env::var_os("TONIC_NO_APP_RESTART").is_none() {
+        restart_app(armed);
+    }
+    give_the_app_its_surface(armed);
+}
+
+fn give_the_app_its_surface(armed: &Armed) {
+    let Some(native) = armed.update_surface_app else {
+        return;
+    };
+    // SAFETY: resolved UpdateSurfaceApp export; strings outlive the call.
+    match unsafe {
+        tonic_linker_sys::game_activity::appbridge_update_surface(
+            native as *mut c_void,
+            &armed.assets,
+            armed.width,
+            armed.height,
+            false,
+        )
+    } {
+        Ok(()) => println!("[launch] app surface redelivered"),
+        Err(e) => println!("[launch] app surface redelivery failed: {e}"),
+    }
+}
+
+fn restart_app(armed: &Armed) {
+    let Some(native) = armed.start_app else {
+        return;
+    };
+    // SAFETY: resolved StartApp export; strings outlive the call.
+    match unsafe {
+        tonic_linker_sys::game_activity::appbridge_start_app(
+            native as *mut c_void,
+            &armed.assets,
+            armed.width,
+            armed.height,
+        )
+    } {
+        Ok(()) => println!("[launch] nativeAppBridgeV2StartAppWithParams returned"),
+        Err(e) => println!("[launch] nativeAppBridgeV2StartAppWithParams failed: {e}"),
+    }
+}
+
+fn leave() {
+    let Some(native) = ARMED.get().and_then(|a| a.leave_game) else {
+        return;
+    };
+    // SAFETY: resolved LeaveGame export.
+    match unsafe { tonic_linker_sys::game_activity::appbridge_leave_game(native as *mut c_void) } {
+        Ok(()) => println!("[launch] nativeAppBridgeV2LeaveGame returned"),
+        Err(e) => println!("[launch] nativeAppBridgeV2LeaveGame failed: {e}"),
+    }
+}
+
+fn start(json: &str) {
+    let Some(armed) = ARMED.get() else { return };
+    let (fields, carried, dropped) = match parse(json) {
+        Ok(p) => p,
+        Err(why) => {
+            println!(
+                "[launch] {GAME_LAUNCH} arrived ({} bytes) but was not used: {why}",
+                json.len()
+            );
+            return;
+        }
+    };
+    println!(
+        "[launch] {GAME_LAUNCH} arrived: placeId {}, carrying [{}]{}",
+        fields.place_id,
+        carried.join(", "),
+        if dropped.is_empty() {
+            String::new()
+        } else {
+            format!(", not carried [{}]", dropped.join(", "))
+        },
+    );
+    // SAFETY: resolved StartGameWithParam export; fields strings outlive the call.
+    match unsafe {
+        tonic_linker_sys::game_activity::appbridge_start_game(
+            armed.start_game as *mut c_void,
+            &armed.assets,
+            armed.width,
+            armed.height,
+            &fields,
+        )
+    } {
+        Ok(rc) => {
+            println!("[launch] nativeAppBridgeV2StartGameWithParam -> {rc}");
+            if lifecycle() {
+                session(armed, &[0, 1]);
+            }
+        }
+        Err(e) => println!("[launch] nativeAppBridgeV2StartGameWithParam failed: {e}"),
+    }
+}
+
+const STRING_KEYS: [&str; 13] = [
+    "accessCode",
+    "callId",
+    "eventId",
+    "gameId",
+    "gameIdToExclude",
+    "gameJoinContext",
+    "isoContext",
+    "joinAttemptId",
+    "joinAttemptOrigin",
+    "launchData",
+    "linkCode",
+    "referralPage",
+    "reservedServerAccessCode",
+];
+const LONG_KEYS: [&str; 3] = ["placeId", "conversationId", "referredByPlayerId"];
+const INT_KEYS: [&str; 1] = ["joinRequestType"];
+
+fn parse(json: &str) -> Result<(StartGame, Vec<String>, Vec<String>), String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    let obj = v.as_object().ok_or("not a JSON object")?;
+    let mut f = StartGame::default();
+    let mut carried = Vec::new();
+    let mut dropped = Vec::new();
+    for (k, val) in obj {
+        let k = k.as_str();
+        if let Some(i) = STRING_KEYS.iter().position(|&s| s == k) {
+            let s = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Null => String::new(),
+                _ => return Err(format!("{k} is not a string")),
+            };
+            let slot = match i {
+                0 => &mut f.access_code,
+                1 => &mut f.call_id,
+                2 => &mut f.event_id,
+                3 => &mut f.game_id,
+                4 => &mut f.game_id_to_exclude,
+                5 => &mut f.game_join_context,
+                6 => &mut f.iso_context,
+                7 => &mut f.join_attempt_id,
+                8 => &mut f.join_attempt_origin,
+                9 => &mut f.launch_data,
+                10 => &mut f.link_code,
+                11 => &mut f.referral_page,
+                _ => &mut f.reserved_server_access_code,
+            };
+            *slot = s;
+        } else if LONG_KEYS.contains(&k) || INT_KEYS.contains(&k) {
+            let n = match val {
+                serde_json::Value::Number(n) => n.as_i64(),
+                serde_json::Value::String(s) => s.parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| format!("{k} is not an integer"))?;
+            match k {
+                "placeId" => f.place_id = n,
+                "conversationId" => f.conversation_id = n,
+                "referredByPlayerId" => f.referred_by_player_id = n,
+                _ => {
+                    f.join_request_type =
+                        i32::try_from(n).map_err(|_| format!("{k} is out of range"))?
+                }
+            }
+        } else {
+            dropped.push(k.to_owned());
+            continue;
+        }
+        carried.push(k.to_owned());
+    }
+    if f.place_id <= 0 {
+        return Err("no placeId".into());
+    }
+    Ok((f, carried, dropped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_deep_link_payload_is_carried_whole() {
+        let (f, carried, dropped) = parse(
+            r#"{"placeId":1818,"referralPage":"DeepLink","joinAttemptId":"00000000-0000-0000-0000-000000000000"}"#,
+        )
+        .unwrap();
+        assert_eq!(f.place_id, 1818);
+        assert_eq!(f.referral_page, "DeepLink");
+        assert_eq!(f.join_request_type, 0);
+        assert_eq!(carried.len(), 3);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn a_key_with_no_accessor_is_named_and_not_mapped() {
+        let (f, _, dropped) =
+            parse(r#"{"placeId":"1818","instanceId":"abc","isPlayTogetherGame":false}"#).unwrap();
+        assert_eq!(f.place_id, 1818);
+        assert_eq!(f.game_id, "");
+        assert_eq!(
+            dropped,
+            vec!["instanceId".to_string(), "isPlayTogetherGame".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_payload_without_a_place_is_refused() {
+        assert!(parse(r#"{"referralPage":"DeepLink"}"#).is_err());
+        assert!(parse("not json").is_err());
+        assert!(parse("[]").is_err());
+    }
+
+    #[test]
+    fn a_number_of_the_wrong_shape_is_refused_rather_than_zeroed() {
+        assert!(parse(r#"{"placeId":1818,"joinRequestType":"soon"}"#).is_err());
+        assert!(parse(r#"{"placeId":{"id":1818}}"#).is_err());
+    }
+}

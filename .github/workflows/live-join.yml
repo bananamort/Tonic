@@ -1,0 +1,174 @@
+name: live-join
+
+# Manual live-join verification only. Never triggered by pull_request or push.
+# Use throwaway accounts only. Cookie auth first; optional WireGuard/proxy
+# secrets are only used when provided. No profile artifacts are uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      place_id:
+        description: "Place id to join (or provide join_url)"
+        required: false
+        default: ""
+      join_url:
+        description: "roblox:// or roblox-player:// join URL (overrides place_id)"
+        required: false
+        default: ""
+      run_seconds:
+        description: "Seconds to keep the headless engine running"
+        required: false
+        default: "45"
+      graphics_mode:
+        description: "Headless graphics mode"
+        required: false
+        type: choice
+        default: "minimal"
+        options:
+          - minimal
+          - cpu-render
+      apk_url:
+        description: "Optional HTTPS APK URL (otherwise use the APKPure mirror)"
+        required: false
+        default: ""
+
+jobs:
+  live-join:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
+      WG_CONF: ${{ secrets.WG_CONF }}
+      TONIC_PROXY: ${{ secrets.TONIC_PROXY }}
+      PLACE_ID: ${{ github.event.inputs.place_id }}
+      JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
+      RUN_SECONDS: ${{ github.event.inputs.run_seconds }}
+      GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode }}
+      APK_URL: ${{ github.event.inputs.apk_url }}
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build GPU-less Ubuntu 24.04 container
+        run: docker build -t tonic-live:latest .
+
+      - name: Fetch verified APK, boot headless engine, print sanitized diagnostics
+        run: |
+          set -euo pipefail
+          # Never echo the cookie or proxy material. Sanitize the runtime log
+          # before printing anything; no profile or APK artifacts are uploaded.
+          EXTRA_DOCKER_ARGS=()
+          if [ -n "${WG_CONF:-}" ]; then
+            EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun)
+          fi
+
+          docker run --rm "${EXTRA_DOCKER_ARGS[@]}" \
+            -e HOME=/tmp \
+            -e ROBLOX_COOKIE \
+            -e WG_CONF \
+            -e TONIC_PROXY \
+            -e PLACE_ID \
+            -e JOIN_URL_INPUT \
+            -e RUN_SECONDS \
+            -e GRAPHICS_MODE \
+            -e APK_URL \
+            -e ALL_PROXY="${TONIC_PROXY:-}" \
+            -e HTTP_PROXY="${TONIC_PROXY:-}" \
+            -e HTTPS_PROXY="${TONIC_PROXY:-}" \
+            -e all_proxy="${TONIC_PROXY:-}" \
+            -e http_proxy="${TONIC_PROXY:-}" \
+            -e https_proxy="${TONIC_PROXY:-}" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            tonic-live:latest \
+            bash -euo pipefail -c '
+              export CARGO_TARGET_DIR=/tmp/tonic-target
+              if [ -n "${WG_CONF:-}" ]; then
+                apt-get update >/dev/null
+                apt-get install -y --no-install-recommends wireguard-tools iproute2 >/dev/null
+                umask 077
+                printf "%s\n" "$WG_CONF" > /tmp/wg0.conf
+                wg-quick up /tmp/wg0.conf
+                trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true" EXIT
+                unset WG_CONF
+              fi
+              if [ -z "${ROBLOX_COOKIE:-}" ]; then
+                echo "[live] ROBLOX_COOKIE repository secret is required" >&2
+                exit 2
+              fi
+
+              if [ -n "${JOIN_URL_INPUT:-}" ]; then
+                JOIN_URL="$JOIN_URL_INPUT"
+              elif [ -n "${PLACE_ID:-}" ]; then
+                if ! printf "%s" "$PLACE_ID" | grep -Eq "^[0-9]+$"; then
+                  echo "[live] place_id must be numeric" >&2
+                  exit 2
+                fi
+                JOIN_URL="roblox://experiences/start?placeId=${PLACE_ID}"
+              else
+                echo "[live] provide either place_id or join_url" >&2
+                exit 2
+              fi
+
+              APK_DIR=/tmp/tonic-apk
+              rm -rf "$APK_DIR"
+              FETCH_ARGS=(--dest "$APK_DIR")
+              if [ -n "${APK_URL:-}" ]; then
+                FETCH_ARGS+=(--apk-url "$APK_URL")
+              fi
+              echo "[live] fetching and verifying APK"
+              cargo run -q -p tonic-runtime --locked -- fetch-apk "${FETCH_ARGS[@]}" > /tmp/fetch.log 2>&1
+              APK_PATH=$(sed -n "s/^\[fetch-apk\] apk=//p" /tmp/fetch.log | tail -n 1)
+              LIB_DIR=$(sed -n "s/^\[fetch-apk\] lib_dir=//p" /tmp/fetch.log | tail -n 1)
+              if [ -z "$APK_PATH" ] || [ -z "$LIB_DIR" ]; then
+                cat /tmp/fetch.log >&2
+                exit 1
+              fi
+              echo "[live] APK verified; lib_dir ready"
+
+              export TONIC_PROFILE_ROOT=/tmp/tonic-profiles
+              rm -rf "$TONIC_PROFILE_ROOT"
+              STATUS=0
+              cargo run -q -p tonic-runtime --locked -- \
+                --apk "$APK_PATH" \
+                --lib-dir "$LIB_DIR" \
+                --profile live \
+                --join-url "$JOIN_URL" \
+                --cookie-env ROBLOX_COOKIE \
+                --graphics-mode "$GRAPHICS_MODE" \
+                --fps 5 \
+                --run "$RUN_SECONDS" \
+                --host-libc \
+                --report-unimplemented \
+                > /tmp/tonic-engine.log 2>&1 || STATUS=$?
+
+              sanitize_line() {
+                local line="$1"
+                local secret
+                case "$line" in
+                  "[FLog"*|"[DFLog"*) return 1 ;;
+                esac
+                case "$line" in
+                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*) ;;
+                  *) return 1 ;;
+                esac
+                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}" "${WG_CONF:-}"; do
+                  if [ -n "$secret" ]; then
+                    line="${line//$secret/[REDACTED]}"
+                  fi
+                done
+                printf "%s\n" "$line"
+              }
+              : > /tmp/tonic-sanitized.log
+              while IFS= read -r line; do
+                sanitize_line "$line" >> /tmp/tonic-sanitized.log || true
+              done < /tmp/tonic-engine.log
+              COUNT=$(wc -l < /tmp/tonic-sanitized.log)
+              tail -n 300 /tmp/tonic-sanitized.log
+              if [ "$COUNT" -eq 0 ]; then
+                echo "[live] runtime produced no sanitized lines; exit_status=${STATUS}"
+              fi
+              echo "[live] exit_status=${STATUS}"
+              exit "$STATUS"
+            '

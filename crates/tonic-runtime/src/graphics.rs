@@ -7,6 +7,27 @@ pub use tonic_linker_sys::headless::{HeadlessEglStats, HeadlessFrame, HeadlessMo
 pub const DEFAULT_VIRTUAL_WIDTH: i32 = 1280;
 pub const DEFAULT_VIRTUAL_HEIGHT: i32 = 720;
 
+/// Parse `--graphics-mode` values for the headless worker.
+pub fn parse_mode(text: &str) -> Option<GraphicsMode> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(GraphicsMode::Minimal),
+        "cpu-render" | "cpu_render" | "cpurender" => Some(GraphicsMode::CpuRender),
+        _ => None,
+    }
+}
+
+/// Announce the headless GPU-less renderer mode in one line.
+pub fn report_mode(mode: GraphicsMode) {
+    match mode {
+        GraphicsMode::Minimal => println!(
+            "[graphics] mode: minimal (llvmpipe offscreen, 64x64 target, swaps skipped; virtual 1280x720)"
+        ),
+        GraphicsMode::CpuRender => println!(
+            "[graphics] mode: cpu-render (llvmpipe offscreen, full 1280x720 target with RGBA readback)"
+        ),
+    }
+}
+
 fn to_headless_mode(mode: GraphicsMode) -> HeadlessMode {
     match mode {
         GraphicsMode::Minimal => HeadlessMode::Minimal,
@@ -85,5 +106,19 @@ impl HeadlessGraphics {
 
     pub fn read_frame_rgba(&self) -> Result<HeadlessFrame, String> {
         self.inner.read_frame_rgba()
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_two_headless_modes_and_refuses_others() {
+        assert_eq!(parse_mode("minimal"), Some(GraphicsMode::Minimal));
+        assert_eq!(parse_mode("CPU-RENDER"), Some(GraphicsMode::CpuRender));
+        assert_eq!(parse_mode("cpu_render"), Some(GraphicsMode::CpuRender));
+        assert_eq!(parse_mode("vulkan"), None);
+        assert_eq!(parse_mode(""), None);
     }
 }
