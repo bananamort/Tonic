@@ -117,12 +117,6 @@ static auto to_jni(jnivm::ENV* env, const std::shared_ptr<T>& p) {
     return jnivm::JNITypes<std::shared_ptr<T>>::ToJNIType(env, p);
 }
 
-namespace {
-std::shared_ptr<String> S(const char* v) {
-    return std::make_shared<String>(std::string(v ? v : ""));
-}
-} // namespace
-
 /// `CORDIAL_TRACE_LOCAL_STORAGE=1` -- did the engine ever call this interface?
 ///
 /// `docs/analysis/flag-init.md` §40 established that handing the platform
