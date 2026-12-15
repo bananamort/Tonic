@@ -151,21 +151,19 @@ fn report_path() -> PathBuf {
     // is the profile's data dir; the engine resolves it itself. This mirrors it
     // rather than deriving it, because the profile in force is `profile.rs`'s
     // answer and this module has no business re-deriving it wrongly.
-    std::env::var_os("CORDIAL_UNIMPLEMENTED_LOG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new("files/appData/logs/cordial-unimplemented.log")
-                .exists()
-                .then(|| PathBuf::from("files/appData/logs/cordial-unimplemented.log"))
-                .unwrap_or_else(|| {
-                    let dir = PathBuf::from("files/appData/logs");
-                    if std::fs::create_dir_all(&dir).is_ok() {
-                        dir.join("cordial-unimplemented.log")
-                    } else {
-                        base.join("cordial-unimplemented.log")
-                    }
-                })
-        })
+    if let Some(path) = std::env::var_os("CORDIAL_UNIMPLEMENTED_LOG") {
+        return PathBuf::from(path);
+    }
+    let existing = std::path::Path::new("files/appData/logs/cordial-unimplemented.log");
+    if existing.exists() {
+        return PathBuf::from(existing);
+    }
+    let dir = PathBuf::from("files/appData/logs");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        dir.join("cordial-unimplemented.log")
+    } else {
+        base.join("cordial-unimplemented.log")
+    }
 }
 
 /// The report, grouped by kind and most-called first within each.

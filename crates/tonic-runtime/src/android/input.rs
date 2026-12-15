@@ -174,21 +174,18 @@ pub fn keysym_to_char(keysym: c_ulong) -> Option<char> {
             ) -> *mut std::ffi::c_void;
         }
         unsafe {
-            let lib = dlopen(
-                b"libxkbcommon.so.0\0".as_ptr() as *const std::ffi::c_char,
-                2,
-            );
+            let lib = dlopen(c"libxkbcommon.so.0".as_ptr(), 2);
             if lib.is_null() {
                 None
             } else {
-                let p = dlsym(
-                    lib,
-                    b"xkb_keysym_to_utf32\0".as_ptr() as *const std::ffi::c_char,
-                );
+                let p = dlsym(lib, c"xkb_keysym_to_utf32".as_ptr());
                 if p.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute(p))
+                    Some(std::mem::transmute::<
+                        *mut std::ffi::c_void,
+                        unsafe extern "C" fn(u32) -> u32,
+                    >(p))
                 }
             }
         }
@@ -990,6 +987,7 @@ pub fn trace_touch() -> bool {
 }
 
 /// Deliver one AGDK key event, the `KeyEvent` synthesis both backends drive.
+#[allow(clippy::too_many_arguments)]
 pub fn deliver_key(
     handle: i64,
     down: bool,
@@ -2958,6 +2956,7 @@ pub fn trace_keys() -> bool {
 /// code they pass (Wayland hands evdev, X11 hands evdev plus eight), so the
 /// Android keycode is what identifies the key there. `t` is milliseconds since
 /// the first key line of the run, which is zero.
+#[allow(clippy::too_many_arguments)]
 fn key_trace_line(
     path: &str,
     down: bool,

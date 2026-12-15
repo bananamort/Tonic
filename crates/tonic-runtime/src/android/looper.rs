@@ -53,6 +53,7 @@ mod census {
 
     impl Slot {
         const fn new() -> Slot {
+            #[allow(clippy::declare_interior_mutable_const)]
             const Z: AtomicU64 = AtomicU64::new(0);
             Slot {
                 tid: Z,
@@ -350,7 +351,7 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
     let deadline = (!duration.is_zero()).then(|| std::time::Instant::now() + duration);
     let mut focus_reported: Option<bool> = None;
 
-    while deadline.is_none_or(|d| std::time::Instant::now() < d) {
+    while deadline.map_or(true, |d| std::time::Instant::now() < d) {
         if SIGNALLED.load(Ordering::Relaxed) || QUIT_REQUESTED.load(Ordering::Acquire) {
             break;
         }

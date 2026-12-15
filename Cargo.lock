@@ -365,6 +365,7 @@ dependencies = [
 name = "tonic-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ring",
  "serde_json",
  "sha2",

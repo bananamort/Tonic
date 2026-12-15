@@ -166,7 +166,7 @@ pub fn report() {
     };
 
     let mut called: Vec<(usize, u32)> = hits.order.iter().map(|&i| (i, hits.counts[i])).collect();
-    called.sort_by(|a, b| b.1.cmp(&a.1));
+    called.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     eprintln!(
         "\n=== stubs called: {} distinct of {} ===",

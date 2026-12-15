@@ -455,6 +455,7 @@ extern "C" {
 const RTLD_NOW: c_int = 2;
 const RTLD_GLOBAL: c_int = 0x100;
 
+#[cfg(test)]
 fn find_entry<'a>(table: &'a SymbolTable, library: &str, symbol: &str) -> Option<&'a Entry> {
     table
         .libraries
