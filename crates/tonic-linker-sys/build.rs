@@ -32,7 +32,10 @@ fn main() {
         "bionic",
         &linker,
         &root.join("patches"),
-        &["0005-parse-relr-dynamic-tags"],
+        &[
+            "0001-map-engine-text-read-only",
+            "0005-parse-relr-dynamic-tags",
+        ],
     );
 
     let host_wants_u128 = cfg!(target_arch = "aarch64")
@@ -75,7 +78,9 @@ fn main() {
     println!("cargo:rustc-link-lib=static=logger");
     println!("cargo:rustc-link-lib=static=tonic_elf_probe");
     println!("cargo:rustc-link-lib=static=tonic_egl_headless");
-    println!("cargo:rustc-link-lib=static=tonic_audio_null");
+    println!("cargo:rustc-link-lib=static=tonic_audio_smoke");
+    println!("cargo:rustc-link-lib=static=tonic_aaudio");
+    println!("cargo:rustc-link-lib=static=tonic_opensl");
     println!("cargo:rustc-link-lib=static=tonic_game_activity");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=z");

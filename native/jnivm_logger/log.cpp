@@ -1,3 +1,12 @@
+// Logger seam for libjnivm, adapted from Cordial's
+// native/jnivm_logger/log.cpp (GPL-3.0-or-later).
+//
+// libjnivm's `Constructed Unresolved symbol` line is the only notice Tonic
+// gets that the engine asked for a Java class, method or field nobody has
+// written. Cordial forwards it to its Rust unimplemented-symbol report; Tonic
+// forwards it to the sink installed by `tonic_jni_set_unresolved_sink`, with a
+// no-op default so standalone native tests need no Rust runtime.
+
 #include "log.h"
 
 #include <atomic>
@@ -9,6 +18,10 @@
 namespace {
 
 constexpr unsigned int KIND_JNI = 0;
+
+// The exact string libjnivm formats when it invents a stub for something it was
+// asked for and does not have. Both `field.cpp` and `method.cpp` use it, which
+// is why matching the message is enough and no per-call-site hook is needed.
 constexpr const char* MARKER = "Constructed Unresolved symbol";
 
 using UnresolvedSink = void (*)(unsigned int, const char*);

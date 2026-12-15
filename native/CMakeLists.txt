@@ -54,15 +54,23 @@ add_library(tonic_egl_headless STATIC egl_headless.cpp)
 target_link_libraries(tonic_egl_headless PUBLIC ${CMAKE_DL_LIBS} pthread)
 target_compile_options(tonic_egl_headless PRIVATE -Wall -Wextra)
 
-add_library(tonic_audio_null STATIC audio_null.cpp)
-target_compile_options(tonic_audio_null PRIVATE -Wall -Wextra)
+add_library(tonic_aaudio STATIC aaudio.cpp)
+target_compile_options(tonic_aaudio PRIVATE -Wall -Wextra)
+target_link_libraries(tonic_aaudio PUBLIC pthread)
+
+add_library(tonic_opensl STATIC opensles.cpp)
+target_compile_options(tonic_opensl PRIVATE -Wall -Wextra)
+target_link_libraries(tonic_opensl PUBLIC pthread)
+
+add_library(tonic_audio_smoke STATIC audio_smoke.cpp)
+target_link_libraries(tonic_audio_smoke PUBLIC tonic_aaudio tonic_opensl)
 
 add_library(tonic_game_activity STATIC game_activity.cpp)
 target_compile_options(tonic_game_activity PRIVATE -Wall -Wextra)
 
 install(TARGETS tonic_linker_shim tonic_jni_shim tonic_elf_probe
-        tonic_egl_headless tonic_audio_null tonic_game_activity
-        jnivm logger linker
+        tonic_egl_headless tonic_aaudio tonic_opensl tonic_audio_smoke
+        tonic_game_activity jnivm logger linker
         ARCHIVE DESTINATION lib)
 
 option(TONIC_BUILD_NATIVE_TESTS "Build and run native C++ smoke tests" OFF)
@@ -82,7 +90,8 @@ if(TONIC_BUILD_NATIVE_TESTS)
   add_executable(tonic_headless_test test_headless.cpp)
   target_link_libraries(tonic_headless_test PRIVATE
     tonic_egl_headless
-    tonic_audio_null
+    tonic_aaudio
+    tonic_opensl
     tonic_game_activity
     ${CMAKE_DL_LIBS}
     pthread)

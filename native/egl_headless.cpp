@@ -46,6 +46,7 @@ constexpr uint32_t kGlRgba = 0x1908;
 constexpr uint32_t kGlUnsignedByte = 0x1401;
 constexpr uint32_t kGlPackAlignment = 0x0D05;
 constexpr uint32_t kGlFramebuffer = 0x8D40;
+constexpr uint32_t kGlFramebufferBinding = 0x8CA6;
 
 constexpr int kMinimalTargetSize = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
 
@@ -78,6 +79,7 @@ using PFN_eglGetProcAddress = void* (*)(const char*);
 using PFN_eglReleaseThread = EGLBoolean (*)();
 
 using PFN_glBindFramebuffer = void (*)(uint32_t, uint32_t);
+using PFN_glGetIntegerv = void (*)(uint32_t, int32_t*);
 using PFN_glPixelStorei = void (*)(uint32_t, int32_t);
 using PFN_glFinish = void (*)();
 using PFN_glReadPixels = void (*)(int32_t, int32_t, int32_t, int32_t, uint32_t,
@@ -139,6 +141,7 @@ struct HostApi {
     PFN_eglReleaseThread release_thread = nullptr;
 
     PFN_glBindFramebuffer gl_bind_framebuffer = nullptr;
+    PFN_glGetIntegerv gl_get_integer_v = nullptr;
     PFN_glPixelStorei gl_pixel_store_i = nullptr;
     PFN_glFinish gl_finish = nullptr;
     PFN_glReadPixels gl_read_pixels = nullptr;
@@ -258,6 +261,7 @@ void load_host() {
         return false;
     };
     require_gl("glBindFramebuffer", g_host.gl_bind_framebuffer);
+    require_gl("glGetIntegerv", g_host.gl_get_integer_v);
     require_gl("glPixelStorei", g_host.gl_pixel_store_i);
     require_gl("glFinish", g_host.gl_finish);
     require_gl("glReadPixels", g_host.gl_read_pixels);
@@ -898,24 +902,26 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
     if (!ensure_host()) {
         return -10;
     }
-    SurfaceRecord* rec = nullptr;
+    SurfaceRecord rec_copy;
+    bool found = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         auto it = g_surfaces.find(t_current_draw);
-        if (it != g_surfaces.end()) {
-            rec = it->second;
+        if (it != g_surfaces.end() && it->second != nullptr) {
+            rec_copy = *it->second;
+            found = true;
         }
     }
-    if (rec == nullptr || !rec->window_mapped) {
+    if (!found || !rec_copy.window_mapped) {
         set_error("no current headless window surface");
         return -11;
     }
-    if (rec->mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
+    if (rec_copy.mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
         set_error("read_frame_rgba requires cpu-render mode");
         return -12;
     }
-    const int width = rec->virtual_width;
-    const int height = rec->virtual_height;
+    const int width = rec_copy.virtual_width;
+    const int height = rec_copy.virtual_height;
     if (width <= 0 || height <= 0) {
         set_error("invalid offscreen surface dimensions");
         return -13;
@@ -930,6 +936,11 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
         set_error("RGBA output buffer is too small");
         return -15;
     }
+
+    // Read the default framebuffer, restoring whatever framebuffer the guest
+    // had bound before returning.
+    int32_t previous_framebuffer = 0;
+    g_host.gl_get_integer_v(kGlFramebufferBinding, &previous_framebuffer);
     g_host.gl_bind_framebuffer(kGlFramebuffer, 0);
     g_host.gl_pixel_store_i(kGlPackAlignment, 1);
     g_host.gl_finish();
@@ -938,6 +949,10 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
     g_host.gl_read_pixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, out);
     g_host.gl_finish();
     const uint32_t gl_error = g_host.gl_get_error();
+    g_host.gl_bind_framebuffer(
+        kGlFramebuffer,
+        previous_framebuffer > 0 ? static_cast<uint32_t>(previous_framebuffer)
+                                 : 0u);
     if (gl_error != 0) {
         set_error_code("glReadPixels failed", static_cast<int>(gl_error));
         return -16;

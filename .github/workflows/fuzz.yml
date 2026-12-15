@@ -67,9 +67,9 @@ jobs:
               /tmp/fuzz_elf_hdr -max_total_time="$FUZZ_SECONDS" -max_len=4096
 
               echo "=== C++ libFuzzer: fuzz_headless_bridge ==="
-              clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+              clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
                 -fsanitize=fuzzer,address,undefined \
-                native/audio_null.cpp native/game_activity.cpp \
+                native/aaudio.cpp native/opensles.cpp native/game_activity.cpp \
                 native/fuzz/fuzz_headless_bridge.cpp \
                 -o /tmp/fuzz_headless_bridge
               /tmp/fuzz_headless_bridge -max_total_time="$FUZZ_SECONDS" -max_len=4096

@@ -2,7 +2,7 @@
 // libjnivm, and ELF probe shims.
 #![allow(unsafe_code)]
 
-pub mod audio_null;
+pub mod audio;
 pub mod game_activity;
 pub mod headless;
 
