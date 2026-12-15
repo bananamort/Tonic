@@ -1690,10 +1690,8 @@ mod overlay_tests {
         assert_eq!(asset_get_length(a), 5);
         let p = asset_get_buffer(a);
         // SAFETY: five bytes owned by the asset, which is still open.
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(p as *const u8, 5) },
-            b"hello"
-        );
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, 5) };
+        assert_eq!(bytes, b"hello");
         asset_close(a);
     }
 

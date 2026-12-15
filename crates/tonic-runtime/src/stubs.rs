@@ -126,6 +126,8 @@ fn fatal(symbol: &str, why: &str) -> ! {
     // initialisers registered atexit handlers that expect a live Android
     // process, and running them here would replace this message with the crash
     // it exists to prevent.
+    // SAFETY: `_exit` has no preconditions beyond the status value and ends
+    // this process immediately without running destructors or atexit handlers.
     unsafe { libc_exit(1) }
 }
 

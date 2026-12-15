@@ -351,6 +351,9 @@ fn cond_init_on(c: &BionicCond, attr: *const c_void) -> c_int {
     }))
 }
 
+// This C-ABI shim validates null through `overlay_ref` and returns EINVAL;
+// Clippy cannot follow that contract through the helper.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
     // SAFETY: as above.
     let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
@@ -362,6 +365,7 @@ pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
 
 macro_rules! cond_op {
     ($name:ident, $glibc:ident) => {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub extern "C" fn $name(cond: *mut c_void) -> c_int {
             // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
             let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
@@ -475,6 +479,7 @@ fn cond_backing(c: &BionicCond) -> Option<*mut c_void> {
 
 // ------------------------------------------------------------------ semaphores
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn semaphore_init(sem: *mut c_void, pshared: c_int, value: u32) -> c_int {
     // SAFETY: bionic's contract is a pointer to a 16-byte sem_t.
     let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
@@ -490,6 +495,7 @@ fn semaphore_init_on(s: &BionicSem, pshared: c_int, value: u32) -> c_int {
     }))
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
     // SAFETY: as above.
     let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
@@ -501,6 +507,7 @@ pub extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
 
 macro_rules! sem_op {
     ($name:ident, $glibc:ident) => {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub extern "C" fn $name(sem: *mut c_void) -> c_int {
             // SAFETY: bionic's contract is a pointer to a 16-byte sem_t.
             let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
@@ -1290,6 +1297,8 @@ mod tests {
         // An absolute CLOCK_REALTIME deadline already in the past: the wait
         // releases the mutex, times out at once and retakes it.
         let ts = [0i64, 0i64];
+        // SAFETY: `cond` and `mutex` are live local storage for their bionic
+        // types, and `ts` is a valid `timespec`.
         let rc = unsafe { cond_timedwait(cond, mutex, ts.as_ptr() as *const c_void) };
         assert_eq!(rc, 110, "ETIMEDOUT");
         assert_eq!(mutex_unlock_for_test(mutex), 0);
@@ -1307,6 +1316,7 @@ mod tests {
             extern "C" {
                 fn pthread_mutex_lock(mutex: *mut c_void) -> c_int;
             }
+            // SAFETY: `m` is a live mutex pointer supplied by the test.
             unsafe { pthread_mutex_lock(m) }
         }
     }
@@ -1321,6 +1331,7 @@ mod tests {
             extern "C" {
                 fn pthread_mutex_unlock(mutex: *mut c_void) -> c_int;
             }
+            // SAFETY: `m` is a live mutex pointer supplied by the test.
             unsafe { pthread_mutex_unlock(m) }
         }
     }

@@ -173,6 +173,9 @@ pub fn keysym_to_char(keysym: c_ulong) -> Option<char> {
                 symbol: *const std::ffi::c_char,
             ) -> *mut std::ffi::c_void;
         }
+        // SAFETY: `dlopen`/`dlsym` receive valid NUL-terminated symbol names;
+        // null results are handled, and a non-null symbol is transmuted to its
+        // declared `xkb_keysym_to_utf32` C signature.
         unsafe {
             let lib = dlopen(c"libxkbcommon.so.0".as_ptr(), 2);
             if lib.is_null() {
@@ -191,6 +194,8 @@ pub fn keysym_to_char(keysym: c_ulong) -> Option<char> {
         }
     });
     if let Some(to_utf32) = f {
+        // SAFETY: `to_utf32` is the non-null `xkb_keysym_to_utf32` function
+        // resolved from `libxkbcommon.so.0` above.
         let cp = unsafe { to_utf32(k) };
         if cp != 0 {
             return char::from_u32(cp);
@@ -2435,9 +2440,9 @@ pub fn pass_text(which: i64, text: &str, cursor: i32) {
         let flag =
             *PASS_TEXT_FLAG.get_or_init(|| std::env::var_os("CORDIAL_PASSTEXT_FLAG").is_some());
         // SAFETY: `f` is a native resolved via a symbol lookup against the loaded libroblox.so, which is never unloaded.
-        if let Err(e) =
-            unsafe { tonic_linker_sys::game_activity::pass_text(f, which, text, flag, cursor) }
-        {
+        let pass_text_result =
+            unsafe { tonic_linker_sys::game_activity::pass_text(f, which, text, flag, cursor) };
+        if let Err(e) = pass_text_result {
             if trace_text() {
                 eprintln!("[cordial] passText failed: {e}");
             }
@@ -4775,6 +4780,9 @@ mod tests {
                 symbol: *const std::ffi::c_char,
             ) -> *mut std::ffi::c_void;
         }
+        // SAFETY: `dlopen`/`dlsym` receive valid NUL-terminated symbol names;
+        // `libxkbcommon.so.0` is checked for null, and the resolved symbol is
+        // transmuted to its declared `xkb_keysym_to_utf32` C signature.
         let to_utf32: unsafe extern "C" fn(u32) -> u32 = unsafe {
             let lib = dlopen(c"libxkbcommon.so.0".as_ptr(), 2);
             if lib.is_null() {
@@ -4798,6 +4806,8 @@ mod tests {
             // not U+0000. Comparing it as `Some('\0')` is what made the first
             // version of this test fail on `0x7f` (DEL) while the function was
             // behaving correctly -- the bug was here, not in `keysym_to_char`.
+            // SAFETY: `to_utf32` is the non-null `xkb_keysym_to_utf32`
+            // function resolved from libxkbcommon above.
             let theirs = match unsafe { to_utf32(k) } {
                 0 => None,
                 cp => char::from_u32(cp),

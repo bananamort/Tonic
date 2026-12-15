@@ -71,18 +71,21 @@ type c_ulong = u64;
 extern "C" fn t_open64(path: *const c_char, flags: c_int, mode: u32) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let fd = unsafe { open64(path, flags, mode) };
-    log(format_args!("open64({:?}, {flags:#x}) = {fd}", unsafe {
-        s(path)
-    }));
+    // SAFETY: `path` is the caller's NUL-terminated C string or null, both
+    // handled by `s`.
+    let path_display = unsafe { s(path) };
+    log(format_args!("open64({path_display:?}, {flags:#x}) = {fd}"));
     fd
 }
 
 extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let fd = unsafe { openat(dirfd, path, flags, mode) };
+    // SAFETY: `path` is the caller's NUL-terminated C string or null, both
+    // handled by `s`.
+    let path_display = unsafe { s(path) };
     log(format_args!(
-        "openat({dirfd}, {:?}, {flags:#x}) = {fd}",
-        unsafe { s(path) }
+        "openat({dirfd}, {path_display:?}, {flags:#x}) = {fd}"
     ));
     fd
 }
@@ -90,20 +93,23 @@ extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u3
 extern "C" fn t_access(path: *const c_char, mode: c_int) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let rc = unsafe { access(path, mode) };
-    log(format_args!("access({:?}, {mode}) = {rc}", unsafe {
-        s(path)
-    }));
+    // SAFETY: `path` is the caller's NUL-terminated C string or null, both
+    // handled by `s`.
+    let path_display = unsafe { s(path) };
+    log(format_args!("access({path_display:?}, {mode}) = {rc}"));
     rc
 }
 
 extern "C" fn t_getenv(name: *const c_char) -> *mut c_char {
     // SAFETY: forwarding the caller's own arguments.
     let v = unsafe { getenv(name) };
-    log(format_args!(
-        "getenv({:?}) = {:?}",
-        unsafe { s(name) },
-        unsafe { s(v) }
-    ));
+    // SAFETY: `name` is the caller's NUL-terminated C string or null, both
+    // handled by `s`.
+    let name_display = unsafe { s(name) };
+    // SAFETY: `v` is null or the NUL-terminated string returned by `getenv`,
+    // both handled by `s`.
+    let value_display = unsafe { s(v) };
+    log(format_args!("getenv({name_display:?}) = {value_display:?}"));
     v
 }
 

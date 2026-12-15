@@ -78,6 +78,7 @@ using jnivm::String;
 
 jnivm::ENV* process_env();
 std::shared_ptr<String> jstr_shared(const char* v);
+const char* platform_name();  // native/android_classes.cpp
 
 /// Who is signed in — defined in `android_classes.cpp`, beside the
 /// `NativeUserJavaInterface` mirror it also answers.
@@ -1838,7 +1839,6 @@ public:
         // The platform name is printed with the rest because it is answered
         // from `android_classes.cpp`, and a run is the only place the two can
         // be seen to agree; `CORDIAL_PLATFORM_NAME` shows up here too.
-        const char* platform_name();  // native/android_classes.cpp
         std::string ua = build_user_agent();
         fprintf(stderr,
                 "[cordial] device identity: %s (isTablet=%s, platform=%s, User-Agent: %s)\n",
