@@ -489,7 +489,9 @@ struct OpenSlRig {
     SLObjectItf create_player(SLDataFormat_PCM* format) {
         SLDataLocator_AndroidSimpleBufferQueue src_locator = {
             SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 4};
-        SLDataLocator_OutputMix sink_locator = {SL_DATALOCATOR_OUTPUTMIX, mix};
+        SLDataLocator_OutputMix sink_locator = {
+            SL_DATALOCATOR_OUTPUTMIX,
+            const_cast<void*>(static_cast<const void*>(mix))};
         SLDataSource source = {&src_locator, format};
         SLDataSink sink = {&sink_locator, nullptr};
         const SLInterfaceID requested_ids[] = {

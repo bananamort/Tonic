@@ -145,7 +145,9 @@ bool opensl_checks(TonicAudioSmokeReport* out) {
         SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 4};
     SLDataFormat_PCM format = {SL_DATAFORMAT_PCM, 2, 48000 * 1000, 16, 16, 3,
                                SL_BYTEORDER_LITTLEENDIAN};
-    SLDataLocator_OutputMix sink_locator = {SL_DATALOCATOR_OUTPUTMIX, mix};
+    SLDataLocator_OutputMix sink_locator = {
+        SL_DATALOCATOR_OUTPUTMIX,
+        const_cast<void*>(static_cast<const void*>(mix))};
     SLDataSource source = {&src_locator, &format};
     SLDataSink sink = {&sink_locator, nullptr};
     const SLInterfaceID requested_ids[] = {
