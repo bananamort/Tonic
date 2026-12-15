@@ -3,7 +3,6 @@
 //!
 //! Adapted from Cordial's `crates/cordial-linker-sys` (GPL-3.0-or-later).
 #![allow(unsafe_code)]
-#![allow(clippy::undocumented_unsafe_blocks)]
 
 pub mod audio;
 pub mod game_activity;
@@ -63,8 +62,8 @@ pub const RTLD_LAZY: c_int = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Library(*mut c_void);
 
-// The linker keeps its own global state under its own lock; a handle is just an
-// index into it.
+// SAFETY: the linker keeps its own global state under its own lock; a handle is
+// just an index into it.
 unsafe impl Send for Library {}
 
 impl Library {

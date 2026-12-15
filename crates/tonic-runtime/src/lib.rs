@@ -9,13 +9,6 @@
 // This crate is the ABI boundary for the ported bionic linker and native
 // shims: the raw pointers cross here and nowhere else in the workspace.
 #![allow(unsafe_code)]
-// Copied Rust FFI wrappers interleave `extern "C"` declarations and raw
-// pointer arguments; keep the pointer-contract lint from flagging the
-// reference-derived wrappers while docs and tests remain warnings-as-errors.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
-// Reference-derived FFI wrappers carry SAFETY comments in prose; keep the
-// workspace's lint from failing the copied bodies on comment placement.
-#![allow(clippy::undocumented_unsafe_blocks)]
 
 pub mod android;
 pub mod apk;

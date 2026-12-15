@@ -100,7 +100,7 @@ pub fn record(kind: Kind, detail: impl Into<String>) {
 ///
 /// Call it from the site that does the inventing, with what was returned:
 ///
-/// ```ignore
+/// ```text
 /// unimplemented::placeholder("PackageManager.getPackageInfo", "an empty PackageInfo");
 /// ```
 ///
