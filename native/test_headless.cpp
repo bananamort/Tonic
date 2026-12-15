@@ -572,6 +572,16 @@ void test_opensl() {
     assert(queue_state.index == 1);
     assert((*queue)->Clear(queue) == SL_RESULT_SUCCESS);
 
+    // SL_IID_BUFFERQUEUE exposes its own vtable with exact generic signatures.
+    assert((*generic_queue)->Enqueue(generic_queue, pcm, sizeof(pcm)) ==
+           SL_RESULT_SUCCESS);
+    SLBufferQueueState generic_state = {};
+    assert((*generic_queue)->GetState(generic_queue, &generic_state) ==
+           SL_RESULT_SUCCESS);
+    assert(generic_state.count == 0);
+    assert(generic_state.index == 2);
+    assert((*generic_queue)->Clear(generic_queue) == SL_RESULT_SUCCESS);
+
     SLVolumeItf volume = nullptr;
     assert((*player)->GetInterface(player, SL_IID_VOLUME, &volume) ==
            SL_RESULT_SUCCESS);

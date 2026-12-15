@@ -154,6 +154,7 @@ struct AudioPlayerObject {
     const SLObjectItf_* objectVtable = nullptr;
     const SLPlayItf_* playVtable = nullptr;
     const SLAndroidSimpleBufferQueueItf_* bufferQueueVtable = nullptr;
+    const SLBufferQueueItf_* genericQueueVtable = nullptr;
     const SLVolumeItf_* volumeVtable = nullptr;
     const SLAndroidConfigurationItf_* androidConfigVtable = nullptr;
 
@@ -272,12 +273,17 @@ SLresult player_GetInterface(SLObjectItf self, SLInterfaceID iid,
         *reinterpret_cast<const void**>(pInterface) = &p->playVtable;
         return SL_RESULT_SUCCESS;
     }
-    // Android's simple buffer queue is what Roblox's players use, but the
-    // engine also links SL_IID_BUFFERQUEUE; both share the same first three
-    // vtable entries and resolve to this player's queue.
-    if (iid == SL_IID_ANDROIDSIMPLEBUFFERQUEUE || iid == SL_IID_BUFFERQUEUE) {
+    if (iid == SL_IID_ANDROIDSIMPLEBUFFERQUEUE) {
         *reinterpret_cast<const void**>(pInterface) =
             &p->bufferQueueVtable;
+        return SL_RESULT_SUCCESS;
+    }
+    // Android's simple buffer queue is what Roblox's players use, but the
+    // engine also links SL_IID_BUFFERQUEUE; expose a vtable with its exact
+    // generic function-pointer types rather than reinterpreting the Android one.
+    if (iid == SL_IID_BUFFERQUEUE) {
+        *reinterpret_cast<const void**>(pInterface) =
+            &p->genericQueueVtable;
         return SL_RESULT_SUCCESS;
     }
     if (iid == SL_IID_VOLUME) {
@@ -409,10 +415,14 @@ AudioPlayerObject* player_from_absq(SLAndroidSimpleBufferQueueItf self) {
         offsetof(AudioPlayerObject, bufferQueueVtable));
 }
 
-SLresult absq_Enqueue(SLAndroidSimpleBufferQueueItf self, const void* pBuffer,
-                      SLuint32 size) {
+AudioPlayerObject* player_from_buffer_queue(SLBufferQueueItf self) {
+    return reinterpret_cast<AudioPlayerObject*>(
+        strip_const<char>(self) -
+        offsetof(AudioPlayerObject, genericQueueVtable));
+}
+
+SLresult queue_enqueue(AudioPlayerObject* p, const void* pBuffer, SLuint32 size) {
     if (pBuffer == nullptr || size == 0) return SL_RESULT_PARAMETER_INVALID;
-    auto* p = player_from_absq(self);
     std::lock_guard<std::mutex> lock(p->queueMutex);
     const bool playing =
         p->playState.load(std::memory_order_relaxed) == SL_PLAYSTATE_PLAYING;
@@ -428,19 +438,30 @@ SLresult absq_Enqueue(SLAndroidSimpleBufferQueueItf self, const void* pBuffer,
     p->queueCv.notify_all();
     return SL_RESULT_SUCCESS;
 }
-SLresult absq_Clear(SLAndroidSimpleBufferQueueItf self) {
-    auto* p = player_from_absq(self);
+
+SLresult queue_clear(AudioPlayerObject* p) {
     std::lock_guard<std::mutex> lock(p->queueMutex);
     p->pending.clear();
     return SL_RESULT_SUCCESS;
 }
+
+void queue_state(AudioPlayerObject* p, SLuint32* count, SLuint32* index) {
+    std::lock_guard<std::mutex> lock(p->queueMutex);
+    *count = static_cast<SLuint32>(p->pending.size());
+    *index = p->enqueuedIndex;
+}
+
+SLresult absq_Enqueue(SLAndroidSimpleBufferQueueItf self, const void* pBuffer,
+                      SLuint32 size) {
+    return queue_enqueue(player_from_absq(self), pBuffer, size);
+}
+SLresult absq_Clear(SLAndroidSimpleBufferQueueItf self) {
+    return queue_clear(player_from_absq(self));
+}
 SLresult absq_GetState(SLAndroidSimpleBufferQueueItf self,
                        SLAndroidSimpleBufferQueueState* pState) {
     if (pState == nullptr) return SL_RESULT_PARAMETER_INVALID;
-    auto* p = player_from_absq(self);
-    std::lock_guard<std::mutex> lock(p->queueMutex);
-    pState->count = static_cast<SLuint32>(p->pending.size());
-    pState->index = p->enqueuedIndex;
+    queue_state(player_from_absq(self), &pState->count, &pState->index);
     return SL_RESULT_SUCCESS;
 }
 SLresult absq_RegisterCallback(SLAndroidSimpleBufferQueueItf self,
@@ -462,6 +483,18 @@ SLresult absq_RegisterCallback(SLAndroidSimpleBufferQueueItf self,
             p->stop_pump();
         }
     }
+    return SL_RESULT_SUCCESS;
+}
+
+SLresult bq_Enqueue(SLBufferQueueItf self, const void* pBuffer, SLuint32 size) {
+    return queue_enqueue(player_from_buffer_queue(self), pBuffer, size);
+}
+SLresult bq_Clear(SLBufferQueueItf self) {
+    return queue_clear(player_from_buffer_queue(self));
+}
+SLresult bq_GetState(SLBufferQueueItf self, SLBufferQueueState* pState) {
+    if (pState == nullptr) return SL_RESULT_PARAMETER_INVALID;
+    queue_state(player_from_buffer_queue(self), &pState->count, &pState->index);
     return SL_RESULT_SUCCESS;
 }
 
@@ -595,6 +628,12 @@ constexpr SLAndroidSimpleBufferQueueItf_ kAndroidSimpleBufferQueueMethods = {
     absq_RegisterCallback,
 };
 
+constexpr SLBufferQueueItf_ kBufferQueueMethods = {
+    bq_Enqueue,
+    bq_Clear,
+    bq_GetState,
+};
+
 constexpr SLVolumeItf_ kVolumeMethods = {
     volume_SetVolumeLevel,
     volume_GetVolumeLevel,
@@ -720,6 +759,7 @@ SLresult engine_CreateAudioPlayer(SLEngineItf, SLObjectItf* pPlayer,
     player->objectVtable = &kAudioPlayerObjectMethods;
     player->playVtable = &kPlayMethods;
     player->bufferQueueVtable = &kAndroidSimpleBufferQueueMethods;
+    player->genericQueueVtable = &kBufferQueueMethods;
     player->volumeVtable = &kVolumeMethods;
     player->androidConfigVtable = &kAndroidConfigurationMethods;
     player->maxBuffers =
