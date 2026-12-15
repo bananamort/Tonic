@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    if let Err(err) = tonic_runtime::bootstrap_smoke() {
-        eprintln!("tonic-runtime bootstrap failed: {err}");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = tonic_runtime::cli::run(&args);
+    if code != 0 {
+        std::process::exit(code);
     }
-    println!("tonic-runtime: phase-0 baseline ok");
-    println!("tonic-runtime: phase-1a headless baseline ok");
-    println!("tonic-runtime: phase-1b symbol routing + android framework baseline ok");
 }

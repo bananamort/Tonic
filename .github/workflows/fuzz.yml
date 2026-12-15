@@ -75,7 +75,7 @@ jobs:
                 -o /tmp/fuzz_headless_bridge
               /tmp/fuzz_headless_bridge -max_total_time="$FUZZ_SECONDS" -max_len=4096
 
-              for target in fuzz_deeplink fuzz_cookies fuzz_fflags fuzz_ipc fuzz_elf fuzz_apk; do
+              for target in fuzz_deeplink fuzz_cookies fuzz_fflags fuzz_ipc fuzz_elf fuzz_apk fuzz_mirror fuzz_settings; do
                 echo "=== cargo-fuzz: $target ==="
                 cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -max_len=4096
               done

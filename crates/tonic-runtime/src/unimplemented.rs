@@ -130,6 +130,11 @@ pub unsafe extern "C" fn cordial_unimplemented_record(kind: u32, detail: *const 
     record(Kind::from_code(kind), text);
 }
 
+/// Keep the C symbol in the final link so native shims can report through it.
+#[used]
+#[allow(dead_code)]
+static C_ENTRY_ANCHOR: unsafe extern "C" fn(u32, *const c_char) = cordial_unimplemented_record;
+
 /// Where the report is written, beside the engine's own logs.
 ///
 /// The same directory Roblox narrates itself into, because somebody collecting

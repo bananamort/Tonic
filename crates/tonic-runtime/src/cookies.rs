@@ -1,0 +1,485 @@
+//! Engine cookie jar persistence and headless cookie injection.
+//!
+//! Adapted from Cordial's `cookies.rs` (GPL-3.0-or-later), with the desktop
+//! Secret Service/keyring stripped in favour of Tonic's owner-only profile
+//! file store. Never logs a cookie value: only hosts, counts and byte lengths.
+
+use crate::secret_file;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+pub use tonic_linker_sys::game_activity::Jar;
+
+const FILE: &str = "cookies";
+const HEADER: &str = "# tonic cookie store v1 -- a live Roblox session. Treat it as a password.";
+const SEED_HOSTS: [&str; 4] = [
+    "roblox.com",
+    ".roblox.com",
+    "apis.roblox.com",
+    "auth.roblox.com",
+];
+const SETTINGS: &str = "com/roblox/engine/jni/NativeSettingsInterface";
+const INJECTED_HOST: &str = ".roblox.com";
+
+static PULL: AtomicUsize = AtomicUsize::new(0);
+static PUSH: AtomicUsize = AtomicUsize::new(0);
+static OBSERVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static INJECTED: Mutex<Option<(String, Jar)>> = Mutex::new(None);
+
+fn path_for(dir: &Path) -> PathBuf {
+    dir.join(FILE)
+}
+
+pub fn enabled() -> bool {
+    std::env::var_os("TONIC_SKIP_COOKIES").is_none()
+}
+
+pub fn path() -> PathBuf {
+    path_for(&crate::profile::active())
+}
+
+pub fn where_kept() -> String {
+    path().display().to_string()
+}
+
+/// Reject cookie values that could smuggle a header separator or log line.
+///
+/// The error names only the reason, never the value.
+pub fn validate_cookie_value(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("cookie value is empty".into());
+    }
+    if value.len() > 8192 {
+        return Err("cookie value is longer than 8192 bytes".into());
+    }
+    if value
+        .bytes()
+        .any(|b| !(0x21..=0x7e).contains(&b) || b == b';' || b == b',')
+    {
+        return Err("cookie value contains a character that is not safe in a Cookie header".into());
+    }
+    Ok(())
+}
+
+/// Read `<VAR>` and register its `.ROBLOSECURITY` value for engine injection.
+pub fn inject_from_env(var: &str) -> Result<(), String> {
+    let raw = std::env::var(var).map_err(|_| format!("--cookie-env {var}: variable is not set"))?;
+    set_injected_cookie(raw.trim())
+}
+
+/// Register a `.ROBLOSECURITY` value for the engine cookie jar.
+///
+/// INFERRED: the engine keys the auth cookie under `.roblox.com`; this is the
+/// domain Android's CookieManager stores for `roblox.com` cookies.
+pub fn set_injected_cookie(value: &str) -> Result<(), String> {
+    validate_cookie_value(value)?;
+    let jar = Jar::from_stored(format!(".ROBLOSECURITY={value}"));
+    *INJECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((INJECTED_HOST.to_string(), jar));
+    if let Ok(mut set) = OBSERVED.lock() {
+        set.insert(INJECTED_HOST.to_string());
+    }
+    Ok(())
+}
+
+/// # Safety
+/// `host`, if non-null, must be a NUL-terminated C string valid for this call.
+pub unsafe extern "C" fn observe_host(host: *const std::ffi::c_char) {
+    if host.is_null() {
+        return;
+    }
+    // SAFETY: the C side passes a NUL-terminated buffer valid for the call.
+    let host = unsafe { std::ffi::CStr::from_ptr(host) };
+    let Ok(host) = host.to_str() else { return };
+    if host.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = OBSERVED.lock() {
+        set.insert(host.to_string());
+    }
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// # Safety
+/// `native` must be the exported `nativeGetCookiesForDomain` static native.
+pub unsafe fn set_pull(native: *mut std::ffi::c_void) {
+    PULL.store(native as usize, Ordering::Release);
+}
+
+/// # Safety
+/// `native` must be the exported `nativeSetMultipleCookies` static native.
+pub unsafe fn set_push(native: *mut std::ffi::c_void) {
+    PUSH.store(native as usize, Ordering::Release);
+}
+
+fn to_settable(jar: &Jar) -> String {
+    let core = tonic_core::cookies::Jar::from_stored(jar.expose().to_string());
+    tonic_core::cookies::to_settable(&core)
+}
+
+fn escape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 8);
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+pub fn load(dir: &Path) -> Vec<(String, Jar)> {
+    let Some(text) = secret_file::load(dir, FILE) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut stale = 0;
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let Some((host, jar)) = line.split_once('\t') else {
+            continue;
+        };
+        let jar = unescape(jar);
+        if jar.contains('\t') || !jar.contains('=') {
+            stale += 1;
+            continue;
+        }
+        out.push((host.to_string(), Jar::from_stored(jar)));
+    }
+    if stale > 0 {
+        println!("  [cookies] discarded {stale} record(s) in an obsolete on-disk format");
+    }
+    out
+}
+
+pub fn save(dir: &Path, records: &[(String, Jar)]) -> std::io::Result<()> {
+    let mut body = String::new();
+    writeln!(body, "{HEADER}").expect("writing to a String cannot fail");
+    for (host, jar) in records {
+        if host.contains(['\t', '\n']) {
+            continue;
+        }
+        writeln!(body, "{host}\t{}", escape(jar.expose()))
+            .expect("writing to a String cannot fail");
+    }
+    secret_file::save(dir, FILE, &body)
+}
+
+pub fn erase(dir: &Path) -> std::io::Result<()> {
+    secret_file::erase(dir, FILE)
+}
+
+const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub fn flush_if_dirty() {
+    if !enabled() {
+        return;
+    }
+    if DIRTY.swap(false, Ordering::AcqRel) {
+        flush("changed");
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let due = {
+        let Ok(mut last) = LAST.lock() else { return };
+        let now = std::time::Instant::now();
+        match *last {
+            Some(t) if now.duration_since(t) < FLUSH_INTERVAL => false,
+            _ => {
+                *last = Some(now);
+                true
+            }
+        }
+    };
+    if due {
+        flush("periodic");
+    }
+}
+
+pub fn flush(reason: &str) {
+    if !enabled() {
+        return;
+    }
+    let native = PULL.load(Ordering::Acquire);
+    if native == 0 {
+        return;
+    }
+
+    let mut hosts: BTreeSet<String> = SEED_HOSTS.iter().map(|h| h.to_string()).collect();
+    let observed = match OBSERVED.lock() {
+        Ok(set) => {
+            hosts.extend(set.iter().cloned());
+            set.len()
+        }
+        Err(_) => 0,
+    };
+    if let Some((host, _)) = INJECTED.lock().ok().and_then(|g| g.clone()) {
+        hosts.insert(host);
+    }
+
+    let mut records: Vec<(String, Jar)> = Vec::new();
+    for host in hosts {
+        // SAFETY: `native` was stored by `set_pull` from a symbol lookup against
+        // the loaded, never-unloaded libroblox.so.
+        match unsafe {
+            tonic_linker_sys::game_activity::cookies_for_domain(
+                native as *mut std::ffi::c_void,
+                SETTINGS,
+                &host,
+            )
+        } {
+            Ok(jar) if !jar.is_empty() => {
+                let settable = to_settable(&jar);
+                if !settable.is_empty() {
+                    records.push((host, Jar::from_stored(settable)));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[cookies] {host}: {e}"),
+        }
+    }
+    if records.is_empty() {
+        if reason != "periodic" {
+            println!(
+                "  [cookies] {reason}: engine jar empty for {} host(s) ({observed} observed); nothing saved",
+                SEED_HOSTS.len() + observed
+            );
+        }
+        return;
+    }
+    let dir = crate::profile::active();
+    match save(&dir, &records) {
+        Ok(()) => {
+            let bytes: usize = records.iter().map(|(_, j)| j.len()).sum();
+            println!(
+                "  [cookies] {reason}: saved {} domain(s), {bytes} bytes to {}",
+                records.len(),
+                where_kept()
+            );
+        }
+        Err(e) => eprintln!("[cookies] session was not saved: {e}"),
+    }
+}
+
+/// Hand stored cookies (and any `--cookie-env` injection) to the engine.
+///
+/// # Safety
+/// `set_native` must be the exported `nativeSetMultipleCookies` static native.
+pub unsafe fn restore(set_native: *mut std::ffi::c_void) -> usize {
+    let mut records = if enabled() {
+        load(&crate::profile::active())
+    } else {
+        Vec::new()
+    };
+    let injected = INJECTED.lock().ok().and_then(|g| g.clone());
+    if let Some((host, jar)) = injected {
+        records.retain(|(h, _)| h != &host);
+        records.push((host, jar));
+    }
+    if records.is_empty() {
+        return 0;
+    }
+    if let Ok(mut set) = OBSERVED.lock() {
+        for (host, _) in &records {
+            set.insert(host.clone());
+        }
+    }
+
+    let mut restored = 0usize;
+    for (host, jar) in &records {
+        // SAFETY: `set_native` is the verified exported cookie setter and both
+        // strings outlive the call.
+        match unsafe {
+            tonic_linker_sys::game_activity::call_static_strings(
+                set_native,
+                SETTINGS,
+                &[host.as_str(), jar.expose()],
+            )
+        } {
+            Ok(()) => restored += 1,
+            Err(e) => eprintln!("[cookies] {host}: nativeSetMultipleCookies failed: {e}"),
+        }
+    }
+
+    let pull = PULL.load(Ordering::Acquire);
+    if enabled() && restored > 0 && pull != 0 {
+        for (host, jar) in &records {
+            let wanted = jar.expose().split("; ").filter(|p| !p.is_empty()).count();
+            // SAFETY: `pull` was stored from a symbol lookup against libroblox.so.
+            match unsafe {
+                tonic_linker_sys::game_activity::cookies_for_domain(
+                    pull as *mut std::ffi::c_void,
+                    SETTINGS,
+                    host,
+                )
+            } {
+                Ok(back) => {
+                    let got = to_settable(&back)
+                        .split("; ")
+                        .filter(|p| !p.is_empty())
+                        .count();
+                    if got >= wanted {
+                        println!("  [cookies] {host}: engine holds {got} cookie(s) after restore");
+                    } else {
+                        println!(
+                            "  [cookies] {host}: wrote {wanted} cookie(s) but engine holds {got}"
+                        );
+                    }
+                }
+                Err(e) => println!("  [cookies] {host}: could not read back: {e}"),
+            }
+        }
+    }
+    restored
+}
+
+/// Push an extra cookie set lazily used only by tests and diagnostics.
+#[allow(dead_code)]
+fn push_known() -> usize {
+    PUSH.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tonic-cookie-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_session_survives_the_round_trip() {
+        let dir = scratch("roundtrip");
+        let written = vec![
+            (
+                "roblox.com".to_string(),
+                Jar::from_stored(".ROBLOSECURITY=xxx; path=/".into()),
+            ),
+            (
+                ".roblox.com".to_string(),
+                Jar::from_stored("GuestData=UserID=-1".into()),
+            ),
+        ];
+        save(&dir, &written).unwrap();
+        let read = load(&dir);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].0, "roblox.com");
+        assert_eq!(read[0].1.expose(), ".ROBLOSECURITY=xxx; path=/");
+        assert_eq!(read[1].1.expose(), "GuestData=UserID=-1");
+        let mode = std::fs::metadata(dir.join(FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o177, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escaping_round_trips_separators() {
+        for original in ["a\tb", "a\nb", "a\\b", "a\\tb", "trailing\\"] {
+            assert_eq!(unescape(&escape(original)), original, "{original:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_netscape_store_is_discarded_rather_than_replayed() {
+        let dir = scratch("stale-format");
+        let netscape = "#HttpOnly_.roblox.com\tTRUE\t/\tFALSE\t0\t.ROBLOSECURITY\tvalue";
+        save(
+            &dir,
+            &[
+                ("roblox.com".into(), Jar::from_stored(netscape.into())),
+                (
+                    "apis.roblox.com".into(),
+                    Jar::from_stored("a=1; b=2".into()),
+                ),
+            ],
+        )
+        .unwrap();
+        let read = load(&dir);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0, "apis.roblox.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_split_by_a_separator_is_refused() {
+        let dir = scratch("bad-host");
+        save(
+            &dir,
+            &[
+                ("roblox.com".into(), Jar::from_stored("good=1".into())),
+                ("evil\tcom".into(), Jar::from_stored("a=1".into())),
+            ],
+        )
+        .unwrap();
+        let read = load(&dir);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0, "roblox.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_jar_does_not_print_its_contents() {
+        let jar = Jar::from_stored(".ROBLOSECURITY=super-secret-value".into());
+        let shown = format!("{jar:?}");
+        assert!(!shown.contains("secret"));
+        assert!(shown.contains("33 bytes"));
+    }
+
+    #[test]
+    fn cookie_values_are_shape_checked_without_echoing_them() {
+        assert!(validate_cookie_value("AbC123-_=").is_ok());
+        for bad in ["", "a b", "a;b", "a\nb", "a,b"] {
+            let err = validate_cookie_value(bad).unwrap_err();
+            if !bad.is_empty() {
+                assert!(!err.contains(bad), "{err}");
+            }
+        }
+        assert!(validate_cookie_value(&"a".repeat(8193)).is_err());
+    }
+
+    #[test]
+    fn netscape_jar_conversion_reaches_settable_pairs() {
+        let jar = Jar::from_stored(
+            ".roblox.com\tTRUE\t/\tTRUE\t2147483647\t.ROBLOSECURITY\tDUMMY".into(),
+        );
+        assert_eq!(to_settable(&jar), ".ROBLOSECURITY=DUMMY");
+    }
+}

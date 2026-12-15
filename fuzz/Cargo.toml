@@ -53,3 +53,17 @@ path = "fuzz_targets/fuzz_apk.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_mirror"
+path = "fuzz_targets/fuzz_mirror.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_settings"
+path = "fuzz_targets/fuzz_settings.rs"
+test = false
+doc = false
+bench = false

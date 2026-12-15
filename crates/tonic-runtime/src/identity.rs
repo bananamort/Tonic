@@ -1,0 +1,450 @@
+//! Who is signed in, kept across restarts and queryable from a cookie.
+//!
+//! Adapted from Cordial's `identity.rs` (GPL-3.0-or-later), with the desktop
+//! Secret Service stripped in favour of Tonic's owner-only profile file store.
+//! Headless CI has no prior GUI `DID_LOG_IN`, so [`adopt_from_cookie`] can ask
+//! `users.roblox.com/v1/users/authenticated` with an injected
+//! `.ROBLOSECURITY` cookie when no cached identity exists. User ids,
+//! usernames and cookies are never logged.
+
+use crate::secret_file;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const FILE: &str = "identity";
+const SCHEMA: u64 = 1;
+const AUTH_URL: &str = "https://users.roblox.com/v1/users/authenticated";
+
+static CURRENT: Mutex<Option<Identity>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq)]
+pub struct Identity {
+    user_id: i64,
+    username: String,
+    display_name: String,
+    membership_type: i64,
+    is_under13: bool,
+    has_subscription: bool,
+    country_code: String,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Identity(id present, username {} bytes, display name {} bytes, membership {}, \
+             under13 {}, subscription {})",
+            self.username.len(),
+            self.display_name.len(),
+            self.membership_type,
+            self.is_under13,
+            self.has_subscription
+        )
+    }
+}
+
+impl Identity {
+    pub fn user_id(&self) -> i64 {
+        self.user_id
+    }
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+    pub fn membership_type(&self) -> i64 {
+        self.membership_type
+    }
+    pub fn is_under13(&self) -> bool {
+        self.is_under13
+    }
+    pub fn has_subscription(&self) -> bool {
+        self.has_subscription
+    }
+    pub fn country_code(&self) -> &str {
+        &self.country_code
+    }
+}
+
+pub fn enabled() -> bool {
+    std::env::var_os("TONIC_SKIP_IDENTITY").is_none()
+}
+
+pub fn path() -> PathBuf {
+    crate::profile::active().join(FILE)
+}
+
+pub fn where_kept() -> String {
+    secret_file::where_kept(&crate::profile::active(), FILE)
+}
+
+fn from_fields(v: &serde_json::Value) -> Option<Identity> {
+    let user_id = v.get("userId")?.as_i64()?;
+    let username = v.get("username")?.as_str()?.to_string();
+    if user_id == 0 || username.is_empty() {
+        return None;
+    }
+    Some(Identity {
+        user_id,
+        username,
+        display_name: v
+            .get("displayName")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        membership_type: v
+            .get("membershipType")
+            .and_then(|m| m.as_i64())
+            .unwrap_or(0),
+        is_under13: v
+            .get("isUnder13")
+            .and_then(|u| u.as_bool())
+            .unwrap_or(false),
+        has_subscription: v
+            .get("hasRobloxSubscription")
+            .and_then(|s| s.as_bool())
+            .unwrap_or(false),
+        country_code: v
+            .get("countryCode")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+pub fn parse(data: &str) -> Option<Identity> {
+    let v: serde_json::Value = serde_json::from_str(data).ok()?;
+    from_fields(&v)
+}
+
+/// Parse the `users.roblox.com/v1/users/authenticated` response shape.
+pub fn parse_authenticated_response(body: &str) -> Option<Identity> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let id = match v.get("id")? {
+        serde_json::Value::Number(n) => n.as_i64()?,
+        serde_json::Value::String(s) => s.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    let username = v
+        .get("name")
+        .or_else(|| v.get("username"))?
+        .as_str()?
+        .to_string();
+    if id == 0 || username.is_empty() {
+        return None;
+    }
+    Some(Identity {
+        user_id: id,
+        display_name: v
+            .get("displayName")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string(),
+        username,
+        membership_type: 0,
+        is_under13: false,
+        has_subscription: false,
+        country_code: String::new(),
+    })
+}
+
+/// Query the authenticated-user endpoint, with an injectable HTTP closure for
+/// unit tests. `get(url, cookie_header)` must return the response body.
+pub fn fetch_authenticated_with<F>(cookie: &str, get: F) -> Result<Identity, String>
+where
+    F: FnOnce(&str, &str) -> Result<String, String>,
+{
+    let header = format!(".ROBLOSECURITY={cookie}");
+    let body = get(AUTH_URL, &header)?;
+    parse_authenticated_response(&body)
+        .ok_or_else(|| "authenticated user response did not contain a usable identity".into())
+}
+
+pub fn fetch_authenticated(cookie: &str) -> Result<Identity, String> {
+    fetch_authenticated_with(cookie, |url, header| {
+        crate::update::http::get_text_with_headers(url, &[("Cookie", header)])
+            .map_err(|e| e.to_string())
+    })
+}
+
+pub fn load(dir: &Path) -> Option<Identity> {
+    let text = secret_file::load(dir, FILE)?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if v.get("schema").and_then(|s| s.as_u64()) != Some(SCHEMA) {
+        return None;
+    }
+    from_fields(&v)
+}
+
+pub fn save(dir: &Path, id: &Identity) -> std::io::Result<()> {
+    let body = serde_json::json!({
+        "schema": SCHEMA,
+        "warning": "a live Roblox identity; treat it as personal data and keep it out of bug reports",
+        "userId": id.user_id,
+        "username": id.username,
+        "displayName": id.display_name,
+        "membershipType": id.membership_type,
+        "isUnder13": id.is_under13,
+        "hasRobloxSubscription": id.has_subscription,
+        "countryCode": id.country_code,
+    });
+    secret_file::save(dir, FILE, &format!("{body}\n"))
+}
+
+pub fn erase(dir: &Path) -> std::io::Result<()> {
+    secret_file::erase(dir, FILE)
+}
+
+fn publish(id: &Identity) {
+    tonic_linker_sys::game_activity::identity_publish(
+        id.user_id,
+        &id.username,
+        &id.display_name,
+        id.membership_type,
+        id.is_under13,
+        id.has_subscription,
+    );
+}
+
+/// # Safety
+/// `data`, if non-null, must be a NUL-terminated C string valid for this call.
+pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
+    if data.is_null() || !enabled() {
+        return;
+    }
+    // SAFETY: the C side passes a NUL-terminated buffer valid for the call.
+    let data = unsafe { std::ffi::CStr::from_ptr(data) };
+    let Ok(data) = data.to_str() else { return };
+    let Some(id) = parse(data) else {
+        println!(
+            "  [identity] a login notification of {} bytes did not carry a usable identity",
+            data.len()
+        );
+        return;
+    };
+    if let Ok(mut current) = CURRENT.lock() {
+        *current = Some(id.clone());
+    }
+    publish(&id);
+    let dir = crate::profile::active();
+    match save(&dir, &id) {
+        Ok(()) => println!(
+            "  [identity] signed in; saved to {} (username {} bytes)",
+            where_kept(),
+            id.username().len()
+        ),
+        Err(e) => eprintln!("[identity] the identity was not saved: {e}"),
+    }
+}
+
+pub extern "C" fn observe_logout() {
+    if !enabled() {
+        return;
+    }
+    let had = CURRENT
+        .lock()
+        .map(|mut c| c.take().is_some())
+        .unwrap_or(false);
+    tonic_linker_sys::game_activity::identity_clear();
+    let dir = crate::profile::active();
+    match erase(&dir) {
+        Ok(()) if had => println!("  [identity] signed out; saved identity removed"),
+        Ok(()) => {}
+        Err(e) => eprintln!("[identity] could not remove saved identity: {e}"),
+    }
+}
+
+pub fn restore() -> bool {
+    if !enabled() {
+        println!("  [identity] off (TONIC_SKIP_IDENTITY)");
+        return false;
+    }
+    let dir = crate::profile::active();
+    let Some(id) = load(&dir) else {
+        return false;
+    };
+    publish(&id);
+    println!(
+        "  [identity] restored a signed-in user from {} (username {} bytes)",
+        where_kept(),
+        id.username().len()
+    );
+    if let Ok(mut current) = CURRENT.lock() {
+        *current = Some(id);
+    }
+    true
+}
+
+/// Fetch identity from the authenticated endpoint for a `.ROBLOSECURITY`
+/// cookie when no cached identity exists, then publish it to the mirrors and
+/// store it in the profile.
+pub fn adopt_from_cookie(cookie: &str) -> bool {
+    if !enabled() {
+        return false;
+    }
+    if let Ok(current) = CURRENT.lock() {
+        if current.is_some() {
+            return true;
+        }
+    }
+    match fetch_authenticated(cookie) {
+        Ok(id) => {
+            if let Ok(mut current) = CURRENT.lock() {
+                *current = Some(id.clone());
+            }
+            publish(&id);
+            let dir = crate::profile::active();
+            match save(&dir, &id) {
+                Ok(()) => println!(
+                    "  [identity] authenticated user resolved and saved (username {} bytes)",
+                    id.username().len()
+                ),
+                Err(e) => eprintln!("[identity] authenticated user not saved: {e}"),
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("[identity] authenticated lookup failed: {e}");
+            false
+        }
+    }
+}
+
+/// # Safety
+/// `set_native` must be the exported `NativeSettingsInterface.nativeSetUserId`.
+pub unsafe fn push_user_id(set_native: *mut std::ffi::c_void) -> bool {
+    let Some(id) = CURRENT.lock().ok().and_then(|c| c.clone()) else {
+        return false;
+    };
+    // SAFETY: `set_native` is a native resolved against the loaded engine.
+    match unsafe {
+        tonic_linker_sys::game_activity::call_static_strings(
+            set_native,
+            "com/roblox/engine/jni/NativeSettingsInterface",
+            &[&id.user_id.to_string()],
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[identity] nativeSetUserId failed: {e}");
+            false
+        }
+    }
+}
+
+pub fn listen() {
+    tonic_linker_sys::game_activity::identity_set_sinks(observe_login, observe_logout);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SAMPLE: &str = r#"{"username":"testuser","membershipType":2,"isUnder13":false,
+        "hasRobloxSubscription":true,"countryCode":"AU","userId":12345,"displayName":"Test User"}"#;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("tonic-identity-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_notification_the_engine_sends_yields_an_identity() {
+        let id = parse(SAMPLE).expect("a DID_LOG_IN payload must parse");
+        assert_eq!(id.user_id(), 12345);
+        assert_eq!(id.username(), "testuser");
+        assert_eq!(id.display_name(), "Test User");
+        assert_eq!(id.membership_type(), 2);
+        assert!(!id.is_under13());
+        assert!(id.has_subscription());
+        assert_eq!(id.country_code(), "AU");
+    }
+
+    #[test]
+    fn nobody_signed_in_is_not_an_identity() {
+        assert!(parse(r#"{"userId":0,"username":""}"#).is_none());
+        assert!(parse(r#"{"userId":0,"username":"someone"}"#).is_none());
+        assert!(parse(r#"{"userId":12345,"username":""}"#).is_none());
+        assert!(parse("not json at all").is_none());
+        assert!(parse("{}").is_none());
+    }
+
+    #[test]
+    fn an_authenticated_endpoint_response_parses() {
+        let id = parse_authenticated_response(
+            r#"{"id":12345,"name":"testuser","displayName":"Test User"}"#,
+        )
+        .expect("authenticated response parses");
+        assert_eq!(id.user_id(), 12345);
+        assert_eq!(id.username(), "testuser");
+        assert_eq!(id.display_name(), "Test User");
+        assert!(parse_authenticated_response(r#"{"id":0,"name":"x"}"#).is_none());
+        assert!(parse_authenticated_response(r#"{"id":1,"name":""}"#).is_none());
+        assert!(parse_authenticated_response("not json").is_none());
+    }
+
+    #[test]
+    fn mocked_authenticated_lookup_sends_the_cookie_header_and_parses() {
+        let id = fetch_authenticated_with("DUMMY_COOKIE", |url, header| {
+            assert_eq!(url, AUTH_URL);
+            assert_eq!(header, ".ROBLOSECURITY=DUMMY_COOKIE");
+            Ok(r#"{"id":42,"name":"mock","displayName":"Mock User"}"#.to_string())
+        })
+        .expect("mock response parses");
+        assert_eq!(id.user_id(), 42);
+        assert_eq!(id.username(), "mock");
+        assert_eq!(id.display_name(), "Mock User");
+    }
+
+    #[test]
+    fn an_identity_survives_the_round_trip() {
+        let dir = scratch("roundtrip");
+        let id = parse(SAMPLE).unwrap();
+        save(&dir, &id).unwrap();
+        let read = load(&dir).expect("a saved identity must come back");
+        assert_eq!(read, id);
+        let mode = std::fs::metadata(dir.join(FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o177, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_identity_saved_reads_as_signed_out_rather_than_as_a_failure() {
+        let dir = scratch("absent");
+        assert!(load(&dir).is_none());
+        std::fs::write(dir.join(FILE), "not a store at all").unwrap();
+        assert!(load(&dir).is_none());
+        std::fs::write(dir.join(FILE), r#"{"schema":99,"userId":1,"username":"x"}"#).unwrap();
+        assert!(load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_logout_leaves_nothing_behind() {
+        let dir = scratch("erase");
+        save(&dir, &parse(SAMPLE).unwrap()).unwrap();
+        erase(&dir).unwrap();
+        assert!(load(&dir).is_none());
+        assert!(!dir.join(FILE).exists());
+        assert!(erase(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_identity_does_not_print_its_owner() {
+        let id = parse(SAMPLE).unwrap();
+        let shown = format!("{id:?}");
+        assert!(!shown.contains("testuser"), "{shown}");
+        assert!(!shown.contains("Test User"), "{shown}");
+        assert!(!shown.contains("12345"), "{shown}");
+        assert!(shown.contains("8 bytes"), "{shown}");
+    }
+}

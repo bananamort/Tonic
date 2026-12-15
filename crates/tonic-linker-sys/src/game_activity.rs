@@ -1453,6 +1453,7 @@ pub fn identity_set_sinks(
 /// therefore reports the length and nothing else, so the careless thing to
 /// write is also the safe thing, and getting at the real bytes takes a
 /// deliberate call to [`Jar::expose`].
+#[derive(Clone)]
 pub struct Jar(String);
 
 impl Jar {
