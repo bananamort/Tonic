@@ -220,10 +220,14 @@ impl GlApi {
         // signatures are fixed by Khronos GLES3 for these names.
         let clear_color: unsafe extern "C" fn(f32, f32, f32, f32) =
             unsafe { std::mem::transmute(clear_color) };
+        // SAFETY: resolved glClear from the host GLES library.
         let clear: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(clear) };
+        // SAFETY: resolved glFinish from the host GLES library.
         let finish: unsafe extern "C" fn() = unsafe { std::mem::transmute(finish) };
+        // SAFETY: resolved glGetString from the host GLES library.
         let get_string: unsafe extern "C" fn(u32) -> *const c_char =
             unsafe { std::mem::transmute(get_string) };
+        // SAFETY: resolved glGetError from the host GLES library.
         let get_error: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(get_error) };
         Ok(Self {
             clear_color,
