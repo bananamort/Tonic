@@ -542,12 +542,12 @@ extern "C" fn looper_poll_once(
         && l.empty_zero_streak.load(Ordering::Relaxed) >= IDLE_SPIN_THRESHOLD
     {
         POLLS_COALESCED.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain relative sleep on this thread; the struct is
-        // fully initialised and the call cannot fail in a way that matters.
         let ts = Timespec {
             tv_sec: 0,
             tv_nsec: backoff_ns as i64,
         };
+        // SAFETY: a plain relative sleep on this thread; the struct is
+        // fully initialised and the call cannot fail in a way that matters.
         unsafe { nanosleep(&ts, std::ptr::null_mut()) };
     }
 
@@ -692,10 +692,8 @@ mod tests {
         );
         let byte = 7u8;
         // SAFETY: writing one byte to the test pipe.
-        assert_eq!(
-            unsafe { write(fds[1], &byte as *const u8 as *const c_void, 1) },
-            1
-        );
+        let written = unsafe { write(fds[1], &byte as *const u8 as *const c_void, 1) };
+        assert_eq!(written, 1);
         let (mut fd, mut events) = (-1, 0);
         let mut data = std::ptr::null_mut();
         let ret = looper_poll_once(100, &mut fd, &mut events, &mut data as *mut *mut c_void);
