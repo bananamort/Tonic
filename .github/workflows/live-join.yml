@@ -3,6 +3,11 @@ name: live-join
 # Manual live-join verification only. Never triggered by pull_request or push.
 # Use throwaway accounts only. Cookie auth first; optional WireGuard/proxy
 # secrets are only used when provided. No profile artifacts are uploaded.
+#
+# TONIC_PROXY (exported as ALL_PROXY/HTTPS_PROXY/HTTP_PROXY and lowercase
+# variants) only proxies Rust's ureq HTTP fetches (fetch-apk, client settings,
+# identity lookup). libroblox.so's C++ TCP + UDP traffic does not honour those
+# environment variables and requires WG_CONF (WireGuard) to tunnel it.
 on:
   workflow_dispatch:
     inputs:
@@ -30,6 +35,11 @@ on:
         description: "Optional HTTPS APK URL (otherwise use the APKPure mirror)"
         required: false
         default: ""
+      host_libc:
+        description: "Pass --host-libc to tonic-runtime (only when explicitly enabled)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   live-join:
@@ -38,12 +48,15 @@ jobs:
     env:
       ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
       WG_CONF: ${{ secrets.WG_CONF }}
+      # TONIC_PROXY only covers Rust's ureq HTTP fetches; libroblox.so needs
+      # WG_CONF (WireGuard) to tunnel C++ TCP + UDP traffic.
       TONIC_PROXY: ${{ secrets.TONIC_PROXY }}
       PLACE_ID: ${{ github.event.inputs.place_id }}
       JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
       RUN_SECONDS: ${{ github.event.inputs.run_seconds }}
       GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode }}
       APK_URL: ${{ github.event.inputs.apk_url }}
+      HOST_LIBC: ${{ github.event.inputs.host_libc }}
     steps:
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
@@ -73,6 +86,7 @@ jobs:
             -e RUN_SECONDS \
             -e GRAPHICS_MODE \
             -e APK_URL \
+            -e HOST_LIBC \
             -e ALL_PROXY="${TONIC_PROXY:-}" \
             -e HTTP_PROXY="${TONIC_PROXY:-}" \
             -e HTTPS_PROXY="${TONIC_PROXY:-}" \
@@ -129,18 +143,22 @@ jobs:
 
               export TONIC_PROFILE_ROOT=/tmp/tonic-profiles
               rm -rf "$TONIC_PROFILE_ROOT"
+              ENGINE_ARGS=(
+                --apk "$APK_PATH"
+                --lib-dir "$LIB_DIR"
+                --profile live
+                --join-url "$JOIN_URL"
+                --cookie-env ROBLOX_COOKIE
+                --graphics-mode "$GRAPHICS_MODE"
+                --fps 5
+                --run "$RUN_SECONDS"
+                --report-unimplemented
+              )
+              if [ "${HOST_LIBC:-false}" = "true" ]; then
+                ENGINE_ARGS+=(--host-libc)
+              fi
               STATUS=0
-              cargo run -q -p tonic-runtime --locked -- \
-                --apk "$APK_PATH" \
-                --lib-dir "$LIB_DIR" \
-                --profile live \
-                --join-url "$JOIN_URL" \
-                --cookie-env ROBLOX_COOKIE \
-                --graphics-mode "$GRAPHICS_MODE" \
-                --fps 5 \
-                --run "$RUN_SECONDS" \
-                --host-libc \
-                --report-unimplemented \
+              cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
                 > /tmp/tonic-engine.log 2>&1 || STATUS=$?
 
               sanitize_line() {
@@ -150,10 +168,16 @@ jobs:
                   "[FLog"*|"[DFLog"*) return 1 ;;
                 esac
                 case "$line" in
-                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*) ;;
+                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*)
+                    ;;
+                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                    ;;
                   *) return 1 ;;
                 esac
-                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}" "${WG_CONF:-}"; do
+                # WG_CONF was unset above; wg0.conf is already torn down by the
+                # EXIT trap, so WG_CONF is no longer in the environment and
+                # cannot appear in the runtime log. Only these two need redaction.
+                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
                   if [ -n "$secret" ]; then
                     line="${line//$secret/[REDACTED]}"
                   fi

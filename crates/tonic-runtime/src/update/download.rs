@@ -235,7 +235,9 @@ fn stream_to(
     progress: Progress<'_>,
 ) -> Result<(), Refusal> {
     let host = url_policy::host_of(&source.url)?;
-    let allowed = url_policy::Allowed::exactly(host);
+    // Subdomains of the caller-supplied host are allowed so CDN redirects
+    // work; redirects to any other domain remain refused.
+    let allowed = url_policy::Allowed::any_of([host]);
     let agent = url_policy::agent(Duration::from_secs(30), Duration::from_secs(900));
     let (final_url, mut response) = url_policy::walk(&agent, &source.url, &allowed, &[])?;
 

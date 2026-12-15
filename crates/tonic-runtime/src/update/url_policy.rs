@@ -261,11 +261,18 @@ pub fn host_of(url: &str) -> Result<String, Unreachable> {
 /// a bug in one is not the only thing standing between Cordial and a
 /// plain-text fetch. And status codes are not errors, because a `302` is not a
 /// failure here and a `503` needs its body read to say what the host said.
+///
+/// The proxy comes from `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` (and their
+/// lowercase forms) through [`ureq::Proxy::try_from_env`], so `TONIC_PROXY`
+/// works for every `ureq` fetch (`fetch-apk`, client settings, identity) when
+/// built with the `socks-proxy` feature. Proxy URLs may carry credentials;
+/// nothing here logs the proxy configuration or its environment variables.
 pub fn agent(connect: Duration, transfer: Duration) -> ureq::Agent {
     let config = ureq::config::Config::builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .https_only(true)
+        .proxy(ureq::Proxy::try_from_env())
         .user_agent(super::http::USER_AGENT)
         .timeout_connect(Some(connect))
         .timeout_global(Some(transfer))
@@ -472,6 +479,34 @@ mod tests {
         assert!(matches!(
             check("https://apkpure.com/x.apk", &mine),
             Err(Rejected::HostNotAllowed { .. })
+        ));
+    }
+
+    /// A `socks5://` proxy URL must parse with the `socks-proxy` feature on, so
+    /// `TONIC_PROXY=socks5://...` can reach `ureq` requests. This is offline:
+    /// it only constructs the proxy config and never opens a socket.
+    #[test]
+    fn a_socks5_proxy_url_parses_for_the_http_agent() {
+        let proxy = ureq::Proxy::new("socks5://user:secret@127.0.0.1:1080")
+            .expect("socks5 proxy URL should parse with socks-proxy enabled");
+        assert_eq!(proxy.protocol(), ureq::ProxyProtocol::Socks5);
+        assert_eq!(proxy.host(), "127.0.0.1");
+        assert_eq!(proxy.port(), 1080);
+        assert_eq!(proxy.username(), Some("user"));
+        assert_eq!(proxy.password(), Some("secret"));
+    }
+
+    /// A caller-supplied `--apk-url` allows subdomains of its own host so CDN
+    /// redirects work, while still refusing an unrelated domain. The bytes are
+    /// still checked against Roblox's pinned signing certificate afterwards.
+    #[test]
+    fn a_single_host_allow_list_allows_its_subdomains_but_refuses_other_domains() {
+        let allowed = Allowed::any_of(["downloads.example.com".to_string()]);
+        assert!(check("https://downloads.example.com/base.apk", &allowed).is_ok());
+        assert!(check("https://cdn.downloads.example.com/base.apk", &allowed).is_ok());
+        assert!(matches!(
+            check("https://cdn.evil.example/base.apk", &allowed),
+            Err(Rejected::HostNotAllowed { host, .. }) if host == "cdn.evil.example"
         ));
     }
 

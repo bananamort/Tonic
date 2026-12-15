@@ -200,8 +200,9 @@ pub(crate) fn obtain_from(
 /// Download one caller-supplied HTTPS URL and verify its Roblox signature.
 ///
 /// The URL is checked against `url_policy` (HTTPS only, no credentials, host
-/// locked across redirects). The optional SHA-256 is an extra content check;
-/// the pinned signing certificate is mandatory before the result is returned.
+/// locked across redirects, with subdomains of that host allowed so CDN
+/// redirects work). The optional SHA-256 is an extra content check; the pinned
+/// signing certificate is mandatory before the result is returned.
 pub fn obtain_url(
     url: &str,
     hash: Option<Sha256Hash>,
@@ -210,7 +211,7 @@ pub fn obtain_url(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Obtained, Unreachable> {
     cancel.check()?;
-    let allowed = url_policy::Allowed::exactly(url_policy::host_of(url)?);
+    let allowed = url_policy::Allowed::any_of([url_policy::host_of(url)?]);
     url_policy::check(url, &allowed)?;
     ensure_room(into)?;
     progress(Progress::Asking { provider: "url" });

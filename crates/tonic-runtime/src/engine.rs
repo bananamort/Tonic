@@ -617,15 +617,6 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
             Err(e) => println!("[engine] initNative asset manager failed: {e}"),
         }
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_client_LocalStorageManager_initStorageManagerNativeV3")
-    {
-        // SAFETY: resolved storage export from libroblox.so; paths outlive call.
-        match unsafe { game_activity::storage_init(f, &files, &cache) } {
-            Ok(()) => println!("[engine] storage_init ok"),
-            Err(e) => println!("[engine] storage_init failed: {e}"),
-        }
-    }
     if let Some(f) = lib.symbol(
         "Java_com_roblox_protocols_localstorageplatforminterface_generated_ILocalStorageHandlerCore_setPlatformImpl",
     ) {
