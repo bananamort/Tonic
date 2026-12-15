@@ -1037,6 +1037,8 @@ impl Default for CordialBatteryStatus {
         // the all-null `BatteryStatus` the engine gets if a caller sets
         // nothing, which is the honest reading for "nothing was measured"
         // rather than any particular zero being mistaken for a real one.
+        // SAFETY: `CordialBatteryStatus` is a C plain-old-data struct whose
+        // fields all accept an all-zero bit pattern.
         unsafe { std::mem::zeroed() }
     }
 }
