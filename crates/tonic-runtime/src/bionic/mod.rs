@@ -965,7 +965,7 @@ mod inner_tests {
             },
             // Not UTF-8: the name reads as empty rather than stopping the load.
             Symbol {
-                name: b"\xff\xfe\0".as_ptr() as *const c_char,
+                name: c"\xff\xfe".as_ptr(),
                 addr: 0x30 as *mut c_void,
             },
         ]);

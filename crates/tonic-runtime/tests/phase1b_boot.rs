@@ -280,7 +280,7 @@ fn synthetic_elf_in_synthetic_apk_boots_through_bionic_and_headless_adapters() {
             .iter()
             .map(|e| (e.symbol.to_string(), e.address))
             .collect();
-        tonic_linker_sys::register(*name, &symbols)
+        tonic_linker_sys::register(name, &symbols)
             .unwrap_or_else(|e| panic!("register {name}: {e}"));
     }
     tonic_linker_sys::set_library_path(&extracted.parent().unwrap().display().to_string())
@@ -294,10 +294,8 @@ fn synthetic_elf_in_synthetic_apk_boots_through_bionic_and_headless_adapters() {
     assert!(tonic_linker_sys::ensure_jni_vm_ready());
     let onload = lib.symbol("JNI_OnLoad").expect("JNI_OnLoad symbol");
     // SAFETY: `onload` is the resolved JNI_OnLoad from the loaded synthetic ELF.
-    assert_eq!(
-        unsafe { tonic_linker_sys::jni_call_onload(onload) }.expect("JNI_OnLoad"),
-        0x00010006
-    );
+    let jni_version = unsafe { tonic_linker_sys::jni_call_onload(onload) }.expect("JNI_OnLoad");
+    assert_eq!(jni_version, 0x00010006);
 
     // Configure the headless asset manager and virtual GameActivity window.
     tonic_runtime::android::asset::set_apk(&apk_path).expect("asset manager apk");
