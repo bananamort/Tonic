@@ -4,6 +4,16 @@
 //! desktop window/compositor, GTK, plugins, webview, recording and dev-control
 //! surfaces removed. Tonic uses the headless EGL adapter, virtual GameActivity
 //! window and silent-null audio shims wired in Phases 1A/1B.
+//!
+//! **INFERRED:** offline CI verifies compilation, synthetic-ELF boot, unit
+//! contracts and the APK/parser surface, but cannot execute `libroblox.so` or
+//! reach Roblox services. The live native call ordering in this module (AGDK
+//! initializeNativeCode/`bootstrapTheApp` delivery, app-bridge start, cookie
+//! and identity push, join URL delivery, and sustained connection) and the
+//! live `users.roblox.com/v1/users/authenticated` response shape are
+//! UNEXECUTED until the manual `workflow_dispatch` live-join job is run. It is
+//! adapted from Cordial's measured sequence and is marked INFERRED rather than
+//! claimed as verified.
 
 use crate::cli::{EngineOptions, FetchApkOptions};
 use crate::graphics::{self, HeadlessGraphics};
