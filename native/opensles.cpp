@@ -898,3 +898,26 @@ extern "C" SLresult slCreateEngine(SLObjectItf* pEngine, SLuint32 numOptions,
 extern "C" uint64_t tonic_opensl_engines_created(void) {
     return g_engines_created.load(std::memory_order_relaxed);
 }
+
+struct TonicAudioSymbol {
+    const char* name;
+    void* address;
+};
+
+static const TonicAudioSymbol kTonicOpenslSymbols[] = {
+    {"slCreateEngine", reinterpret_cast<void*>(&slCreateEngine)},
+    {"SL_IID_ENGINE", static_cast<void*>(&SL_IID_ENGINE)},
+    {"SL_IID_PLAY", static_cast<void*>(&SL_IID_PLAY)},
+    {"SL_IID_RECORD", static_cast<void*>(&SL_IID_RECORD)},
+    {"SL_IID_VOLUME", static_cast<void*>(&SL_IID_VOLUME)},
+    {"SL_IID_BUFFERQUEUE", static_cast<void*>(&SL_IID_BUFFERQUEUE)},
+    {"SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+     static_cast<void*>(&SL_IID_ANDROIDSIMPLEBUFFERQUEUE)},
+    {"SL_IID_ANDROIDCONFIGURATION",
+     static_cast<void*>(&SL_IID_ANDROIDCONFIGURATION)},
+};
+
+extern "C" const TonicAudioSymbol* tonic_opensles_symbols(size_t* count) {
+    if (count) *count = sizeof(kTonicOpenslSymbols) / sizeof(kTonicOpenslSymbols[0]);
+    return kTonicOpenslSymbols;
+}

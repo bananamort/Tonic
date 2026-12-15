@@ -46,10 +46,6 @@ target_compile_options(logger PRIVATE -Wall -Wextra)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
                  ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
 
-add_library(tonic_jni_shim STATIC jni_shim.cpp)
-target_link_libraries(tonic_jni_shim PUBLIC jnivm logger)
-target_compile_options(tonic_jni_shim PRIVATE -Wall -Wextra)
-
 add_library(tonic_egl_headless STATIC egl_headless.cpp)
 target_link_libraries(tonic_egl_headless PUBLIC ${CMAKE_DL_LIBS} pthread)
 target_compile_options(tonic_egl_headless PRIVATE -Wall -Wextra)
@@ -65,12 +61,38 @@ target_link_libraries(tonic_opensl PUBLIC pthread)
 add_library(tonic_audio_smoke STATIC audio_smoke.cpp)
 target_link_libraries(tonic_audio_smoke PUBLIC tonic_aaudio tonic_opensl)
 
-add_library(tonic_game_activity STATIC game_activity.cpp)
-target_compile_options(tonic_game_activity PRIVATE -Wall -Wextra)
+# Non-audio, non-desktop Bionic/glibc boundary shims adapted from Cordial.
+# legacy_stdio.cpp calls back into Rust's `cordial_legacy_sf_base/stride`,
+# which is exported by tonic-runtime's bionic module; native CTest does not
+# link this archive directly.
+add_library(tonic_liblog STATIC
+  liblog.cpp
+  system_paths.cpp
+  netdb_compat.cpp
+  foreign_alloc.cpp
+  legacy_stdio.cpp)
+target_compile_options(tonic_liblog PRIVATE -Wall -Wextra)
+target_link_libraries(tonic_liblog PUBLIC pthread)
+
+# libjnivm Android framework + virtual GameActivity bridge.
+add_library(tonic_jni_shim STATIC
+  jni_shim.cpp
+  android_classes.cpp
+  game_activity.cpp
+  init_params.cpp
+  cookies.cpp
+  deeplink.cpp
+  local_storage.cpp
+  platform_classes.cpp
+  battery.cpp
+  unanswered_classes.cpp
+  desktop_stubs.cpp)
+target_link_libraries(tonic_jni_shim PUBLIC jnivm logger tonic_aaudio)
+target_compile_options(tonic_jni_shim PRIVATE -Wall -Wextra)
 
 install(TARGETS tonic_linker_shim tonic_jni_shim tonic_elf_probe
         tonic_egl_headless tonic_aaudio tonic_opensl tonic_audio_smoke
-        tonic_game_activity jnivm logger linker
+        tonic_liblog jnivm logger linker
         ARCHIVE DESTINATION lib)
 
 option(TONIC_BUILD_NATIVE_TESTS "Build and run native C++ smoke tests" OFF)
@@ -92,9 +114,13 @@ if(TONIC_BUILD_NATIVE_TESTS)
     tonic_egl_headless
     tonic_aaudio
     tonic_opensl
-    tonic_game_activity
+    tonic_jni_shim
     ${CMAKE_DL_LIBS}
     pthread)
   target_compile_options(tonic_headless_test PRIVATE -Wall -Wextra -UNDEBUG)
   add_test(NAME tonic_headless_test COMMAND tonic_headless_test)
+
+  add_executable(tonic_foreign_alloc_test foreign_alloc_test.cpp foreign_alloc.cpp)
+  target_compile_options(tonic_foreign_alloc_test PRIVATE -Wall -Wextra -UNDEBUG)
+  add_test(NAME tonic_foreign_alloc_test COMMAND tonic_foreign_alloc_test)
 endif()

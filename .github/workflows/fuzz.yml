@@ -42,7 +42,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home
             fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.toml', 'crates/tonic-core/Cargo.toml') }}
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.toml', 'crates/tonic-core/Cargo.toml', 'crates/tonic-runtime/Cargo.toml', 'crates/tonic-runtime/docs/analysis/undefined-symbols.tsv') }}
           restore-keys: |
             ${{ runner.os }}-fuzz-
 
@@ -70,11 +70,12 @@ jobs:
               clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
                 -fsanitize=fuzzer,address,undefined \
                 native/aaudio.cpp native/opensles.cpp native/game_activity.cpp \
+                -DTONIC_FUZZ_VIRTUAL_WINDOW_ONLY \
                 native/fuzz/fuzz_headless_bridge.cpp \
                 -o /tmp/fuzz_headless_bridge
               /tmp/fuzz_headless_bridge -max_total_time="$FUZZ_SECONDS" -max_len=4096
 
-              for target in fuzz_deeplink fuzz_cookies fuzz_fflags fuzz_ipc; do
+              for target in fuzz_deeplink fuzz_cookies fuzz_fflags fuzz_ipc fuzz_elf fuzz_apk; do
                 echo "=== cargo-fuzz: $target ==="
                 cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -max_len=4096
               done

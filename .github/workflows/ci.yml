@@ -89,7 +89,7 @@ jobs:
                 -DCMAKE_CXX_COMPILER=clang++ \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DTONIC_BUILD_NATIVE_TESTS=ON
-              cmake --build /tmp/build-native --target tonic_native_test tonic_headless_test
+              cmake --build /tmp/build-native --target tonic_native_test tonic_headless_test tonic_foreign_alloc_test
               ctest --test-dir /tmp/build-native --output-on-failure
             '
 

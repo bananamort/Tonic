@@ -970,4 +970,11 @@ const char* tonic_headless_egl_last_error(void) {
     return g_last_error;
 }
 
+const void* tonic_egl_headless_symbols(size_t* count) {
+    if (count != nullptr) {
+        *count = sizeof(kOurEglProcs) / sizeof(kOurEglProcs[0]);
+    }
+    return kOurEglProcs;
+}
+
 }  // extern "C"

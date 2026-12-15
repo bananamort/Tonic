@@ -22,6 +22,23 @@ GPL-3.0-or-later license. Specifically adapted here:
   `flags.rs`, and `flag_document.rs` (redacted `Jar`, `to_settable`, `host_of`, full
   `roblox-player:` translation, scalar `flags.json` validation; desktop keyring/GTK/plugin UI
   omitted).
+- `crates/tonic-runtime/src/{elf,symtab,stubs,ffi_util,unimplemented,apk,apk_signature,sha256,version}.rs`,
+  `crates/tonic-runtime/src/bionic/*`, `crates/tonic-runtime/src/android/{mod,looper,input,system,asset,config}.rs`,
+  `crates/tonic-runtime/build.rs`, `crates/tonic-runtime/docs/analysis/undefined-symbols.tsv`, and
+  `crates/tonic-runtime/packaging/trust/roblox-signing-certificates.json` adapted from Cordial's
+  `cordial-runtime`/`cordial-update` (GTK4/Wayland/X11/desktop UI/Deno/Secret Service/VR/`dynarmic`
+  and audio-daemon integration stripped; symtab routes EGL to Tonic's headless adapter, GLES2 to
+  host Mesa, audio to Tonic's null sinks, and withholds Vulkan).
+- `native/{liblog,system_paths,netdb_compat,legacy_stdio,foreign_alloc,local_storage,cookies,deeplink}.cpp`
+  and `native/foreign_alloc_test.cpp` adapted from Cordial's non-desktop/non-audio shims
+  (`local_storage.cpp`'s keyring bridge replaced with a process-local in-memory store).
+- `native/{android_classes,init_params,game_activity,platform_classes,battery,unanswered_classes}.cpp`
+  and `native/insets.h` adapted from Cordial's libjnivm framework layer, with accessibility,
+  clipboard, and PipeWire audio classes replaced by `native/desktop_stubs.cpp` (whose
+  `org.fmod.FMOD.supportsAAudio()` answer is backed by Tonic's silent-null AAudio sink). Tonic's
+  virtual GameActivity/ANativeWindow bridge lives in the same `native/game_activity.cpp`.
+- `crates/tonic-linker-sys/src/game_activity.rs` AGDK/JNI bindings adapted from Cordial's
+  `cordial-linker-sys`.
 
 GameActivity lifecycle/focus sequencing and the pure-CPU EGL/GLES3 adapter in `native/` are
 informed by Cordial's native runtime.
