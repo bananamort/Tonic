@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Pure-safe control-plane primitives for Tonic:
-//! deeplink translation, cookie normalization, FFlag validation, and supervisor IPC framing.
+//! Pure-safe control-plane primitives for Tonic, adapted from Cordial's
+//! deeplink, cookie and FastFlag modules (GPL-3.0-or-later) plus supervisor
+//! IPC framing.
 
 pub mod cookies;
 pub mod deeplink;

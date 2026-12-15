@@ -1,10 +1,13 @@
 #include "elf_probe.h"
+#include "log.h"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
 #include <jni.h>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -12,8 +15,8 @@ void tonic_linker_init();
 void* tonic_jni_create_vm();
 void* tonic_jni_env();
 void* tonic_jni_thread_env();
-void tonic_jni_destroy_vm();
-void tonic_jni_set_unresolved_sink(void (*sink)(unsigned int, const char*));
+void* tonic_jni_process_env();
+int tonic_jni_call_onload(void* fn, char* err, size_t err_len);
 }
 
 namespace {
@@ -65,6 +68,26 @@ std::vector<uint8_t> build_synthetic_elf(bool with_relr) {
     return buf;
 }
 
+jint fake_onload(JavaVM* vm, void*) {
+    assert(vm != nullptr);
+    assert(vm->functions != nullptr);
+    assert(vm->functions->reserved0 != nullptr);
+    return JNI_VERSION_1_6;
+}
+
+jint throwing_onload(JavaVM*, void*) {
+    throw std::runtime_error("boom");
+}
+
+bool g_sink_seen = false;
+unsigned int g_sink_kind = 99;
+
+void unresolved_sink(unsigned int kind, const char* detail) {
+    g_sink_kind = kind;
+    g_sink_seen = detail != nullptr &&
+                  std::strstr(detail, "Constructed Unresolved symbol") != nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -72,10 +95,39 @@ int main() {
 
     void* vm = tonic_jni_create_vm();
     assert(vm != nullptr);
+    assert(tonic_jni_create_vm() == vm);
+
     auto* env = static_cast<JNIEnv*>(tonic_jni_thread_env());
     assert(env != nullptr);
     assert(env->GetVersion() == JNI_VERSION_1_6);
-    tonic_jni_destroy_vm();
+    assert(env->functions != nullptr);
+    assert(env->functions->reserved0 != nullptr);
+    assert(tonic_jni_env() != nullptr);
+    assert(tonic_jni_process_env() != nullptr);
+
+    bool worker_ok = false;
+    std::thread worker([&] {
+        auto* thread_env = static_cast<JNIEnv*>(tonic_jni_thread_env());
+        worker_ok = thread_env != nullptr && thread_env->GetVersion() == JNI_VERSION_1_6;
+    });
+    worker.join();
+    assert(worker_ok);
+
+    char err[128] = {};
+    assert(tonic_jni_call_onload(reinterpret_cast<void*>(&fake_onload), err,
+                                 sizeof(err)) == JNI_VERSION_1_6);
+    assert(tonic_jni_call_onload(reinterpret_cast<void*>(&throwing_onload), err,
+                                 sizeof(err)) == -2);
+    assert(std::strstr(err, "boom") != nullptr);
+    assert(tonic_jni_call_onload(nullptr, err, sizeof(err)) == -1);
+
+    tonic_jni_set_unresolved_sink(unresolved_sink);
+    Log::debug("JNIVM", "Constructed Unresolved symbol, Class=`x`, Method=`y`");
+    assert(g_sink_seen && g_sink_kind == 0);
+    g_sink_seen = false;
+    Log::debug("JNIVM", "ordinary line");
+    assert(!g_sink_seen);
+    tonic_jni_set_unresolved_sink(nullptr);
 
     TonicElfInfo info{};
     const uint8_t bad[4] = {0, 1, 2, 3};

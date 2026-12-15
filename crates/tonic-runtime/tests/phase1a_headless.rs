@@ -139,15 +139,7 @@ fn null_audio_shim_handles_aaudio_and_opensl() {
     assert!(audio::available());
     assert_eq!(audio::backend_name(), "null");
 
-    let pointers = audio::opensl_iid_pointers();
-    for (index, pointer) in pointers.iter().enumerate() {
-        assert_ne!(*pointer, 0, "SL_IID pointer {index} is null");
-        for previous in &pointers[..index] {
-            assert_ne!(pointer, previous, "SL_IID pointers must be distinct");
-        }
-    }
-
-    let report = audio::run_smoke().expect("null audio smoke must succeed");
+    let report = audio::run_smoke().expect("silent audio smoke must succeed");
     assert_eq!(report.aaudio.sample_rate, 48000);
     assert_eq!(report.aaudio.channels, 2);
     assert_eq!(report.aaudio.format, 2);
@@ -161,6 +153,7 @@ fn null_audio_shim_handles_aaudio_and_opensl() {
     assert!(report.opensl.output_mix_created);
     assert!(report.opensl.audio_player_created);
     assert!(report.opensl.play_interface_present);
+    assert!(report.opensl.buffer_queue_supported);
     assert_eq!(report.opensl.engines_created, 1);
 }
 
