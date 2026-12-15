@@ -29,8 +29,6 @@ extern "C" void cordial_unimplemented_record(unsigned int kind,
 
 namespace cordial {
 
-void register_messagebus_classes(jnivm::ENV* env);
-
 namespace {
 
 using jnivm::Class;
@@ -190,9 +188,9 @@ public:
 
 void register_accessibility_classes(jnivm::ENV*) {}
 
-void register_clipboard_classes(jnivm::ENV* env) {
-    register_messagebus_classes(env);
-}
+// Tonic has no clipboard surface; the shared message-bus classes are
+// registered directly from `cordial_register_android_classes`.
+void register_clipboard_classes(jnivm::ENV*) {}
 
 void register_audio_classes(jnivm::ENV* env) {
     FmodAudio::Register(env);

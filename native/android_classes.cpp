@@ -1592,6 +1592,13 @@ namespace cordial {
 void register_clipboard_classes(jnivm::ENV* env);
 }
 
+// Defined in messagebus.cpp. Registered directly rather than through the
+// clipboard placeholder so the message-bus classes are visibly installed once
+// from cordial_register_android_classes.
+namespace cordial {
+void register_messagebus_classes(jnivm::ENV* env);
+}
+
 // Defined in local_storage.cpp. Separate for the same reason as the three
 // above, and specifically because that file's header has to carry the
 // distinction between `RbxStorage` (the content cache, unrelated) and
@@ -2152,6 +2159,7 @@ extern "C" void cordial_register_android_classes(void* env_ptr) {
     cordial::register_cookie_classes(env);
     cordial::register_audio_classes(env);
     cordial::register_clipboard_classes(env);
+    cordial::register_messagebus_classes(env);
     cordial::register_shared_preferences(env);
     cordial::register_permission_checks(env);
     cordial::register_local_storage_classes(env);
