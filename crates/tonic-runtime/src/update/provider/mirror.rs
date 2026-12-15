@@ -426,6 +426,9 @@ fn urls_in(record: &[u8]) -> Vec<String> {
         };
         let x = at + found;
         let begin = x + 4 + 2;
+        if begin > record.len() {
+            break;
+        }
         let mut j = begin;
         while j < record.len() && url_byte(record[j]) {
             j += 1;
@@ -993,6 +996,13 @@ mod tests {
         d.extend_from_slice(b"\x001.2.3\x3a");
         let names: Vec<String> = versions_in(&d).into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["2.738.1397", "2.734.917"]);
+    }
+
+    #[test]
+    fn a_truncated_apkj_marker_does_not_panic() {
+        assert!(urls_in(b"APKJ").is_empty());
+        assert!(urls_in(b"APKJ\x00").is_empty());
+        assert!(urls_in(b"APKJ\x00\x00").is_empty());
     }
 
     #[test]
