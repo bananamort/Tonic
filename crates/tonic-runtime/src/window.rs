@@ -41,7 +41,7 @@ impl VirtualWindow {
     }
 
     pub fn start(width: i32, height: i32, format: i32) -> Result<Self, String> {
-        ffi::start(width, height, format)
+        ffi::start_virtual(width, height, format)
             .map_err(|code| format!("GameActivity start failed ({code})"))?;
         let handle = ffi::anative_window_from_surface();
         if handle == 0 {

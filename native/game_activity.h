@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -51,6 +52,9 @@ int32_t ANativeWindow_setBuffersGeometry(void* window, int32_t width,
 int32_t ANativeWindow_lock(void* window, void* outBuffer,
                            void* inOutDirtyBounds);
 int32_t ANativeWindow_unlockAndPost(void* window);
+
+// Table of {const char* name, void* address} ANativeWindow_* entries for symtab.
+const void* tonic_game_activity_symbols(size_t* count);
 
 #ifdef __cplusplus
 }

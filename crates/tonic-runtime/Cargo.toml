@@ -1,6 +1,6 @@
 [package]
 name = "tonic-runtime"
-description = "Headless CPU-only runtime worker entrypoint and bootstrap checks"
+description = "Headless CPU-only runtime worker, symbol routing, Android/EGL/audio shims, APK tooling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,3 +12,10 @@ workspace = true
 [dependencies]
 tonic-core = { path = "../tonic-core" }
 tonic-linker-sys = { path = "../tonic-linker-sys" }
+serde_json = "1"
+sha2 = "=0.10.9"
+ring = "=0.17.14"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+libc = "0.2"

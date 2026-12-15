@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tonic-core = { path = "../crates/tonic-core" }
+tonic-runtime = { path = "../crates/tonic-runtime" }
 
 [[bin]]
 name = "fuzz_deeplink"
@@ -35,6 +36,20 @@ bench = false
 [[bin]]
 name = "fuzz_ipc"
 path = "fuzz_targets/fuzz_ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_elf"
+path = "fuzz_targets/fuzz_elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_apk"
+path = "fuzz_targets/fuzz_apk.rs"
 test = false
 doc = false
 bench = false

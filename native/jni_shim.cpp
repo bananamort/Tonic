@@ -16,6 +16,12 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+extern "C" void cordial_register_android_classes(void* env);
+namespace cordial {
+void register_game_activity_classes(jnivm::ENV* env);
+void register_init_params_classes(jnivm::ENV* env);
+}  // namespace cordial
+
 namespace {
 
 std::unique_ptr<jnivm::VM> g_vm;
@@ -122,6 +128,12 @@ void* tonic_jni_create_vm() {
     }
     std::set_terminate(report_terminate);
     g_vm = std::make_unique<jnivm::VM>();
+    auto env = g_vm->GetEnv();
+    if (env) {
+        cordial_register_android_classes(env.get());
+        cordial::register_game_activity_classes(env.get());
+        cordial::register_init_params_classes(env.get());
+    }
     g_real_vm = g_vm->GetJavaVM();
     g_real_iface = g_real_vm->functions;
 
@@ -213,3 +225,20 @@ int tonic_jni_call_onload(void* fn, char* err, size_t err_len) {
 }
 
 }  // extern "C"
+
+namespace cordial {
+jnivm::ENV* process_env() {
+    if (!g_real_vm) {
+        return nullptr;
+    }
+    JNIEnv* env = nullptr;
+    if (g_real_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        return nullptr;
+    }
+    try {
+        return jnivm::ENV::FromJNIEnv(env);
+    } catch (...) {
+        return nullptr;
+    }
+}
+}  // namespace cordial

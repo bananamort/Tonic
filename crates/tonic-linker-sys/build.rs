@@ -76,12 +76,12 @@ fn main() {
     println!("cargo:rustc-link-lib=static=tonic_jni_shim");
     println!("cargo:rustc-link-lib=static=jnivm");
     println!("cargo:rustc-link-lib=static=logger");
+    println!("cargo:rustc-link-lib=static=tonic_liblog");
     println!("cargo:rustc-link-lib=static=tonic_elf_probe");
     println!("cargo:rustc-link-lib=static=tonic_egl_headless");
     println!("cargo:rustc-link-lib=static=tonic_audio_smoke");
     println!("cargo:rustc-link-lib=static=tonic_aaudio");
     println!("cargo:rustc-link-lib=static=tonic_opensl");
-    println!("cargo:rustc-link-lib=static=tonic_game_activity");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=z");
     println!("cargo:rustc-link-lib=dylib=dl");

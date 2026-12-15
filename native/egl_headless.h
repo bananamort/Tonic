@@ -43,6 +43,9 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
 
 const char* tonic_headless_egl_last_error(void);
 
+// Table of {const char* name, void* address} pairs for symtab routing.
+const void* tonic_egl_headless_symbols(size_t* count);
+
 #ifdef __cplusplus
 }
 #endif

@@ -421,4 +421,55 @@ uint64_t tonic_aaudio_streams_closed(void) {
     return g_streams_closed.load(std::memory_order_relaxed);
 }
 
+struct TonicAudioSymbol {
+    const char* name;
+    void* address;
+};
+
+static const TonicAudioSymbol kTonicAaudioSymbols[] = {
+    {"AAudio_createStreamBuilder", reinterpret_cast<void*>(&AAudio_createStreamBuilder)},
+    {"AAudioStreamBuilder_delete", reinterpret_cast<void*>(&AAudioStreamBuilder_delete)},
+    {"AAudioStreamBuilder_openStream",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_openStream)},
+    {"AAudioStreamBuilder_setBufferCapacityInFrames",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setBufferCapacityInFrames)},
+    {"AAudioStreamBuilder_setDataCallback",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setDataCallback)},
+    {"AAudioStreamBuilder_setDirection",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setDirection)},
+    {"AAudioStreamBuilder_setErrorCallback",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setErrorCallback)},
+    {"AAudioStreamBuilder_setFormat",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setFormat)},
+    {"AAudioStreamBuilder_setInputPreset",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setInputPreset)},
+    {"AAudioStreamBuilder_setPerformanceMode",
+     reinterpret_cast<void*>(&AAudioStreamBuilder_setPerformanceMode)},
+    {"AAudioStreamBuilder_setUsage", reinterpret_cast<void*>(&AAudioStreamBuilder_setUsage)},
+    {"AAudioStream_close", reinterpret_cast<void*>(&AAudioStream_close)},
+    {"AAudioStream_getBufferCapacityInFrames",
+     reinterpret_cast<void*>(&AAudioStream_getBufferCapacityInFrames)},
+    {"AAudioStream_getBufferSizeInFrames",
+     reinterpret_cast<void*>(&AAudioStream_getBufferSizeInFrames)},
+    {"AAudioStream_getChannelCount",
+     reinterpret_cast<void*>(&AAudioStream_getChannelCount)},
+    {"AAudioStream_getFormat", reinterpret_cast<void*>(&AAudioStream_getFormat)},
+    {"AAudioStream_getFramesPerBurst",
+     reinterpret_cast<void*>(&AAudioStream_getFramesPerBurst)},
+    {"AAudioStream_getSampleRate", reinterpret_cast<void*>(&AAudioStream_getSampleRate)},
+    {"AAudioStream_getState", reinterpret_cast<void*>(&AAudioStream_getState)},
+    {"AAudioStream_getXRunCount", reinterpret_cast<void*>(&AAudioStream_getXRunCount)},
+    {"AAudioStream_read", reinterpret_cast<void*>(&AAudioStream_read)},
+    {"AAudioStream_requestPause", reinterpret_cast<void*>(&AAudioStream_requestPause)},
+    {"AAudioStream_requestStart", reinterpret_cast<void*>(&AAudioStream_requestStart)},
+    {"AAudioStream_requestStop", reinterpret_cast<void*>(&AAudioStream_requestStop)},
+    {"AAudioStream_setBufferSizeInFrames",
+     reinterpret_cast<void*>(&AAudioStream_setBufferSizeInFrames)},
+};
+
+const TonicAudioSymbol* tonic_aaudio_symbols(size_t* count) {
+    if (count) *count = sizeof(kTonicAaudioSymbols) / sizeof(kTonicAaudioSymbols[0]);
+    return kTonicAaudioSymbols;
+}
+
 }  // extern "C"

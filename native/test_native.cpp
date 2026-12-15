@@ -105,6 +105,19 @@ int main() {
     assert(tonic_jni_env() != nullptr);
     assert(tonic_jni_process_env() != nullptr);
 
+    // The adapted Cordial framework layer registers org.fmod.FMOD; its
+    // supportsAAudio() predicate is backed by Tonic's silent-null AAudio sink.
+    jclass fmod = env->FindClass("org/fmod/FMOD");
+    assert(fmod != nullptr);
+    assert(env->ExceptionCheck() == JNI_FALSE);
+    jmethodID check_init = env->GetStaticMethodID(fmod, "checkInit", "()Z");
+    assert(check_init != nullptr);
+    assert(env->CallStaticBooleanMethod(fmod, check_init) == JNI_TRUE);
+    jmethodID supports_aaudio =
+        env->GetStaticMethodID(fmod, "supportsAAudio", "()Z");
+    assert(supports_aaudio != nullptr);
+    assert(env->CallStaticBooleanMethod(fmod, supports_aaudio) == JNI_TRUE);
+
     bool worker_ok = false;
     std::thread worker([&] {
         auto* thread_env = static_cast<JNIEnv*>(tonic_jni_thread_env());
