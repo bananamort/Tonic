@@ -115,7 +115,10 @@ mod tests {
             Some("apis.roblox.com".to_string())
         );
         assert_eq!(host_of("http://[::1]:8080/health"), Some("::1".to_string()));
-        assert_eq!(host_of("https://api.example/x"), Some("api.example".to_string()));
+        assert_eq!(
+            host_of("https://api.example/x"),
+            Some("api.example".to_string())
+        );
         assert_eq!(host_of("not a url"), None);
         assert_eq!(host_of("https:///missing-host"), None);
     }

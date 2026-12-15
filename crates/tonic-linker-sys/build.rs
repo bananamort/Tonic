@@ -32,7 +32,10 @@ fn main() {
         "bionic",
         &linker,
         &root.join("patches"),
-        &["0001-map-engine-text-read-only", "0005-parse-relr-dynamic-tags"],
+        &[
+            "0001-map-engine-text-read-only",
+            "0005-parse-relr-dynamic-tags",
+        ],
     );
 
     let host_wants_u128 = cfg!(target_arch = "aarch64")

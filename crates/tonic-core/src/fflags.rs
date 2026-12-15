@@ -125,8 +125,10 @@ pub fn kind_of(name: &str) -> Kind {
 
 /// The value to store for `raw` under `name`, or why it cannot be.
 pub fn check(name: &str, raw: &str) -> Result<String, String> {
-    reason_to_refuse(name, raw)
-        .map_or_else(|| Ok(normalise(name, raw)), |why| Err(format!("{name}: {why}")))
+    reason_to_refuse(name, raw).map_or_else(
+        || Ok(normalise(name, raw)),
+        |why| Err(format!("{name}: {why}")),
+    )
 }
 
 fn reason_to_refuse(name: &str, raw: &str) -> Option<String> {
@@ -138,16 +140,12 @@ fn reason_to_refuse(name: &str, raw: &str) -> Option<String> {
     }
     let value = raw.trim();
     match kind_of(name) {
-        Kind::Bool if !matches!(value.to_ascii_lowercase().as_str(), "true" | "false") => {
-            Some(format!(
-                "a boolean flag, so it takes True or False, not {value:?}"
-            ))
-        }
-        Kind::Int if whole_number(value).is_none() => {
-            Some(format!(
-                "a number flag, so it takes a whole number, not {value:?}"
-            ))
-        }
+        Kind::Bool if !matches!(value.to_ascii_lowercase().as_str(), "true" | "false") => Some(
+            format!("a boolean flag, so it takes True or False, not {value:?}"),
+        ),
+        Kind::Int if whole_number(value).is_none() => Some(format!(
+            "a number flag, so it takes a whole number, not {value:?}"
+        )),
         _ => None,
     }
 }
@@ -249,7 +247,10 @@ pub fn low_detail_headless_preset(target_fps: u16) -> BTreeMap<String, String> {
         "DFIntTaskSchedulerTargetFps".to_string(),
         target_fps.to_string(),
     );
-    map.insert("FFlagDebugDisableTelemetryV2Stat".to_string(), "True".into());
+    map.insert(
+        "FFlagDebugDisableTelemetryV2Stat".to_string(),
+        "True".into(),
+    );
     map
 }
 
@@ -273,7 +274,10 @@ mod tests {
             r#"{"DFIntTaskSchedulerTargetFps": 4, "FFlagTest": true, "FLogAudio": "Info"}"#,
         )
         .unwrap();
-        assert_eq!(ok.get("DFIntTaskSchedulerTargetFps"), Some(&"4".to_string()));
+        assert_eq!(
+            ok.get("DFIntTaskSchedulerTargetFps"),
+            Some(&"4".to_string())
+        );
         assert_eq!(ok.get("FFlagTest"), Some(&"True".to_string()));
         assert_eq!(ok.get("FLogAudio"), Some(&"Info".to_string()));
 
@@ -360,7 +364,10 @@ mod tests {
     #[test]
     fn text_and_unknown_flags_take_anything_and_a_bad_name_is_refused() {
         assert_eq!(check("FStringX", ".*").unwrap(), ".*");
-        assert_eq!(check("TonicX", "anything at all").unwrap(), "anything at all");
+        assert_eq!(
+            check("TonicX", "anything at all").unwrap(),
+            "anything at all"
+        );
         assert!(check("", "1").is_err());
         assert!(check("FFlag A", "True").is_err());
     }

@@ -162,7 +162,9 @@ pub fn last_error() -> String {
         return "unknown headless EGL error".to_string();
     }
     // SAFETY: `raw` is non-null and NUL-terminated by the C API contract.
-    unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn egl_error_code() -> i32 {
@@ -243,7 +245,9 @@ impl GlApi {
         }
         // SAFETY: GL returns a NUL-terminated string owned by the driver while
         // the context remains current.
-        Ok(unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned())
+        Ok(unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned())
     }
 
     fn error(&self) -> u32 {
@@ -334,14 +338,15 @@ impl HeadlessEgl {
         if surface.is_null() {
             let err = egl_error_code();
             cleanup_display(display, ptr::null_mut(), ptr::null_mut());
-            return Err(format!("eglCreateWindowSurface failed (EGL error {err:#x})"));
+            return Err(format!(
+                "eglCreateWindowSurface failed (EGL error {err:#x})"
+            ));
         }
 
         let context_attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
         // SAFETY: valid display/config, EGL_NO_CONTEXT and NUL-terminated attrs.
-        let context = unsafe {
-            eglCreateContext(display, config, EGL_NO_CONTEXT, context_attribs.as_ptr())
-        };
+        let context =
+            unsafe { eglCreateContext(display, config, EGL_NO_CONTEXT, context_attribs.as_ptr()) };
         if context.is_null() {
             let err = egl_error_code();
             cleanup_display(display, surface, ptr::null_mut());
@@ -447,7 +452,10 @@ impl HeadlessEgl {
                     ptr::null_mut(),
                 )
             };
-            return Err(format!("read_frame_rgba unavailable ({rc}): {}", last_error()));
+            return Err(format!(
+                "read_frame_rgba unavailable ({rc}): {}",
+                last_error()
+            ));
         }
         let width_usize = usize::try_from(self.virtual_width)
             .map_err(|_| "invalid virtual frame width".to_string())?;
@@ -521,7 +529,12 @@ impl Drop for HeadlessEgl {
         // SAFETY: all handles were created by this session and stay live until
         // this drop; the current context is cleared before objects are freed.
         unsafe {
-            eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            eglMakeCurrent(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
             if !self.context.is_null() {
                 eglDestroyContext(self.display, self.context);
             }

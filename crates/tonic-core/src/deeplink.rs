@@ -244,10 +244,7 @@ pub fn translate(url: &JoinUrl) -> Translated {
         Err(e) => return Translated::Refused(format!("its placelauncherurl {e}")),
     };
 
-    let query = launcher
-        .split_once('?')
-        .map(|(_, q)| q)
-        .unwrap_or_default();
+    let query = launcher.split_once('?').map(|(_, q)| q).unwrap_or_default();
     let mut place = None;
     let mut server: Vec<(&'static str, &str)> = Vec::new();
     let mut blocking: Vec<&str> = Vec::new();
@@ -490,10 +487,7 @@ mod tests {
         let u = validate("roblox-player:1+gameinfo:AAAA+BBBB==+launchmode:play").unwrap();
         let d = u.describe();
         assert!(!d.contains("BBBB"), "{d}");
-        assert!(
-            d.contains("gameinfo") && d.contains("launchmode"),
-            "{d}"
-        );
+        assert!(d.contains("gameinfo") && d.contains("launchmode"), "{d}");
     }
 
     #[test]
@@ -507,10 +501,7 @@ mod tests {
                     dropped.contains(&"browserTrackerId".to_string()),
                     "{dropped:?}"
                 );
-                assert!(
-                    !dropped.contains(&"placeId".to_string()),
-                    "{dropped:?}"
-                );
+                assert!(!dropped.contains(&"placeId".to_string()), "{dropped:?}");
             }
             other => panic!("a plain play link should translate: {other:?}"),
         }
@@ -554,7 +545,11 @@ mod tests {
             match translate(&validate(&desktop(query)).unwrap()) {
                 Translated::To { url, .. } => {
                     let want = format!("placeId=1818&{engine_key}=abc");
-                    assert!(url.expose().contains(&want), "{query} gave {}", url.expose());
+                    assert!(
+                        url.expose().contains(&want),
+                        "{query} gave {}",
+                        url.expose()
+                    );
                 }
                 other => panic!("{query} should translate: {other:?}"),
             }

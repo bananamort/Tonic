@@ -209,7 +209,7 @@ void fuzz_opensl(const uint8_t* data, size_t size) {
     };
     SLDataLocator_OutputMix sink_locator = {
         SL_DATALOCATOR_OUTPUTMIX,
-        (d2 & 2) ? static_cast<void*>(mix) : nullptr,
+        (d2 & 2) ? const_cast<void*>(static_cast<const void*>(mix)) : nullptr,
     };
     SLDataSource source = {
         &src_locator,
