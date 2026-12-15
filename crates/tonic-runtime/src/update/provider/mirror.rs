@@ -534,7 +534,7 @@ fn versions_in(d: &[u8]) -> Vec<Available> {
             });
         }
     }
-    out.sort_by(|a, b| b.code.cmp(&a.code));
+    out.sort_by_key(|a| std::cmp::Reverse(a.code));
     out
 }
 

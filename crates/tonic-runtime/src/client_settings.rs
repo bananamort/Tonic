@@ -22,14 +22,6 @@ fn cache_base() -> PathBuf {
         .join("tonic")
 }
 
-fn cache_path() -> PathBuf {
-    cache_base().join("clientsettings.json")
-}
-
-fn engine_cache_path() -> PathBuf {
-    cache_base().join("enginesettings.json")
-}
-
 fn fetch_and_decompress_with(
     url: &str,
     fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,

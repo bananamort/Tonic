@@ -203,11 +203,13 @@ impl Trigger {
     }
 }
 
+pub type CallHook = Box<dyn Fn(&str) -> Result<i32, String> + Send>;
+
 /// What a worker needs from the outside, as closures so a test can supply an
 /// engine that is not there.
 pub struct Hooks {
     /// Hands the engine a settings document; the result is its return code.
-    pub call: Box<dyn Fn(&str) -> Result<i32, String> + Send>,
+    pub call: CallHook,
     /// Builds the document to hand over, or says there is nothing to keep.
     pub document:
         Box<dyn Fn(bool) -> Result<Option<crate::client_settings::Reapply>, String> + Send>,

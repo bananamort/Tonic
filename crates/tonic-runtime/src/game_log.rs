@@ -171,13 +171,17 @@ fn newest_log(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "log") {
+        if !path.extension().map(|e| e == "log").unwrap_or(false) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+        let replace = match &best {
+            None => true,
+            Some((t, _)) => modified > *t,
+        };
+        if replace {
             best = Some((modified, path));
         }
     }

@@ -56,15 +56,14 @@ pub enum Command {
     Help,
 }
 
-fn value(
-    args: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
-    flag: &str,
-) -> Result<String, String> {
+type ArgIter<'a> = std::iter::Peekable<std::iter::Cloned<std::slice::Iter<'a, String>>>;
+
+fn value(args: &mut ArgIter<'_>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
-    let mut iter = args.to_vec().into_iter().peekable();
+    let mut iter = args.iter().cloned().peekable();
     let Some(first) = iter.next() else {
         return Ok(Command::Smoke);
     };
@@ -81,9 +80,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
-fn parse_fetch(
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
-) -> Result<Command, String> {
+fn parse_fetch(iter: &mut ArgIter<'_>) -> Result<Command, String> {
     let mut opt = FetchApkOptions {
         apk_url: None,
         sha256: None,
@@ -104,10 +101,7 @@ fn parse_fetch(
     Ok(Command::FetchApk(opt))
 }
 
-fn parse_engine(
-    first: String,
-    iter: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
-) -> Result<Command, String> {
+fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String> {
     let mut apk = None;
     let mut lib_dir = None;
     let mut profile = crate::profile::DEFAULT_NAME.to_string();

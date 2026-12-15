@@ -41,9 +41,8 @@ pub(crate) fn save(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
     let mut perms = std::fs::metadata(&tmp)?.permissions();
     perms.set_mode(0o600);
     std::fs::set_permissions(&tmp, perms)?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    std::fs::rename(&tmp, &target).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-        e
     })
 }
 

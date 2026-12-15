@@ -229,8 +229,8 @@ fn probe(lib: tonic_linker_sys::Library) {
     for name in GETTERS {
         match lib.symbol(&format!("{prefix}{name}")) {
             None => println!("[deeplink probe] {name}: not exported"),
-            // SAFETY: resolved zero-argument string getter export.
             Some(f) => {
+                // SAFETY: resolved zero-argument string getter export.
                 match unsafe { tonic_linker_sys::game_activity::call_static_ret_string(f, LINKING) }
                 {
                     Ok(v) => println!("[deeplink probe] {name} -> {v:?}"),

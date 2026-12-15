@@ -118,11 +118,6 @@ pub fn placeholder(what: &str, returned: &str) {
 /// # Safety
 /// `detail` must be a NUL-terminated C string valid for the duration of the
 /// call. It is copied before returning.
-/// Keep the C symbol in the final link so native shims can report through it.
-#[used]
-#[allow(dead_code)]
-static C_ENTRY_ANCHOR: unsafe extern "C" fn(u32, *const c_char) = cordial_unimplemented_record;
-
 #[no_mangle]
 pub unsafe extern "C" fn cordial_unimplemented_record(kind: u32, detail: *const c_char) {
     if detail.is_null() {
@@ -134,6 +129,11 @@ pub unsafe extern "C" fn cordial_unimplemented_record(kind: u32, detail: *const 
         .into_owned();
     record(Kind::from_code(kind), text);
 }
+
+/// Keep the C symbol in the final link so native shims can report through it.
+#[used]
+#[allow(dead_code)]
+static C_ENTRY_ANCHOR: unsafe extern "C" fn(u32, *const c_char) = cordial_unimplemented_record;
 
 /// Where the report is written, beside the engine's own logs.
 ///
