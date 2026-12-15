@@ -94,6 +94,7 @@ pub fn engine_data() -> PathBuf {
 /// The lock belongs to the open file description, so keeping the returned
 /// `Claim` alive is what holds the profile. Dropping it — or the process
 /// exiting, cleanly or otherwise — releases the lock.
+#[derive(Debug)]
 pub struct Claim {
     _file: File,
     path: PathBuf,

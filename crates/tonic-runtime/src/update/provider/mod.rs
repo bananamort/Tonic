@@ -345,7 +345,6 @@ fn ensure_room(dir: &Path) -> Result<(), Unreachable> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn an_unsigned_archive_is_refused_before_it_is_returned() {

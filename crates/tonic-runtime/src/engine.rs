@@ -411,7 +411,7 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     let totals = table.totals();
     println!(
         "[engine] symbol table: {} tonic, {} host, {} stub across {} libraries",
-        totals.cordial,
+        totals.tonic,
         totals.host,
         totals.stub,
         table.libraries.len()
@@ -431,9 +431,12 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
             .collect();
         tonic_linker_sys::register(name, &symbols).map_err(|e| format!("register {name}: {e}"))?;
     }
-    tonic_linker_sys::set_library_path(&lib_dir.to_string_lossy())?;
-    let lib = tonic_linker_sys::dlopen(&library_path.to_string_lossy(), tonic_linker_sys::RTLD_NOW)
-        .map_err(|e| format!("dlopen {} failed: {e}", library_path.display()))?;
+    tonic_linker_sys::set_library_path(lib_dir.to_string_lossy().as_ref())?;
+    let lib = tonic_linker_sys::dlopen(
+        library_path.to_string_lossy().as_ref(),
+        tonic_linker_sys::RTLD_NOW,
+    )
+    .map_err(|e| format!("dlopen {} failed: {e}", library_path.display()))?;
     let (code_base, code_size) = lib.code_region();
     println!(
         "[engine] loaded base={:#x} code={:#x}+{} bytes",
