@@ -1404,16 +1404,16 @@ extern "C" fn asset_open_file_descriptor(
     fd.into_raw_fd()
 }
 
+extern "C" {
+    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+}
+
 /// A fresh `memfd` holding exactly `bytes`, positioned at the start.
 ///
 /// A short `write` is retried by `write_all`; the first version made one call
 /// and returned -1 on a short count without closing the descriptor, which is a
 /// leak for every large asset that hit it. Dropping the `File` on any failure
 /// closes it.
-extern "C" {
-    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
-}
-
 fn memfd_with(bytes: &[u8]) -> Option<OwnedFd> {
     // SAFETY: a literal name and no flags.
     let raw = unsafe { memfd_create(c"cordial-asset".as_ptr(), 0) };

@@ -32,8 +32,18 @@ fn main() {
         if let Some((_consumer, symbol)) = line.split_once('\t') {
             let s = symbol.trim();
             // libdl.so's symbols are provided by the linker itself.
-            if !s.is_empty() && !matches!(s, "dlopen" | "dlsym" | "dlclose" | "dlerror"
-                                             | "dladdr" | "dl_iterate_phdr" | "dlvsym") {
+            if !s.is_empty()
+                && !matches!(
+                    s,
+                    "dlopen"
+                        | "dlsym"
+                        | "dlclose"
+                        | "dlerror"
+                        | "dladdr"
+                        | "dl_iterate_phdr"
+                        | "dlvsym"
+                )
+            {
                 symbols.insert(s);
             }
         }
@@ -48,7 +58,11 @@ fn main() {
             "extern \"C\" fn stub_{i}() -> i64 {{ crate::stubs::hit({i}) }}"
         );
     }
-    let _ = writeln!(out, "\npub const SYMBOLS: [(&str, extern \"C\" fn() -> i64); {}] = [", symbols.len());
+    let _ = writeln!(
+        out,
+        "\npub const SYMBOLS: [(&str, extern \"C\" fn() -> i64); {}] = [",
+        symbols.len()
+    );
     for (i, s) in symbols.iter().enumerate() {
         let _ = writeln!(out, "    ({s:?}, stub_{i}),");
     }

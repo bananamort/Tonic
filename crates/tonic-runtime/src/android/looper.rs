@@ -31,6 +31,7 @@ pub static BLOCK_EXPIRED: AtomicU64 = AtomicU64::new(0);
 /// Who is polling, with what timeout, and what `epoll_wait` hands back.
 mod census {
     use super::{c_int, AtomicU64, Ordering};
+    use std::sync::OnceLock;
 
     const SLOTS: usize = 24;
 

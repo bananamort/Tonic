@@ -521,7 +521,6 @@ pub fn extract_versioned_verified(
 
 /// Cache stamping and version markers shared with `android::asset`.
 pub mod cache {
-    use super::*;
     use std::path::Path;
     use std::time::UNIX_EPOCH;
 
