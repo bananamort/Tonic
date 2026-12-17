@@ -75,9 +75,13 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// Tonic overrides still win before this list is consulted. On other
 /// architectures the list is empty until the same per-type check is done.
 ///
-/// Deliberately absent: `setjmp`/`longjmp` (`jmp_buf` is 88 bytes in bionic and
-/// 200 in glibc), the `__FD_*_chk`/`__sendto_chk` wrappers with no host symbol,
-/// signal-sets/sigaction (handled by `bionic::signal`), and non-libc hooks.
+/// Deliberately absent: the `__FD_*_chk`/`__sendto_chk` wrappers with no host
+/// symbol, signal-sets/sigaction (handled by `bionic::signal`), and non-libc
+/// hooks. `setjmp`/`longjmp` are mapped to glibc's `_setjmp`/`_longjmp`
+/// instead: glibc's full `jmp_buf` is 200 bytes against bionic's 88, while
+/// `_setjmp` stores its 64-byte register set plus the mask flag in 68 bytes.
+/// The host pair does not restore the signal mask bionic's `setjmp` saves, so
+/// that difference is recorded here rather than hidden behind the alias.
 #[cfg(target_arch = "x86_64")]
 const SAFE_HOST_LIBC: &[&str] = &[
     "_Exit",
@@ -495,7 +499,17 @@ const SAFE_HOST_LIBC: &[&str] = &[
 const SAFE_HOST_LIBC: &[&str] = &[];
 
 fn is_safe_host_libc(symbol: &str) -> bool {
-    SAFE_HOST_LIBC.binary_search(&symbol).is_ok()
+    matches!(symbol, "setjmp" | "longjmp") || SAFE_HOST_LIBC.binary_search(&symbol).is_ok()
+}
+
+/// The host libc symbol to use when a bionic name differs. `setjmp`/`longjmp`
+/// must avoid glibc's 200-byte full `jmp_buf`; see [`SAFE_HOST_LIBC`].
+fn host_libc_symbol(symbol: &str) -> &str {
+    match symbol {
+        "setjmp" => "_setjmp",
+        "longjmp" => "_longjmp",
+        _ => symbol,
+    }
 }
 
 /// libdl's surface, which the bionic linker answers itself. These must never
@@ -661,7 +675,7 @@ fn resolve(
         Class::Generic => match lookup(host_libs, symbol) {
             Some((provides, addr)) => Some((provides, addr, Source::Host)),
             None if host_libc || is_safe_host_libc(symbol) => libc
-                .and_then(|l| l.lookup(symbol))
+                .and_then(|l| l.lookup(host_libc_symbol(symbol)))
                 .map(|addr| ("libc.so", addr, Source::Host)),
             None => None,
         },
@@ -1257,9 +1271,14 @@ mod tests {
             assert_eq!(entry.source, Source::Host, "{name}");
             assert!(!entry.address.is_null(), "{name}");
         }
-        let setjmp =
-            find_entry(&table, "libc.so", "setjmp").expect("setjmp still registered in libc.so");
-        assert_eq!(setjmp.source, Source::Stub, "jmp_buf ABI differs");
+        for name in ["setjmp", "longjmp"] {
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert_eq!(entry.source, Source::Host, "{name}");
+            assert!(!entry.address.is_null(), "{name}");
+        }
+        assert_eq!(host_libc_symbol("setjmp"), "_setjmp");
+        assert_eq!(host_libc_symbol("longjmp"), "_longjmp");
         assert!(table.unprovidable.is_empty());
     }
 
