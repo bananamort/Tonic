@@ -5,7 +5,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 ## Core Requirements
 
 - **Pure CPU:** No hardware GPU (`/dev/dri`) or nested KVM virtualization required.
-- **Headless by default, optional view:** Runs without a display server or audio daemon; enables full CPU frame rendering and browser streaming only on demand.
+- **Headless by default, CPU window when opted in:** Runs without a display server or audio daemon by default, or uses Mesa CPU (`llvmpipe`) rendering in a standard Linux window (`DISPLAY` / `WAYLAND_DISPLAY`, local monitor or OS tunnel) when the user opts into visible CPU rendering.
 - **Scalable:** One isolated Linux process per instance, managed by a single supervisor with separate state, cache, logs, and control sockets.
 - **Dual-arch (`x86_64` + `arm64`):** Native-on-native APK matching host CPU (`x86_64` APK on `x86_64`; `arm64-v8a` APK on `arm64`).
 
@@ -15,15 +15,15 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
    - Process supervisor: spawn/stop, healthchecks, crash restarts, per-instance FPS/CPU budgets.
    - APK manager: fetch/verify official APKs, check signature + ABI, extract into versioned `(arch, version)` cache.
    - Isolation: per-instance workspace, `fflags.json`, logs, Unix socket, and optional egress proxy supporting TCP + UDP (e.g., SOCKS5 UDP or WireGuard, for datacenter IP mitigation).
-   - API / optional browser UI: start/stop instances and toggle live viewing from any browser.
+   - CLI / Unix control socket: start/stop instances, inspect status, capture PNG screenshots, and switch/launch `minimal` vs `cpu-render` modes (no custom web UI or built-in VNC server).
 
 2. **Worker Runtime (C/C++)**
    - Ported AOSP Bionic linker + `glibc` shim (`cordial` / `host` / `stub` symbol routing).
    - Fake-JNI (`libjnivm`) + virtual `GameActivity` keeping window focus and lifecycle alive when headless.
    - Null `AAudio` / `OpenSL ES` sink (no PipeWire/PulseAudio daemon required).
-   - **CPU Offscreen Graphics Adapter (`Lavapipe` Vulkan / `llvmpipe` or `SwiftShader` GLES, 2 modes):**
-     1. `minimal` (default): valid offscreen context with tiny target or skipped draw/present work, throttled FPS (`2-5 FPS`), normal virtual `ViewportSize`.
-     2. `cpu-render` (on-demand): full offscreen CPU rendering + frame readback for screenshots or Phase 4 browser streaming.
+   - **CPU Graphics Adapter (`llvmpipe` GLES / offscreen or windowed, 2 runtime modes):**
+     1. `minimal` (default): valid offscreen context with `64x64` target and skipped `eglSwapBuffers`, throttled FPS (`2-5 FPS`), normal `1280x720` virtual `ViewportSize`, zero display server dependency.
+     2. `cpu-render`: full CPU rendering via Mesa `llvmpipe` — opens an X11/Wayland window with normal input when `DISPLAY` or `WAYLAND_DISPLAY` is available (physical screen or SSH/remote-desktop tunnel into the OS), or renders offscreen with RGBA readback for CLI screenshots when headless.
 
 ## Host Baseline
 
@@ -42,7 +42,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 - **Phase 1 — Single `x86_64` Headless Boot:** Add null audio sink, virtual `GameActivity` focus, and offscreen `Lavapipe` / `llvmpipe` / `SwiftShader` graphics; verify joining and staying past the kick window via manual `workflow_dispatch` using cookie auth first (falling back to a paid residential proxy if IP-blocked).
 - **Phase 2 — Cheap-VPS CPU Tuning:** Add low-detail `fflags.json` preset, configurable frame pacing, and internal downscaling / draw-skipping; measure vCPU % and RSS per instance.
 - **Phase 3 — Multi-Instance Orchestrator:** Add Rust supervisor, isolated per-instance dirs, Unix control sockets, restart policies, and per-instance proxy support; verify `N` concurrent instances without collisions.
-- **Phase 4 — On-Demand Viewing & Browser Control:** Build lightweight web UI to control instances and switch a single instance between `minimal` and `cpu-render` streamed over WebSocket/WebRTC with input forwarding.
+- **Phase 4 — Windowed CPU Display Mode:** Implement windowed CPU rendering (`cpu-render` presenting onto a standard X11/Wayland display with input forwarding when `DISPLAY`/`WAYLAND_DISPLAY` is set, plus CLI PNG screenshot readback) alongside headless `minimal` mode — no browser UI or built-in VNC.
 - **Phase 5 — `arm64` Parity:** Complete/verify Bionic TLS (`TPIDR_EL0`) and `R_AARCH64_*` relocations + `arm64-v8a` APK pipeline on `ubuntu-24.04-arm` (4 KB-page ARM64 Linux).
 
 ## First Steps in New Workspace
