@@ -1,9 +1,10 @@
 //! `Game.launch` -> `nativeAppBridgeV2StartGameWithParam`: the Java half of a
 //! join for a bring-up driven through the app bridge directly.
 //!
-//! Adapted from Cordial's `game_launch.rs` (GPL-3.0-or-later). On the standard
-//! phone build with AGDK the engine answers `Game.launch` itself, so the CLI
-//! only arms this on the app-bridge path.
+//! Adapted from Cordial's `game_launch.rs` (GPL-3.0-or-later). Tonic boots the
+//! app shell through the app bridge rather than Roblox's Java
+//! `ActivityNativeMain`, so the Rust subscriber is armed by default; the engine
+//! does not answer `Game.launch` itself on this bring-up.
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Mutex, OnceLock};

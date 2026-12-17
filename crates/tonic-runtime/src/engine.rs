@@ -808,7 +808,17 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     }
     crate::linking::arm(|name| lib.symbol(name));
     crate::permissions::arm(|name| lib.symbol(name));
-    if std::env::var_os("TONIC_ARM_GAME_LAUNCH").is_some() {
+    // Tonic boots the app shell through the app bridge, not Roblox's Java
+    // `ActivityNativeMain`, so nothing else subscribes to `Game.launch`. The
+    // 2.749 live run showed that without this subscriber the app shell
+    // published the launch and nothing ever called
+    // `nativeAppBridgeV2StartGameWithParam` (last_place stayed 0). Arm on by
+    // default; `TONIC_ARM_GAME_LAUNCH=0` and `TONIC_NO_GAME_LAUNCH` remain the
+    // controls.
+    let arm_launch = std::env::var("TONIC_ARM_GAME_LAUNCH")
+        .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(true);
+    if arm_launch {
         crate::game_launch::arm(|name| lib.symbol(name), &asset_folder, WIDTH, HEIGHT);
         crate::game_launch::arm_live(lib);
     }
