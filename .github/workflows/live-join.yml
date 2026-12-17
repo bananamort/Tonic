@@ -71,10 +71,6 @@ jobs:
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
-      # Tonic brings the client up through the app bridge, so no Java
-      # ActivityNativeMain subscriber answers Game.launch; arm the Rust
-      # app-bridge subscriber so a join URL actually starts the experience.
-      TONIC_ARM_GAME_LAUNCH: "1"
     steps:
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
@@ -125,7 +121,6 @@ jobs:
             -e HOME=/tmp \
             -e CARGO_HOME=/cargo-home \
             -e GITHUB_EVENT_NAME \
-            -e TONIC_ARM_GAME_LAUNCH \
             -e ROBLOX_COOKIE \
             -e WG_CONF \
             -e TONIC_PROXY \
@@ -164,19 +159,6 @@ jobs:
                 unset WG_CONF
               fi
 
-              if [ -n "${JOIN_URL_INPUT:-}" ]; then
-                JOIN_URL="$JOIN_URL_INPUT"
-              elif [ -n "${PLACE_ID:-}" ]; then
-                if ! printf "%s" "$PLACE_ID" | grep -Eq "^[0-9]+$"; then
-                  echo "[live] place_id must be numeric" >&2
-                  exit 2
-                fi
-                JOIN_URL="roblox://experiences/start?placeId=${PLACE_ID}"
-              else
-                echo "[live] provide either place_id or join_url" >&2
-                exit 2
-              fi
-
               redact_line() {
                 local line="$1"
                 local secret
@@ -190,6 +172,95 @@ jobs:
                 done
                 printf "%s\n" "$line"
               }
+
+              cloudflare_challenge() {
+                grep -qiE "^cf-mitigated:[[:space:]]*challenge" "$1" 2>/dev/null \
+                  || grep -qiE "cf-error-details|challenge-platform|cf-chl-|Just a moment|Attention Required" "$2" 2>/dev/null
+              }
+
+              # Fast preflight before downloading the APK or booting the
+              # engine. It separates an expired/invalidated cookie (HTTP 401)
+              # from Roblox blocking or rate-limiting this egress IP
+              # (403/429/Cloudflare challenge/settings non-200), without
+              # printing the cookie or any authenticated identity JSON.
+              SETTINGS_STATUS=000
+              SETTINGS_STATUS=$(curl -sS --max-time 15 -L --max-redirs 3 \
+                -A "Tonic/live-join-preflight (Linux)" \
+                -H "Accept: application/json" \
+                -D /tmp/preflight-settings.headers \
+                -o /tmp/preflight-settings.json \
+                -w "%{http_code}" \
+                "https://clientsettings.roblox.com/v2/settings/application/AndroidApp" \
+                2>/dev/null) || SETTINGS_STATUS=000
+              case "$SETTINGS_STATUS" in
+                [0-9][0-9][0-9]) ;;
+                *) SETTINGS_STATUS=000 ;;
+              esac
+              echo "[live] preflight settings: HTTP ${SETTINGS_STATUS}"
+              if [ "$SETTINGS_STATUS" != "200" ] \
+                || cloudflare_challenge /tmp/preflight-settings.headers /tmp/preflight-settings.json; then
+                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${SETTINGS_STATUS})" >&2
+                exit 1
+              fi
+
+              AUTH_COOKIE_CONFIG=$(printf "%s" "$ROBLOX_COOKIE" | tr -d "\r\n")
+              AUTH_COOKIE_CONFIG=${AUTH_COOKIE_CONFIG//\\/\\\\}
+              AUTH_COOKIE_CONFIG=${AUTH_COOKIE_CONFIG//\"/\\\"}
+              AUTH_STATUS=000
+              AUTH_STATUS=$(
+                printf "header = \"Cookie: .ROBLOSECURITY=%s\"\n" "$AUTH_COOKIE_CONFIG" \
+                  | curl -sS --max-time 15 -K - \
+                    -A "Tonic/live-join-preflight (Linux)" \
+                    -H "Accept: application/json" \
+                    -D /tmp/preflight-auth.headers \
+                    -o /tmp/preflight-auth.json \
+                    -w "%{http_code}" \
+                    "https://users.roblox.com/v1/users/authenticated" \
+                    2>/dev/null
+              ) || AUTH_STATUS=000
+              unset AUTH_COOKIE_CONFIG
+              case "$AUTH_STATUS" in
+                [0-9][0-9][0-9]) ;;
+                *) AUTH_STATUS=000 ;;
+              esac
+              if [ "$AUTH_STATUS" = "200" ]; then
+                if cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
+                  echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                  exit 1
+                fi
+                echo "[live] preflight auth: HTTP 200 (cookie valid)"
+                rm -f /tmp/preflight-settings.json /tmp/preflight-settings.headers /tmp/preflight-auth.json /tmp/preflight-auth.headers
+              elif [ "$AUTH_STATUS" = "401" ]; then
+                AUTH_ERROR_CODE=$(sed -n "s/^.*\"code\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
+                AUTH_ERROR_MESSAGE=$(sed -n "s/^.*\"message\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
+                AUTH_ERROR_CODE=${AUTH_ERROR_CODE//[^0-9]/}
+                AUTH_ERROR_CODE=${AUTH_ERROR_CODE:0:16}
+                if [ -n "$AUTH_ERROR_MESSAGE" ]; then
+                  AUTH_ERROR_MESSAGE=$(printf "%s" "$AUTH_ERROR_MESSAGE" | tr "\r\n\t" "   " | cut -c1-200)
+                fi
+                if [ -n "$AUTH_ERROR_CODE" ] || [ -n "$AUTH_ERROR_MESSAGE" ]; then
+                  AUTH_ERROR_SUMMARY="[live] preflight auth error: code=${AUTH_ERROR_CODE:-unknown} message=${AUTH_ERROR_MESSAGE:-unknown}"
+                  redact_line "$AUTH_ERROR_SUMMARY" >&2
+                fi
+                echo "[live] preflight failure: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated, not an IP block)" >&2
+                exit 1
+              else
+                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                exit 1
+              fi
+
+              if [ -n "${JOIN_URL_INPUT:-}" ]; then
+                JOIN_URL="$JOIN_URL_INPUT"
+              elif [ -n "${PLACE_ID:-}" ]; then
+                if ! printf "%s" "$PLACE_ID" | grep -Eq "^[0-9]+$"; then
+                  echo "[live] place_id must be numeric" >&2
+                  exit 2
+                fi
+                JOIN_URL="roblox://experiences/start?placeId=${PLACE_ID}"
+              else
+                echo "[live] provide either place_id or join_url" >&2
+                exit 2
+              fi
 
               APK_DIR=/tmp/tonic-apk
               rm -rf "$APK_DIR"
@@ -243,7 +314,7 @@ jobs:
                     ;;
                   *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
                     ;;
-                  "=== "*|"*** "*|"No JNI gaps"*|"    "*"at "*|"  "*)
+                  "=== "*|"*** "*|"No JNI gaps"*|"    "*"at "*|"  assets:"*|"  bootstrapTheApp:"*|"  client settings:"*|"  agdk "*|"  post gate:"*|"  linking:"*|"  permissions:"*|"  launch:"*|"    nativeInit"*|"    flags "*)
                     ;;
                   *) return 1 ;;
                 esac
@@ -258,8 +329,16 @@ jobs:
               if [ "$COUNT" -eq 0 ]; then
                 echo "[live] runtime produced no sanitized lines; exit_status=${STATUS}"
               fi
+              runtime_diagnosis() {
+                if grep -Eq "(^|[^0-9])401([^0-9]|$)" /tmp/tonic-sanitized.log; then
+                  echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated, not an IP block)" >&2
+                elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|(^|[^0-9])(403|429)([^0-9]|$)" /tmp/tonic-sanitized.log; then
+                  echo "[live] runtime failure diagnosis: Roblox blocked or rate-limited egress IP (HTTP 403/429, captcha, or exitGameWithError)" >&2
+                fi
+              }
               echo "[live] exit_status=${STATUS}"
               if [ "$STATUS" -ne 0 ]; then
+                runtime_diagnosis
                 echo "[live] engine did not exit cleanly (exit_status=${STATUS})" >&2
                 exit "$STATUS"
               fi
@@ -279,6 +358,7 @@ jobs:
                   fi
                 fi
                 if [ "$JOIN_EVIDENCE" -ne 1 ]; then
+                  runtime_diagnosis
                   echo "[live] no verified experience join: missing last_place=${PLACE_ID:-<join_url>} / [game] joined place / [game] server evidence (exit_status=${STATUS})" >&2
                   exit 1
                 fi

@@ -146,8 +146,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "erfcf",
     "erff",
     "eventfd",
-    "execv",
-    "execve",
     "exit",
     "exp",
     "exp2",
@@ -166,7 +164,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "fmal",
     "fmod",
     "fmodf",
-    "fork",
     "fputc",
     "fputwc",
     "freelocale",
@@ -313,7 +310,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_self",
     "pthread_setname_np",
     "pthread_setschedparam",
-    "ptrace",
     "puts",
     "pwrite",
     "qsort",
@@ -1219,46 +1215,16 @@ mod tests {
             sem_overrides.is_empty(),
             "sem_* overrides must not be in SAFE_HOST_LIBC: {sem_overrides:?}"
         );
-        for name in [
-            "__errno",
-            "__assert",
-            "__assert2",
-            "__gnu_strerror_r",
-            "strerror_r",
-            "__strlen_chk",
-            "__strchr_chk",
-            "__strrchr_chk",
-            "__strncpy_chk2",
-            "__write_chk",
-            "__umask_chk",
-            "__poll_chk",
-            "__readlink_chk",
-            "__fread_chk",
-            "system",
-            "__system_property_get",
-            "mallinfo",
-            "__cxa_thread_atexit_impl",
-            "sysconf",
-            "pathconf",
-            "isxdigit",
-            "__sF",
-            "__stack_chk_guard",
-            "fflush",
-            "fclose",
-            "fseek",
-            "ftell",
-            "fputs",
-            "setvbuf",
-            "fread",
-            "fwrite",
-            "fprintf",
-            "vfprintf",
-            "abort",
-            "__stack_chk_fail",
-        ] {
+        if std::env::var_os("CORDIAL_TRACE").is_none() {
+            check(
+                "bionic::function_overrides",
+                crate::bionic::function_overrides(),
+            );
+        }
+        for name in ["fork", "execv", "execve", "ptrace"] {
             assert!(
                 !names.contains(name),
-                "{name} is a bionic/legacy/stdio/FORTIFY override and must not be in SAFE_HOST_LIBC"
+                "{name} belongs to the generated stubs, not SAFE_HOST_LIBC"
             );
         }
     }
