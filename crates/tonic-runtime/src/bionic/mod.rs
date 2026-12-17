@@ -46,6 +46,12 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
         f!("__poll_chk", poll_chk),
         f!("__readlink_chk", readlink_chk),
         f!("__fread_chk", fread_chk),
+        // Roblox 2.749.0.1427 imports bionic's pread FORTIFY wrapper; answer
+        // it with the host's unchecked pread, whose LP64 offset and signature
+        // match bionic's.
+        f!("__pread_chk", pread_chk),
+        // New in 2.749.0.1427: Android and glibc agree on both signatures.
+        f!("system", bionic_system),
         // Android system properties. Desktop values, so Roblox stops believing
         // it is on a phone. Framework-layer policy, implemented here because the
         // native side reads it through libc.
@@ -75,6 +81,7 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
         f!("fputs", legacy_fputs),
         f!("setvbuf", legacy_setvbuf),
         f!("fread", legacy_fread),
+        f!("fgetc", legacy_fgetc),
         f!("fwrite", legacy_fwrite),
         f!("fprintf", legacy_fprintf),
         f!("vfprintf", legacy_vfprintf),
@@ -118,13 +125,27 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
 }
 
 /// Data symbols. The *address* is what matters, not a call.
+///
+/// Roblox 2.749.0.1427 additionally imports four weak linker-set bounds:
+/// `__start_ls_rbx_dyninit1`, `__start_ls_rbx_dyninit4`,
+/// `__stop_ls_rbx_dyninit1` and `__stop_ls_rbx_dyninit4`. No loaded library
+/// resolves them dynamically, and leaving them unresolved would make the
+/// linker substitute null. Point each start/stop pair at one sentinel byte
+/// instead, so the range is non-null and empty -- the honest answer when no
+/// dynamic entries exist, and safe for either `<` or `!=` iteration.
 pub fn data_overrides() -> Vec<(&'static str, *mut c_void)> {
+    static LINKER_SET_EMPTY: u8 = 0;
+    let empty = std::ptr::addr_of!(LINKER_SET_EMPTY) as *mut c_void;
     vec![
         (
             "__stack_chk_guard",
             std::ptr::addr_of!(STACK_CHK_GUARD) as *mut c_void,
         ),
         ("__sF", std::ptr::addr_of!(LEGACY_SF) as *mut c_void),
+        ("__start_ls_rbx_dyninit1", empty),
+        ("__stop_ls_rbx_dyninit1", empty),
+        ("__start_ls_rbx_dyninit4", empty),
+        ("__stop_ls_rbx_dyninit4", empty),
     ]
 }
 
@@ -143,6 +164,8 @@ unsafe extern "C" {
     fn legacy_setvbuf(f: *mut c_void, buf: *mut c_char, mode: c_int, size: usize) -> c_int;
     #[link_name = "cordial_legacy_fread"]
     fn legacy_fread(p: *mut c_void, sz: usize, n: usize, f: *mut c_void) -> usize;
+    #[link_name = "cordial_legacy_fgetc"]
+    fn legacy_fgetc(f: *mut c_void) -> c_int;
     #[link_name = "cordial_legacy_fwrite"]
     fn legacy_fwrite(p: *const c_void, sz: usize, n: usize, f: *mut c_void) -> usize;
     #[link_name = "cordial_legacy_fprintf"]
@@ -219,6 +242,8 @@ extern "C" {
     fn poll(fds: *mut c_void, nfds: u64, timeout: c_int) -> c_int;
     fn readlink(path: *const c_char, buf: *mut c_char, bufsize: usize) -> isize;
     fn fread(ptr: *mut c_void, size: usize, n: usize, stream: *mut c_void) -> usize;
+    fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    fn system(command: *const c_char) -> c_int;
     #[link_name = "dlsym"]
     fn libc_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     #[link_name = "__cxa_thread_atexit_impl"]
@@ -482,6 +507,22 @@ extern "C" fn fread_chk(
 ) -> usize {
     // SAFETY: the caller's buffer and `FILE*`, forwarded with the caller's own counts.
     unsafe { fread(ptr, size, n, stream) }
+}
+
+extern "C" fn pread_chk(
+    fd: c_int,
+    buf: *mut c_void,
+    count: usize,
+    offset: i64,
+    _bound: usize,
+) -> isize {
+    // SAFETY: the caller's buffer and count; the kernel reports a bad one as EFAULT.
+    unsafe { pread(fd, buf, count, offset) }
+}
+
+extern "C" fn bionic_system(command: *const c_char) -> c_int {
+    // SAFETY: the caller supplies a NUL-terminated command or null per POSIX.
+    unsafe { system(command) }
 }
 
 /// What Cordial reports for `ro.*` system properties.

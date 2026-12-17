@@ -66,10 +66,11 @@ static FILE* translate(FILE* f) {
     }
 }
 
-// Only the FILE-taking entry points `libroblox.so` actually imports. Checked
-// with `readelf --dyn-syms`; wrapping more would be surface with no caller, and
-// each of these shadows the host symbol for the engine only because Cordial's
-// symbol table resolves the engine's imports before the host's.
+// Only the FILE-taking entry points `libroblox.so` actually imports (2.749
+// adds `fgetc`). Checked with `readelf --dyn-syms`; wrapping more would be
+// surface with no caller, and each of these shadows the host symbol for the
+// engine only because Tonic's symbol table resolves the engine's imports
+// before the host's.
 
 int cordial_legacy_fflush(FILE* f) { return fflush(translate(f)); }
 int cordial_legacy_fclose(FILE* f) { return fclose(translate(f)); }
@@ -82,6 +83,7 @@ int cordial_legacy_setvbuf(FILE* f, char* buf, int mode, size_t size) {
 size_t cordial_legacy_fread(void* p, size_t sz, size_t n, FILE* f) {
     return fread(p, sz, n, translate(f));
 }
+int cordial_legacy_fgetc(FILE* f) { return fgetc(translate(f)); }
 size_t cordial_legacy_fwrite(const void* p, size_t sz, size_t n, FILE* f) {
     return fwrite(p, sz, n, translate(f));
 }

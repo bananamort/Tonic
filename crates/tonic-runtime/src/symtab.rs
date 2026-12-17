@@ -738,6 +738,54 @@ mod tests {
     }
 
     #[test]
+    fn roblox_2_749_libc_and_weak_linker_set_symbols_resolve_to_tonic() {
+        let mut imports = crate::elf::Imports::new();
+        for name in ["__pread_chk", "fgetc", "system"] {
+            imports.insert(name.to_string(), Binding::Strong);
+        }
+        for name in [
+            "__start_ls_rbx_dyninit1",
+            "__stop_ls_rbx_dyninit1",
+            "__start_ls_rbx_dyninit4",
+            "__stop_ls_rbx_dyninit4",
+        ] {
+            imports.insert(name.to_string(), Binding::Weak);
+        }
+        let table = build(false, &imports);
+        assert!(
+            table.unprovidable.is_empty(),
+            "{:?}",
+            table
+                .unprovidable
+                .iter()
+                .map(|u| &u.symbol)
+                .collect::<Vec<_>>()
+        );
+        for name in [
+            "__pread_chk",
+            "fgetc",
+            "system",
+            "__start_ls_rbx_dyninit1",
+            "__stop_ls_rbx_dyninit1",
+            "__start_ls_rbx_dyninit4",
+            "__stop_ls_rbx_dyninit4",
+        ] {
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert_eq!(entry.source, Source::Tonic, "{name}");
+            assert!(!entry.address.is_null(), "{name}");
+        }
+        for (start, stop) in [
+            ("__start_ls_rbx_dyninit1", "__stop_ls_rbx_dyninit1"),
+            ("__start_ls_rbx_dyninit4", "__stop_ls_rbx_dyninit4"),
+        ] {
+            let start = find_entry(&table, "libc.so", start).unwrap().address;
+            let stop = find_entry(&table, "libc.so", stop).unwrap().address;
+            assert_eq!(start, stop, "empty linker set must have equal bounds");
+        }
+    }
+
+    #[test]
     fn all_egl_aaudio_and_opensl_exports_are_present_even_without_imports() {
         let table = build(false, &Default::default());
         let egl = table.libraries.get("libEGL.so").expect("libEGL.so");
