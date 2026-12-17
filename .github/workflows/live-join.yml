@@ -125,6 +125,20 @@ jobs:
                 exit 2
               fi
 
+              redact_line() {
+                local line="$1"
+                local secret
+                # WG_CONF was unset above; wg0.conf is already torn down by the
+                # EXIT trap, so WG_CONF is no longer in the environment and
+                # cannot appear in the runtime log. Only these two need redaction.
+                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
+                  if [ -n "$secret" ]; then
+                    line="${line//"$secret"/[REDACTED]}"
+                  fi
+                done
+                printf "%s\n" "$line"
+              }
+
               APK_DIR=/tmp/tonic-apk
               rm -rf "$APK_DIR"
               FETCH_ARGS=(--dest "$APK_DIR")
@@ -132,11 +146,15 @@ jobs:
                 FETCH_ARGS+=(--apk-url "$APK_URL")
               fi
               echo "[live] fetching and verifying APK"
-              cargo run -q -p tonic-runtime --locked -- fetch-apk "${FETCH_ARGS[@]}" > /tmp/fetch.log 2>&1
+              FETCH_STATUS=0
+              cargo run -q -p tonic-runtime --locked -- fetch-apk "${FETCH_ARGS[@]}" > /tmp/fetch.log 2>&1 || FETCH_STATUS=$?
               APK_PATH=$(sed -n "s/^\[fetch-apk\] apk=//p" /tmp/fetch.log | tail -n 1)
               LIB_DIR=$(sed -n "s/^\[fetch-apk\] lib_dir=//p" /tmp/fetch.log | tail -n 1)
-              if [ -z "$APK_PATH" ] || [ -z "$LIB_DIR" ]; then
-                cat /tmp/fetch.log >&2
+              if [ "$FETCH_STATUS" -ne 0 ] || [ -z "$APK_PATH" ] || [ -z "$LIB_DIR" ]; then
+                echo "[live] fetch-apk failed (exit_status=${FETCH_STATUS})" >&2
+                while IFS= read -r line || [ -n "$line" ]; do
+                  redact_line "$line"
+                done < /tmp/fetch.log >&2
                 exit 1
               fi
               echo "[live] APK verified; lib_dir ready"
@@ -163,7 +181,6 @@ jobs:
 
               sanitize_line() {
                 local line="$1"
-                local secret
                 case "$line" in
                   "[FLog"*|"[DFLog"*) return 1 ;;
                 esac
@@ -174,15 +191,7 @@ jobs:
                     ;;
                   *) return 1 ;;
                 esac
-                # WG_CONF was unset above; wg0.conf is already torn down by the
-                # EXIT trap, so WG_CONF is no longer in the environment and
-                # cannot appear in the runtime log. Only these two need redaction.
-                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
-                  if [ -n "$secret" ]; then
-                    line="${line//$secret/[REDACTED]}"
-                  fi
-                done
-                printf "%s\n" "$line"
+                redact_line "$line"
               }
               : > /tmp/tonic-sanitized.log
               while IFS= read -r line; do
