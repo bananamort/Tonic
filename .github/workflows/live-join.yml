@@ -193,7 +193,7 @@ jobs:
               fi
               echo "[live] fetching and verifying APK"
               FETCH_STATUS=0
-              cargo run -q -p tonic-runtime --locked -- fetch-apk "${FETCH_ARGS[@]}" > /tmp/fetch.log 2>&1 || FETCH_STATUS=$?
+              timeout --kill-after=5s 300s cargo run -q -p tonic-runtime --locked -- fetch-apk "${FETCH_ARGS[@]}" > /tmp/fetch.log 2>&1 || FETCH_STATUS=$?
               APK_PATH=$(sed -n "s/^\[fetch-apk\] apk=//p" /tmp/fetch.log | tail -n 1)
               LIB_DIR=$(sed -n "s/^\[fetch-apk\] lib_dir=//p" /tmp/fetch.log | tail -n 1)
               if [ "$FETCH_STATUS" -ne 0 ] || [ -z "$APK_PATH" ] || [ -z "$LIB_DIR" ]; then
@@ -222,7 +222,9 @@ jobs:
                 ENGINE_ARGS+=(--host-libc)
               fi
               STATUS=0
-              cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
+              TIMEOUT_SECONDS=$((RUN_SECONDS + 45))
+              timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \
+                cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
                 > /tmp/tonic-engine.log 2>&1 || STATUS=$?
 
               sanitize_line() {
