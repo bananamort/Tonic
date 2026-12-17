@@ -141,34 +141,15 @@ static C_ENTRY_ANCHOR: unsafe extern "C" fn(u32, *const c_char) = cordial_unimpl
 /// diagnostics for an issue is already being pointed at that folder and a second
 /// location is a second thing to forget.
 fn report_path() -> PathBuf {
-    // `XDG_DATA_HOME` first, then `$HOME/.local/share`, which is what every
-    // other path derivation in the tree does and what this one did not. Inside
-    // a Flatpak that variable is the app's own data directory; going straight
-    // to `$HOME/.local/share` there names the real home, which the sandbox
-    // holds no `--filesystem=home` for, so the last-resort fallback would fail
-    // to write in exactly the case it exists to cover.
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cordial");
-    // `files/appData/logs` is relative to the client's working directory, which
-    // is the profile's data dir; the engine resolves it itself. This mirrors it
-    // rather than deriving it, because the profile in force is `profile.rs`'s
-    // answer and this module has no business re-deriving it wrongly.
     if let Some(path) = std::env::var_os("CORDIAL_UNIMPLEMENTED_LOG") {
         return PathBuf::from(path);
     }
-    let existing = std::path::Path::new("files/appData/logs/cordial-unimplemented.log");
-    if existing.exists() {
-        return PathBuf::from(existing);
-    }
-    let dir = PathBuf::from("files/appData/logs");
-    if std::fs::create_dir_all(&dir).is_ok() {
-        dir.join("cordial-unimplemented.log")
-    } else {
-        base.join("cordial-unimplemented.log")
-    }
+    // The engine's logs live beside the profile's engine data, not under the
+    // run directory that happens to be cwd. `game_log::logs_dir` and the
+    // engine's `files/appData/logs` path use the same root.
+    let dir = crate::profile::engine_data().join("files/appData/logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("cordial-unimplemented.log")
 }
 
 /// The report, grouped by kind and most-called first within each.
@@ -240,9 +221,16 @@ fn render_from(seen: &BTreeMap<(Kind, String), u64>) -> String {
 }
 
 /// Print the report and write it beside the engine's logs.
+///
+/// Every line printed to stdout is prefixed with `[unimplemented]` so the
+/// live-join diagnostic filter keeps the headings and rows as well as the
+/// trailing "also written" line. The file written beside the engine logs stays
+/// the plain rendered report.
 pub fn report() {
     let text = render();
-    print!("\n{text}");
+    for line in text.lines() {
+        println!("[unimplemented] {line}");
+    }
     let path = report_path();
     match std::fs::write(&path, &text) {
         Ok(()) => println!("[unimplemented] also written to {}", path.display()),

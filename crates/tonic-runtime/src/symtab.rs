@@ -72,8 +72,12 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// overrun. These are the x86_64 LP64 calls whose scalar/pointer/string arguments
 /// or shared kernel layouts agree between the two libcs, measured against
 /// `third_party/mcpelauncher-linker/bionic/libc/include` and Ubuntu 24.04 glibc.
-/// Tonic overrides still win before this list is consulted. On other
-/// architectures the list is empty until the same per-type check is done.
+/// Entries are unmasked: none is also in Tonic's override tables, the
+/// linker-provided `dl*` set, the path-redirect, signal, semaphore, netdb or
+/// allocator shims, or legacy stdio/FORTIFY wrappers. Keeping the list free of
+/// entries that only ordering currently hides means removing or disabling an
+/// override can never silently promote an ABI-divergent call to the host. On
+/// other architectures the list is empty until the same per-type check is done.
 ///
 /// Deliberately absent: the `__FD_*_chk`/`__sendto_chk` wrappers with no host
 /// symbol, signal-sets/sigaction (handled by `bionic::signal`), and non-libc
@@ -85,42 +89,24 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 #[cfg(target_arch = "x86_64")]
 const SAFE_HOST_LIBC: &[&str] = &[
     "_Exit",
-    "__assert",
-    "__assert2",
     "__ctype_get_mb_cur_max",
     "__cxa_atexit",
     "__cxa_finalize",
-    "__cxa_thread_atexit_impl",
-    "__errno",
-    "__fread_chk",
     "__fwrite_chk",
-    "__gnu_strerror_r",
     "__memcpy_chk",
     "__memmove_chk",
     "__memset_chk",
     "__open_2",
-    "__poll_chk",
     "__read_chk",
-    "__readlink_chk",
     "__register_atfork",
-    "__sF",
-    "__stack_chk_fail",
-    "__stack_chk_guard",
     "__strcat_chk",
-    "__strchr_chk",
     "__strcpy_chk",
-    "__strlen_chk",
     "__strncpy_chk",
-    "__strncpy_chk2",
-    "__system_property_get",
     "__vsnprintf_chk",
     "__vsprintf_chk",
-    "__write_chk",
     "_exit",
-    "abort",
     "accept",
     "accept4",
-    "access",
     "acos",
     "acosf",
     "arc4random_buf",
@@ -152,12 +138,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "coshf",
     "daylight",
     "difftime",
-    "dl_iterate_phdr",
-    "dladdr",
-    "dlclose",
-    "dlerror",
-    "dlopen",
-    "dlsym",
     "environ",
     "epoll_create",
     "epoll_create1",
@@ -176,43 +156,31 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "expm1",
     "fchmod",
     "fchown",
-    "fclose",
     "fcntl",
     "fdopen",
     "feof",
     "ferror",
-    "fflush",
     "fgets",
     "fileno",
     "finitef",
     "fmal",
     "fmod",
     "fmodf",
-    "fopen",
     "fork",
-    "fprintf",
     "fputc",
-    "fputs",
     "fputwc",
-    "fread",
-    "freeaddrinfo",
     "freelocale",
     "frexp",
     "frexpf",
     "fscanf",
-    "fseek",
     "fseeko",
     "fstat",
     "fsync",
-    "ftell",
     "ftello",
     "ftruncate",
-    "fwrite",
     "gai_strerror",
-    "getaddrinfo",
     "getauxval",
     "getc",
-    "getcwd",
     "getentropy",
     "getenv",
     "geteuid",
@@ -273,9 +241,7 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "lround",
     "lroundf",
     "lseek",
-    "lstat",
     "madvise",
-    "mallinfo",
     "mbrlen",
     "mbrtowc",
     "mbsnrtowcs",
@@ -301,8 +267,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "nanosleep",
     "newlocale",
     "nextafterf",
-    "open",
-    "opendir",
     "openlog",
     "optarg",
     "optind",
@@ -322,12 +286,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_attr_setdetachstate",
     "pthread_attr_setschedparam",
     "pthread_attr_setstacksize",
-    "pthread_cond_broadcast",
-    "pthread_cond_destroy",
-    "pthread_cond_init",
-    "pthread_cond_signal",
-    "pthread_cond_timedwait",
-    "pthread_cond_wait",
     "pthread_condattr_destroy",
     "pthread_condattr_init",
     "pthread_condattr_setclock",
@@ -337,10 +295,7 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_exit",
     "pthread_getattr_np",
     "pthread_getschedparam",
-    "pthread_getspecific",
     "pthread_join",
-    "pthread_key_create",
-    "pthread_key_delete",
     "pthread_kill",
     "pthread_mutex_destroy",
     "pthread_mutex_init",
@@ -350,7 +305,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_mutexattr_destroy",
     "pthread_mutexattr_init",
     "pthread_mutexattr_settype",
-    "pthread_once",
     "pthread_rwlock_destroy",
     "pthread_rwlock_init",
     "pthread_rwlock_rdlock",
@@ -359,8 +313,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_self",
     "pthread_setname_np",
     "pthread_setschedparam",
-    "pthread_setspecific",
-    "pthread_sigmask",
     "ptrace",
     "puts",
     "pwrite",
@@ -370,8 +322,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "random",
     "read",
     "readdir",
-    "readlink",
-    "realpath",
     "recvfrom",
     "recvmmsg",
     "recvmsg",
@@ -389,20 +339,12 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "sched_setscheduler",
     "sched_yield",
     "select",
-    "sem_destroy",
-    "sem_init",
-    "sem_post",
-    "sem_wait",
     "sendmmsg",
     "sendmsg",
     "sendto",
     "setpriority",
     "setsockopt",
-    "setvbuf",
     "shutdown",
-    "sigaction",
-    "sigemptyset",
-    "sigfillset",
     "sin",
     "sincos",
     "sincosf",
@@ -414,8 +356,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "socketpair",
     "srand",
     "sscanf",
-    "stat",
-    "statvfs",
     "stderr",
     "stdin",
     "stdout",
@@ -427,7 +367,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "strcpy",
     "strcspn",
     "strerror",
-    "strerror_r",
     "strftime",
     "strftime_l",
     "strlen",
@@ -451,7 +390,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "strtoull_l",
     "strxfrm_l",
     "syscall",
-    "sysconf",
     "sysinfo",
     "syslog",
     "tan",
@@ -477,8 +415,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "usleep",
     "utime",
     "utimes",
-    "vasprintf",
-    "vfprintf",
     "vprintf",
     "vsnprintf",
     "vsscanf",
@@ -1243,6 +1179,85 @@ mod tests {
             let start = find_entry(&table, "libc.so", start).unwrap().address;
             let stop = find_entry(&table, "libc.so", stop).unwrap().address;
             assert_eq!(start, stop, "empty linker set must have equal bounds");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn safe_host_libc_is_disjoint_from_masked_overrides() {
+        use std::collections::BTreeSet;
+
+        let names: BTreeSet<&str> = SAFE_HOST_LIBC.iter().copied().collect();
+        assert_eq!(names.len(), SAFE_HOST_LIBC.len(), "duplicate entries");
+        let check = |label: &str, entries: Vec<(&'static str, *mut c_void)>| {
+            for (name, _) in entries {
+                assert!(
+                    !names.contains(name),
+                    "{name} in SAFE_HOST_LIBC is also in {label}"
+                );
+            }
+        };
+        let linker: Vec<(&'static str, *mut c_void)> = LINKER_PROVIDED
+            .iter()
+            .map(|name| (*name, std::ptr::null_mut()))
+            .collect();
+        check("LINKER_PROVIDED", linker);
+        check("signal::overrides", crate::bionic::signal::overrides());
+        check("alloc_overrides", crate::bionic::alloc_overrides());
+        check(
+            "system_path_overrides",
+            crate::bionic::system_path_overrides(),
+        );
+        check("pthread::overrides", crate::bionic::pthread::overrides());
+        check("netdb_overrides", crate::bionic::netdb_overrides());
+        check("data_overrides", crate::bionic::data_overrides());
+        for name in SAFE_HOST_LIBC
+            .iter()
+            .filter(|name| name.starts_with("sem_"))
+        {
+            panic!("{name} is a sem_* override and must not be in SAFE_HOST_LIBC");
+        }
+        for name in [
+            "__errno",
+            "__assert",
+            "__assert2",
+            "__gnu_strerror_r",
+            "strerror_r",
+            "__strlen_chk",
+            "__strchr_chk",
+            "__strrchr_chk",
+            "__strncpy_chk2",
+            "__write_chk",
+            "__umask_chk",
+            "__poll_chk",
+            "__readlink_chk",
+            "__fread_chk",
+            "system",
+            "__system_property_get",
+            "mallinfo",
+            "__cxa_thread_atexit_impl",
+            "sysconf",
+            "pathconf",
+            "isxdigit",
+            "__sF",
+            "__stack_chk_guard",
+            "fflush",
+            "fclose",
+            "fseek",
+            "ftell",
+            "fputs",
+            "setvbuf",
+            "fread",
+            "fwrite",
+            "fprintf",
+            "vfprintf",
+            "abort",
+            "__stack_chk_fail",
+        ] {
+            assert!(
+                !names.contains(name),
+                "{name} is a bionic/legacy/stdio/FORTIFY override and must not be in SAFE_HOST_LIBC"
+            );
         }
     }
 

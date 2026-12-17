@@ -101,6 +101,7 @@ jobs:
             type=gha,scope=tonic-ci
             type=gha,scope=tonic-live
           cache-to: type=gha,scope=tonic-live,mode=max
+          provenance: false
 
       - name: Fetch verified APK, boot headless engine, print sanitized diagnostics
         run: |
@@ -233,9 +234,11 @@ jobs:
                   "[FLog"*|"[DFLog"*) return 1 ;;
                 esac
                 case "$line" in
-                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*)
+                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
                     ;;
-                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                    ;;
+                  "=== "*|"*** "*|"No JNI gaps"*|"    "*"at "*|"  "*)
                     ;;
                   *) return 1 ;;
                 esac
@@ -251,5 +254,30 @@ jobs:
                 echo "[live] runtime produced no sanitized lines; exit_status=${STATUS}"
               fi
               echo "[live] exit_status=${STATUS}"
+              if [ "$STATUS" -ne 0 ]; then
+                echo "[live] engine did not exit cleanly (exit_status=${STATUS})" >&2
+                exit "$STATUS"
+              fi
+              if [ -n "${ROBLOX_COOKIE:-}" ]; then
+                JOIN_EVIDENCE=0
+                if [ -n "${JOIN_URL_INPUT:-}" ]; then
+                  if grep -Eq '^\[engine\] run complete: .* last_place=[1-9][0-9]*$' /tmp/tonic-sanitized.log \
+                    || grep -Eq '^\[game\] joined place ' /tmp/tonic-sanitized.log \
+                    || grep -Eq '^\[game\] server ' /tmp/tonic-sanitized.log; then
+                    JOIN_EVIDENCE=1
+                  fi
+                else
+                  if grep -Eq "^\[engine\] run complete: .* last_place=${PLACE_ID}$" /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] joined place ${PLACE_ID}( |$)" /tmp/tonic-sanitized.log \
+                    || grep -Eq '^\[game\] server ' /tmp/tonic-sanitized.log; then
+                    JOIN_EVIDENCE=1
+                  fi
+                fi
+                if [ "$JOIN_EVIDENCE" -ne 1 ]; then
+                  echo "[live] no verified experience join: missing last_place=${PLACE_ID:-<join_url>} / [game] joined place / [game] server evidence (exit_status=${STATUS})" >&2
+                  exit 1
+                fi
+                echo "[live] verified experience join"
+              fi
               exit "$STATUS"
             '
