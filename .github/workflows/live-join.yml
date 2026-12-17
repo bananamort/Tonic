@@ -71,6 +71,10 @@ jobs:
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
+      # Tonic brings the client up through the app bridge, so no Java
+      # ActivityNativeMain subscriber answers Game.launch; arm the Rust
+      # app-bridge subscriber so a join URL actually starts the experience.
+      TONIC_ARM_GAME_LAUNCH: "1"
     steps:
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
@@ -121,6 +125,7 @@ jobs:
             -e HOME=/tmp \
             -e CARGO_HOME=/cargo-home \
             -e GITHUB_EVENT_NAME \
+            -e TONIC_ARM_GAME_LAUNCH \
             -e ROBLOX_COOKIE \
             -e WG_CONF \
             -e TONIC_PROXY \
@@ -261,15 +266,15 @@ jobs:
               if [ -n "${ROBLOX_COOKIE:-}" ]; then
                 JOIN_EVIDENCE=0
                 if [ -n "${JOIN_URL_INPUT:-}" ]; then
-                  if grep -Eq '^\[engine\] run complete: .* last_place=[1-9][0-9]*$' /tmp/tonic-sanitized.log \
-                    || grep -Eq '^\[game\] joined place ' /tmp/tonic-sanitized.log \
-                    || grep -Eq '^\[game\] server ' /tmp/tonic-sanitized.log; then
+                  if grep -Eq "^\[engine\] run complete: .* last_place=[1-9][0-9]*$" /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] joined place " /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] server " /tmp/tonic-sanitized.log; then
                     JOIN_EVIDENCE=1
                   fi
                 else
                   if grep -Eq "^\[engine\] run complete: .* last_place=${PLACE_ID}$" /tmp/tonic-sanitized.log \
                     || grep -Eq "^\[game\] joined place ${PLACE_ID}( |$)" /tmp/tonic-sanitized.log \
-                    || grep -Eq '^\[game\] server ' /tmp/tonic-sanitized.log; then
+                    || grep -Eq "^\[game\] server " /tmp/tonic-sanitized.log; then
                     JOIN_EVIDENCE=1
                   fi
                 fi

@@ -1211,12 +1211,14 @@ mod tests {
         check("pthread::overrides", crate::bionic::pthread::overrides());
         check("netdb_overrides", crate::bionic::netdb_overrides());
         check("data_overrides", crate::bionic::data_overrides());
-        for name in SAFE_HOST_LIBC
+        let sem_overrides: Vec<_> = SAFE_HOST_LIBC
             .iter()
             .filter(|name| name.starts_with("sem_"))
-        {
-            panic!("{name} is a sem_* override and must not be in SAFE_HOST_LIBC");
-        }
+            .collect();
+        assert!(
+            sem_overrides.is_empty(),
+            "sem_* overrides must not be in SAFE_HOST_LIBC: {sem_overrides:?}"
+        );
         for name in [
             "__errno",
             "__assert",
