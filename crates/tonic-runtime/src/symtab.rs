@@ -716,6 +716,28 @@ mod tests {
     }
 
     #[test]
+    fn media_ndk_symbols_resolve_to_tonic_overrides() {
+        let table = build(false, &Default::default());
+        for (library, symbol) in [
+            ("libmediandk.so", "AImageReader_delete"),
+            ("libmediandk.so", "AMediaCodec_createCodecByName"),
+            ("libandroid.so", "AHardwareBuffer_acquire"),
+            ("libandroid.so", "AHardwareBuffer_release"),
+            ("libmediandk.so", "AImageReader_newWithUsage"),
+            ("libmediandk.so", "AImageReader_getWindow"),
+            ("libmediandk.so", "AImageReader_acquireNextImage"),
+            ("libmediandk.so", "AImage_delete"),
+            ("libmediandk.so", "AImage_getHardwareBuffer"),
+            ("libmediandk.so", "AImage_getTimestamp"),
+        ] {
+            let entry = find_entry(&table, library, symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from {library}"));
+            assert_eq!(entry.source, Source::Tonic, "{symbol}");
+            assert!(!entry.address.is_null(), "{symbol}");
+        }
+    }
+
+    #[test]
     fn all_egl_aaudio_and_opensl_exports_are_present_even_without_imports() {
         let table = build(false, &Default::default());
         let egl = table.libraries.get("libEGL.so").expect("libEGL.so");

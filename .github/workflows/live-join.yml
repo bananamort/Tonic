@@ -1,8 +1,10 @@
 name: live-join
 
-# Manual live-join verification only. Never triggered by pull_request or push.
-# Use throwaway accounts only. Cookie auth first; optional WireGuard/proxy
-# secrets are only used when provided. No profile artifacts are uploaded.
+# Live-join verification on workflow_dispatch and same-repository pull_request.
+# Fork PRs are skipped by the job gate and never see secrets; pull_request_target
+# is deliberately never used. Use throwaway accounts only. Cookie auth first;
+# optional WireGuard/proxy secrets are only used when provided. No profile
+# artifacts, APKs, extracted libraries, or cookies are uploaded or cached.
 #
 # TONIC_PROXY (exported as ALL_PROXY/HTTPS_PROXY/HTTP_PROXY and lowercase
 # variants) only proxies Rust's ureq HTTP fetches (fetch-apk, client settings,
@@ -40,9 +42,20 @@ on:
         required: false
         type: boolean
         default: false
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'native/**'
+      - 'Dockerfile'
+      - '.github/workflows/live-join.yml'
+
+concurrency:
+  group: live-join-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   live-join:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -51,33 +64,62 @@ jobs:
       # TONIC_PROXY only covers Rust's ureq HTTP fetches; libroblox.so needs
       # WG_CONF (WireGuard) to tunnel C++ TCP + UDP traffic.
       TONIC_PROXY: ${{ secrets.TONIC_PROXY }}
-      PLACE_ID: ${{ github.event.inputs.place_id }}
+      PLACE_ID: ${{ github.event.inputs.place_id || vars.LIVE_JOIN_PLACE_ID || '1818' }}
       JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
-      RUN_SECONDS: ${{ github.event.inputs.run_seconds }}
-      GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode }}
+      RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '30' }}
+      GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode || 'minimal' }}
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
+      GITHUB_EVENT_NAME: ${{ github.event_name }}
     steps:
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home
+            target
+          key: ${{ runner.os }}-live-join-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-live-join-
+            ${{ runner.os }}-cargo-
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build GPU-less Ubuntu 24.04 container
-        run: docker build -t tonic-live:latest .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tonic-live:latest
+          cache-from: |
+            type=gha,scope=tonic-ci
+            type=gha,scope=tonic-live
+          cache-to: type=gha,scope=tonic-live,mode=max
 
       - name: Fetch verified APK, boot headless engine, print sanitized diagnostics
         run: |
           set -euo pipefail
           # Never echo the cookie or proxy material. Sanitize the runtime log
-          # before printing anything; no profile or APK artifacts are uploaded.
+          # before printing anything; no profile or APK artifacts are uploaded
+          # or cached.
+          mkdir -p "${{ runner.temp }}/cargo-home"
           EXTRA_DOCKER_ARGS=()
           if [ -n "${WG_CONF:-}" ]; then
             EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun)
+          else
+            EXTRA_DOCKER_ARGS+=(--user "$(id -u):$(id -g)")
           fi
 
           docker run --rm "${EXTRA_DOCKER_ARGS[@]}" \
             -e HOME=/tmp \
+            -e CARGO_HOME=/cargo-home \
+            -e GITHUB_EVENT_NAME \
             -e ROBLOX_COOKIE \
             -e WG_CONF \
             -e TONIC_PROXY \
@@ -93,23 +135,27 @@ jobs:
             -e all_proxy="${TONIC_PROXY:-}" \
             -e http_proxy="${TONIC_PROXY:-}" \
             -e https_proxy="${TONIC_PROXY:-}" \
+            -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
             tonic-live:latest \
             bash -euo pipefail -c '
-              export CARGO_TARGET_DIR=/tmp/tonic-target
+              if [ -z "${ROBLOX_COOKIE:-}" ]; then
+                if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+                  echo "[live] ROBLOX_COOKIE secret unavailable; skipping PR live-join check"
+                  exit 0
+                fi
+                echo "[live] ROBLOX_COOKIE repository secret is required" >&2
+                exit 2
+              fi
+
               if [ -n "${WG_CONF:-}" ]; then
                 apt-get update >/dev/null
                 apt-get install -y --no-install-recommends wireguard-tools iproute2 >/dev/null
-                umask 077
-                printf "%s\n" "$WG_CONF" > /tmp/wg0.conf
+                (umask 077 && printf "%s\n" "$WG_CONF" > /tmp/wg0.conf)
                 wg-quick up /tmp/wg0.conf
                 trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true" EXIT
                 unset WG_CONF
-              fi
-              if [ -z "${ROBLOX_COOKIE:-}" ]; then
-                echo "[live] ROBLOX_COOKIE repository secret is required" >&2
-                exit 2
               fi
 
               if [ -n "${JOIN_URL_INPUT:-}" ]; then
@@ -187,7 +233,7 @@ jobs:
                 case "$line" in
                   "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*)
                     ;;
-                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
                     ;;
                   *) return 1 ;;
                 esac

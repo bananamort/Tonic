@@ -427,10 +427,26 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         table.libraries.len()
     );
     if !table.unprovidable.is_empty() {
+        let strong = table
+            .unprovidable
+            .iter()
+            .filter(|u| u.binding == crate::elf::Binding::Strong)
+            .count();
+        let weak = table.unprovidable.len() - strong;
         println!(
-            "[engine] {} import(s) unresolved by Tonic/host/stubs",
+            "[engine] {} import(s) unresolved by Tonic/host/stubs ({strong} strong, {weak} weak)",
             table.unprovidable.len()
         );
+        for unresolved in &table.unprovidable {
+            let binding = match unresolved.binding {
+                crate::elf::Binding::Strong => "strong",
+                crate::elf::Binding::Weak => "weak",
+            };
+            println!(
+                "[engine] unresolved ({binding}): {} -- {}",
+                unresolved.symbol, unresolved.why
+            );
+        }
     }
 
     tonic_linker_sys::init_linker();

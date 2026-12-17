@@ -23,7 +23,7 @@ GPL-3.0-or-later license. Specifically adapted here:
   `roblox-player:` translation, scalar `flags.json` validation; desktop keyring/GTK/plugin UI
   omitted).
 - `crates/tonic-runtime/src/{elf,symtab,stubs,ffi_util,unimplemented,apk,apk_signature,sha256,version}.rs`,
-  `crates/tonic-runtime/src/bionic/*`, `crates/tonic-runtime/src/android/{mod,looper,input,system,asset,config}.rs`,
+  `crates/tonic-runtime/src/bionic/*`, `crates/tonic-runtime/src/android/{mod,looper,input,system,asset,config,image_reader}.rs`,
   `crates/tonic-runtime/build.rs`, `crates/tonic-runtime/docs/analysis/undefined-symbols.tsv`, and
   `crates/tonic-runtime/packaging/trust/roblox-signing-certificates.json` adapted from Cordial's
   `cordial-runtime`/`cordial-update` (GTK4/Wayland/X11/desktop UI/Deno/Secret Service/VR/`dynarmic`
