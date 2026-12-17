@@ -33,8 +33,8 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 ## CI & Testing (Public Repo)
 
 - **Runners:** GitHub Actions free CPU-only Linux runners (`ubuntu-24.04` for `x86_64`; `ubuntu-24.04-arm` for `arm64` in Phase 5), running inside the Ubuntu 24.04 container.
-- **PR CI (offline):** Build, `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, native Clang tests, Mesa CPU driver checks, and time-boxed `cargo-fuzz` / Clang `libFuzzer` runs inside the Ubuntu 24.04 container—no local macOS testing required. Never commit APKs, tokens, or secrets; never upload session state as public artifacts or expose secrets to `pull_request` / `pull_request_target`.
-- **Live-join tests (manual `workflow_dispatch`):** Test with a pre-authenticated **cookie first** (masked GitHub Secret). If datacenter IP blocking occurs, route outbound TCP + UDP test traffic through a **paid residential proxy** (SOCKS5 UDP or WireGuard).
+- **Partially offline PR CI:** `ci.yml` and `fuzz.yml` run build, `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, native Clang tests, Mesa CPU driver checks, and time-boxed `cargo-fuzz` / Clang `libFuzzer` runs inside the Ubuntu 24.04 container with zero secrets, APKs, or live accounts—no local macOS testing required. Never commit APKs, tokens, or secrets; never upload session state as public artifacts or expose secrets to fork pull requests or `pull_request_target`.
+- **Live-join tests (`workflow_dispatch` + same-repo `pull_request`):** `live-join.yml` runs manually and automatically on same-repository pull requests touching `crates/**`, `native/**`, `Dockerfile`, or the workflow, using a throwaway test account's pre-authenticated **cookie secret** (masked GitHub Secret). Fork PRs are gated out with zero secret access, and `pull_request_target` is never used. `workflow_dispatch` inputs override repository-variable defaults (`LIVE_JOIN_PLACE_ID`, `LIVE_JOIN_RUN_SECONDS`) for the target place/join URL and run time. If datacenter IP blocking occurs, route outbound TCP + UDP test traffic through a **paid residential proxy** (SOCKS5 UDP or WireGuard).
 
 ## Build Phases
 

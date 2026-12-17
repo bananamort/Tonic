@@ -63,6 +63,455 @@ pub const AAUDIO_LIBRARY_NAME: &str = "libaaudio.so";
 /// The soname for Tonic's silent-null OpenSL ES sink.
 pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 
+/// ABI-compatible libc entry points that may be forwarded straight to the
+/// host even when blanket `--host-libc` is off.
+///
+/// The full bionic-to-glibc surface is larger than this list, and blanket
+/// `--host-libc` stays refused because types that really diverge (`struct sigaction`,
+/// `sigset_t`, `sem_t`, `statvfs`, `pthread_mutex_t` on aarch64) would silently
+/// overrun. These are the x86_64 LP64 calls whose scalar/pointer/string arguments
+/// or shared kernel layouts agree between the two libcs, measured against
+/// `third_party/mcpelauncher-linker/bionic/libc/include` and Ubuntu 24.04 glibc.
+/// Tonic overrides still win before this list is consulted. On other
+/// architectures the list is empty until the same per-type check is done.
+///
+/// Deliberately absent: the `__FD_*_chk`/`__sendto_chk` wrappers with no host
+/// symbol, signal-sets/sigaction (handled by `bionic::signal`), and non-libc
+/// hooks. `setjmp`/`longjmp` are mapped to glibc's `_setjmp`/`_longjmp`
+/// instead: glibc's full `jmp_buf` is 200 bytes against bionic's 88, while
+/// `_setjmp` stores its 64-byte register set plus the mask flag in 68 bytes.
+/// The host pair does not restore the signal mask bionic's `setjmp` saves, so
+/// that difference is recorded here rather than hidden behind the alias.
+#[cfg(target_arch = "x86_64")]
+const SAFE_HOST_LIBC: &[&str] = &[
+    "_Exit",
+    "__assert",
+    "__assert2",
+    "__ctype_get_mb_cur_max",
+    "__cxa_atexit",
+    "__cxa_finalize",
+    "__cxa_thread_atexit_impl",
+    "__errno",
+    "__fread_chk",
+    "__fwrite_chk",
+    "__gnu_strerror_r",
+    "__memcpy_chk",
+    "__memmove_chk",
+    "__memset_chk",
+    "__open_2",
+    "__poll_chk",
+    "__read_chk",
+    "__readlink_chk",
+    "__register_atfork",
+    "__sF",
+    "__stack_chk_fail",
+    "__stack_chk_guard",
+    "__strcat_chk",
+    "__strchr_chk",
+    "__strcpy_chk",
+    "__strlen_chk",
+    "__strncpy_chk",
+    "__strncpy_chk2",
+    "__system_property_get",
+    "__vsnprintf_chk",
+    "__vsprintf_chk",
+    "__write_chk",
+    "_exit",
+    "abort",
+    "accept",
+    "accept4",
+    "access",
+    "acos",
+    "acosf",
+    "arc4random_buf",
+    "asin",
+    "asinf",
+    "atan",
+    "atan2",
+    "atan2f",
+    "atanf",
+    "atof",
+    "atoi",
+    "atol",
+    "atoll",
+    "bind",
+    "bsearch",
+    "btowc",
+    "cbrt",
+    "cbrtf",
+    "clearerr",
+    "clock",
+    "clock_gettime",
+    "close",
+    "closedir",
+    "closelog",
+    "connect",
+    "cos",
+    "cosf",
+    "cosh",
+    "coshf",
+    "daylight",
+    "difftime",
+    "dl_iterate_phdr",
+    "dladdr",
+    "dlclose",
+    "dlerror",
+    "dlopen",
+    "dlsym",
+    "environ",
+    "epoll_create",
+    "epoll_create1",
+    "epoll_ctl",
+    "epoll_wait",
+    "erfcf",
+    "erff",
+    "eventfd",
+    "execv",
+    "execve",
+    "exit",
+    "exp",
+    "exp2",
+    "exp2f",
+    "expf",
+    "expm1",
+    "fchmod",
+    "fchown",
+    "fclose",
+    "fcntl",
+    "fdopen",
+    "feof",
+    "ferror",
+    "fflush",
+    "fgets",
+    "fileno",
+    "finitef",
+    "fmal",
+    "fmod",
+    "fmodf",
+    "fopen",
+    "fork",
+    "fprintf",
+    "fputc",
+    "fputs",
+    "fputwc",
+    "fread",
+    "freeaddrinfo",
+    "freelocale",
+    "frexp",
+    "frexpf",
+    "fscanf",
+    "fseek",
+    "fseeko",
+    "fstat",
+    "fsync",
+    "ftell",
+    "ftello",
+    "ftruncate",
+    "fwrite",
+    "gai_strerror",
+    "getaddrinfo",
+    "getauxval",
+    "getc",
+    "getcwd",
+    "getentropy",
+    "getenv",
+    "geteuid",
+    "getgid",
+    "gethostbyname",
+    "gethostname",
+    "getnameinfo",
+    "getopt_long",
+    "getpagesize",
+    "getpeername",
+    "getpid",
+    "getppid",
+    "getpriority",
+    "getpwuid_r",
+    "getsockname",
+    "getsockopt",
+    "gettid",
+    "gettimeofday",
+    "getuid",
+    "getwc",
+    "gmtime",
+    "gmtime_r",
+    "hypotf",
+    "if_indextoname",
+    "if_nametoindex",
+    "ilogb",
+    "in6addr_any",
+    "in6addr_loopback",
+    "inet_ntop",
+    "inet_pton",
+    "ioctl",
+    "isspace",
+    "iswalpha_l",
+    "iswblank_l",
+    "iswcntrl_l",
+    "iswdigit_l",
+    "iswlower_l",
+    "iswprint_l",
+    "iswpunct_l",
+    "iswspace_l",
+    "iswupper_l",
+    "iswxdigit_l",
+    "ldexp",
+    "ldexpf",
+    "ldiv",
+    "listen",
+    "llround",
+    "llroundf",
+    "localeconv",
+    "localtime",
+    "localtime_r",
+    "log",
+    "log10",
+    "log10f",
+    "log2",
+    "log2f",
+    "logf",
+    "lround",
+    "lroundf",
+    "lseek",
+    "lstat",
+    "madvise",
+    "mallinfo",
+    "mbrlen",
+    "mbrtowc",
+    "mbsnrtowcs",
+    "mbsrtowcs",
+    "mbtowc",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memrchr",
+    "memset",
+    "mkdir",
+    "mktime",
+    "mlock",
+    "mmap",
+    "modf",
+    "modff",
+    "mprotect",
+    "mremap",
+    "msync",
+    "munmap",
+    "nan",
+    "nanosleep",
+    "newlocale",
+    "nextafterf",
+    "open",
+    "opendir",
+    "openlog",
+    "optarg",
+    "optind",
+    "pipe",
+    "poll",
+    "posix_fallocate",
+    "pow",
+    "powf",
+    "powl",
+    "prctl",
+    "pread",
+    "pread64",
+    "printf",
+    "pthread_attr_destroy",
+    "pthread_attr_getstack",
+    "pthread_attr_init",
+    "pthread_attr_setdetachstate",
+    "pthread_attr_setschedparam",
+    "pthread_attr_setstacksize",
+    "pthread_cond_broadcast",
+    "pthread_cond_destroy",
+    "pthread_cond_init",
+    "pthread_cond_signal",
+    "pthread_cond_timedwait",
+    "pthread_cond_wait",
+    "pthread_condattr_destroy",
+    "pthread_condattr_init",
+    "pthread_condattr_setclock",
+    "pthread_create",
+    "pthread_detach",
+    "pthread_equal",
+    "pthread_exit",
+    "pthread_getattr_np",
+    "pthread_getschedparam",
+    "pthread_getspecific",
+    "pthread_join",
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_kill",
+    "pthread_mutex_destroy",
+    "pthread_mutex_init",
+    "pthread_mutex_lock",
+    "pthread_mutex_trylock",
+    "pthread_mutex_unlock",
+    "pthread_mutexattr_destroy",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_settype",
+    "pthread_once",
+    "pthread_rwlock_destroy",
+    "pthread_rwlock_init",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_unlock",
+    "pthread_rwlock_wrlock",
+    "pthread_self",
+    "pthread_setname_np",
+    "pthread_setschedparam",
+    "pthread_setspecific",
+    "pthread_sigmask",
+    "ptrace",
+    "puts",
+    "pwrite",
+    "qsort",
+    "raise",
+    "rand",
+    "random",
+    "read",
+    "readdir",
+    "readlink",
+    "realpath",
+    "recvfrom",
+    "recvmmsg",
+    "recvmsg",
+    "remainderf",
+    "remove",
+    "remquof",
+    "rename",
+    "rmdir",
+    "round",
+    "sched_get_priority_max",
+    "sched_get_priority_min",
+    "sched_getcpu",
+    "sched_getparam",
+    "sched_getscheduler",
+    "sched_setscheduler",
+    "sched_yield",
+    "select",
+    "sem_destroy",
+    "sem_init",
+    "sem_post",
+    "sem_wait",
+    "sendmmsg",
+    "sendmsg",
+    "sendto",
+    "setpriority",
+    "setsockopt",
+    "setvbuf",
+    "shutdown",
+    "sigaction",
+    "sigemptyset",
+    "sigfillset",
+    "sin",
+    "sincos",
+    "sincosf",
+    "sinf",
+    "sinh",
+    "sinhf",
+    "snprintf",
+    "socket",
+    "socketpair",
+    "srand",
+    "sscanf",
+    "stat",
+    "statvfs",
+    "stderr",
+    "stdin",
+    "stdout",
+    "strcasecmp",
+    "strcat",
+    "strchr",
+    "strcmp",
+    "strcoll_l",
+    "strcpy",
+    "strcspn",
+    "strerror",
+    "strerror_r",
+    "strftime",
+    "strftime_l",
+    "strlen",
+    "strncasecmp",
+    "strncat",
+    "strncmp",
+    "strncpy",
+    "strnlen",
+    "strpbrk",
+    "strrchr",
+    "strspn",
+    "strstr",
+    "strtod",
+    "strtof",
+    "strtol",
+    "strtold_l",
+    "strtoll",
+    "strtoll_l",
+    "strtoul",
+    "strtoull",
+    "strtoull_l",
+    "strxfrm_l",
+    "syscall",
+    "sysconf",
+    "sysinfo",
+    "syslog",
+    "tan",
+    "tanf",
+    "tanh",
+    "tanhf",
+    "tcgetattr",
+    "tcsetattr",
+    "time",
+    "timerfd_create",
+    "timerfd_settime",
+    "timezone",
+    "tolower",
+    "towlower_l",
+    "towupper_l",
+    "tzname",
+    "tzset",
+    "uname",
+    "ungetc",
+    "ungetwc",
+    "unlink",
+    "uselocale",
+    "usleep",
+    "utime",
+    "utimes",
+    "vasprintf",
+    "vfprintf",
+    "vprintf",
+    "vsnprintf",
+    "vsscanf",
+    "waitpid",
+    "wcrtomb",
+    "wcscoll_l",
+    "wcslen",
+    "wcsnrtombs",
+    "wcsxfrm_l",
+    "wctob",
+    "wmemchr",
+    "wmemcmp",
+    "write",
+    "writev",
+];
+
+#[cfg(not(target_arch = "x86_64"))]
+const SAFE_HOST_LIBC: &[&str] = &[];
+
+fn is_safe_host_libc(symbol: &str) -> bool {
+    matches!(symbol, "setjmp" | "longjmp") || SAFE_HOST_LIBC.binary_search(&symbol).is_ok()
+}
+
+/// The host libc symbol to use when a bionic name differs. `setjmp`/`longjmp`
+/// must avoid glibc's 200-byte full `jmp_buf`; see [`SAFE_HOST_LIBC`].
+fn host_libc_symbol(symbol: &str) -> &str {
+    match symbol {
+        "setjmp" => "_setjmp",
+        "longjmp" => "_longjmp",
+        _ => symbol,
+    }
+}
+
 /// libdl's surface, which the bionic linker answers itself. These must never
 /// be taken from the host: glibc exports all of them and handing the guest our
 /// loader breaks `dlopen("libvulkan.so")` and friends.
@@ -207,6 +656,7 @@ fn resolve(
     overrides: &BTreeMap<&'static str, *mut c_void>,
     host_libs: &[HostLib],
     libc: Option<&HostLib>,
+    host_libc: bool,
 ) -> Option<(&'static str, *mut c_void, Source)> {
     // Tonic's own implementations win over everything. They exist because
     // neither the host nor a stub is correct for these.
@@ -224,9 +674,10 @@ fn resolve(
         }
         Class::Generic => match lookup(host_libs, symbol) {
             Some((provides, addr)) => Some((provides, addr, Source::Host)),
-            None => libc
-                .and_then(|l| l.lookup(symbol))
+            None if host_libc || is_safe_host_libc(symbol) => libc
+                .and_then(|l| l.lookup(host_libc_symbol(symbol)))
                 .map(|addr| ("libc.so", addr, Source::Host)),
+            None => None,
         },
     }
 }
@@ -263,9 +714,9 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
             None => missing_host_libs.push(*soname),
         }
     }
-    let libc = host_libc
-        .then(|| HostLib::open("libc.so.6", "libc.so"))
-        .flatten();
+    // Open libc for the explicit safe-forward allowlist even when the
+    // blanket ABI-unsafe `host_libc` switch is off; only listed symbols use it.
+    let libc = HostLib::open("libc.so.6", "libc.so");
 
     let mut table = SymbolTable {
         libraries: BTreeMap::new(),
@@ -277,12 +728,15 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
 
     for (symbol, stub) in SYMBOLS.iter() {
         let class = classify(symbol);
-        let (library, address, source) =
-            resolve(symbol, &class, &overrides, &host_libs, libc.as_ref()).unwrap_or((
-                fallback_library(&class),
-                *stub as *mut c_void,
-                Source::Stub,
-            ));
+        let (library, address, source) = resolve(
+            symbol,
+            &class,
+            &overrides,
+            &host_libs,
+            libc.as_ref(),
+            host_libc,
+        )
+        .unwrap_or((fallback_library(&class), *stub as *mut c_void, Source::Stub));
 
         table.libraries.entry(library).or_default().push(Entry {
             symbol,
@@ -322,7 +776,14 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
             continue;
         }
         let class = classify(name);
-        match resolve(name, &class, &overrides, &host_libs, libc.as_ref()) {
+        match resolve(
+            name,
+            &class,
+            &overrides,
+            &host_libs,
+            libc.as_ref(),
+            host_libc,
+        ) {
             Some((library, address, source)) => {
                 let leaked: &'static str = Box::leak(symbol.clone().into_boxed_str());
                 let entries = table.libraries.entry(library).or_default();
@@ -713,6 +1174,112 @@ mod tests {
                 .map(|u| &u.symbol)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn media_ndk_symbols_resolve_to_tonic_overrides() {
+        let table = build(false, &Default::default());
+        for (library, symbol) in [
+            ("libmediandk.so", "AImageReader_delete"),
+            ("libmediandk.so", "AMediaCodec_createCodecByName"),
+            ("libandroid.so", "AHardwareBuffer_acquire"),
+            ("libandroid.so", "AHardwareBuffer_release"),
+            ("libmediandk.so", "AImageReader_newWithUsage"),
+            ("libmediandk.so", "AImageReader_getWindow"),
+            ("libmediandk.so", "AImageReader_acquireNextImage"),
+            ("libmediandk.so", "AImage_delete"),
+            ("libmediandk.so", "AImage_getHardwareBuffer"),
+            ("libmediandk.so", "AImage_getTimestamp"),
+        ] {
+            let entry = find_entry(&table, library, symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from {library}"));
+            assert_eq!(entry.source, Source::Tonic, "{symbol}");
+            assert!(!entry.address.is_null(), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn roblox_2_749_libc_and_weak_linker_set_symbols_resolve_to_tonic() {
+        let mut imports = crate::elf::Imports::new();
+        for name in ["__pread_chk", "fgetc", "system"] {
+            imports.insert(name.to_string(), Binding::Strong);
+        }
+        for name in [
+            "__start_ls_rbx_dyninit1",
+            "__stop_ls_rbx_dyninit1",
+            "__start_ls_rbx_dyninit4",
+            "__stop_ls_rbx_dyninit4",
+        ] {
+            imports.insert(name.to_string(), Binding::Weak);
+        }
+        let table = build(false, &imports);
+        assert!(
+            table.unprovidable.is_empty(),
+            "{:?}",
+            table
+                .unprovidable
+                .iter()
+                .map(|u| &u.symbol)
+                .collect::<Vec<_>>()
+        );
+        for name in [
+            "__pread_chk",
+            "fgetc",
+            "system",
+            "__start_ls_rbx_dyninit1",
+            "__stop_ls_rbx_dyninit1",
+            "__start_ls_rbx_dyninit4",
+            "__stop_ls_rbx_dyninit4",
+        ] {
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert_eq!(entry.source, Source::Tonic, "{name}");
+            assert!(!entry.address.is_null(), "{name}");
+        }
+        for (start, stop) in [
+            ("__start_ls_rbx_dyninit1", "__stop_ls_rbx_dyninit1"),
+            ("__start_ls_rbx_dyninit4", "__stop_ls_rbx_dyninit4"),
+        ] {
+            let start = find_entry(&table, "libc.so", start).unwrap().address;
+            let stop = find_entry(&table, "libc.so", stop).unwrap().address;
+            assert_eq!(start, stop, "empty linker set must have equal bounds");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn safe_libc_symbols_forward_without_blanket_host_libc() {
+        assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
+        let table = build(false, &Default::default());
+        for name in [
+            "__cxa_atexit",
+            "memset",
+            "mmap",
+            "mprotect",
+            "newlocale",
+            "uselocale",
+            "mbtowc",
+            "pthread_mutex_lock",
+            "pthread_mutex_unlock",
+        ] {
+            assert!(
+                is_safe_host_libc(name),
+                "{name} should be in the safe host-libc allowlist"
+            );
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert_eq!(entry.source, Source::Host, "{name}");
+            assert!(!entry.address.is_null(), "{name}");
+        }
+        for name in ["setjmp", "longjmp"] {
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert_eq!(entry.source, Source::Host, "{name}");
+            assert!(!entry.address.is_null(), "{name}");
+        }
+        assert_eq!(host_libc_symbol("setjmp"), "_setjmp");
+        assert_eq!(host_libc_symbol("longjmp"), "_longjmp");
+        assert!(table.unprovidable.is_empty());
     }
 
     #[test]

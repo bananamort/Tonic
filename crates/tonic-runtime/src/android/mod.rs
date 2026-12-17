@@ -8,6 +8,7 @@
 //! * `AAsset*` over the extracted APK (`asset`)
 //! * `ALooper_*` over epoll (`looper`)
 //! * `AConfiguration_*` (`config`)
+//! * NDK media reader/codec/hardware-buffer refusal surface (`image_reader`)
 //! * input translation and text editing helpers (`input`)
 //! * Android `/system` path redirection (`system`)
 //!
@@ -16,6 +17,7 @@
 
 pub mod asset;
 pub mod config;
+pub mod image_reader;
 pub mod input;
 pub mod looper;
 pub mod system;
@@ -93,5 +95,6 @@ pub fn overrides() -> Vec<(&'static str, *mut std::ffi::c_void)> {
     let mut v = asset::overrides();
     v.extend(config::overrides());
     v.extend(looper::overrides());
+    v.extend(image_reader::overrides());
     v
 }
