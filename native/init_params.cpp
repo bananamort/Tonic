@@ -2251,34 +2251,6 @@ int cordial_asset_manager_init(void* fn, char* err, size_t err_len) {
     }
 }
 
-/// `LocalStorageManager.initStorageManagerNativeV3(AssetManager, String, String)`
-int cordial_storage_init(void* fn, const char* a, const char* b, char* err, size_t err_len) {
-    using Call = void (*)(JNIEnv*, jclass, jobject, jstring, jstring);
-    auto* env = cordial::process_env();
-    if (!fn || !env) {
-        snprintf(err, err_len, "no JavaVM, or the storage native is not exported");
-        return -1;
-    }
-    try {
-        auto cls = env->GetClass("com/roblox/client/LocalStorageManager");
-        auto assets = std::make_shared<jnivm::Object>();
-        auto s1 = cordial::S_pub(a);
-        auto s2 = cordial::S_pub(b);
-        reinterpret_cast<Call>(fn)(env->GetJNIEnv(),
-                                   cordial::to_jni(env, cls),
-                                   cordial::to_jni(env, assets),
-                                   cordial::to_jni(env, s1),
-                                   cordial::to_jni(env, s2));
-        return 0;
-    } catch (const std::exception& e) {
-        snprintf(err, err_len, "%s", e.what());
-        return -1;
-    } catch (...) {
-        snprintf(err, err_len, "non-standard C++ exception");
-        return -1;
-    }
-}
-
 /// A static native on a named class taking one to three `String` arguments.
 ///
 /// `NativeSettingsInterface` is where the app tells the engine which directories
