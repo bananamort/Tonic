@@ -182,18 +182,25 @@ pub fn request_join(place: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn should_dispatch_launch(needs_auth: bool, home_interactive: bool, signed_in: bool) -> bool {
+    !needs_auth || (home_interactive && signed_in)
+}
+
 pub fn tick() {
     // A cold-start deeplink can make the app shell publish Game.launch before
     // it has finished signing in and before its home screen is interactive.
-    // The engine confirms sign-in with DID_LOG_IN and announces readiness with
-    // HOME_PAGE_INTERACTIVE; a StartGameParams issued before then launches a
-    // DataModel that is immediately finalized instead of joining. Hold the
-    // launch until both signals arrive; guests (no identity) still wait for
-    // the home screen.
-    let launch_ready = tonic_linker_sys::game_activity::home_interactive()
-        && (!crate::identity::enabled()
-            || !crate::identity::known()
-            || crate::identity::engine_signed_in());
+    // For an authenticated launch, the engine confirms sign-in with DID_LOG_IN
+    // and announces readiness with HOME_PAGE_INTERACTIVE; a StartGameParams
+    // issued before then launches a DataModel that is immediately finalized
+    // instead of joining. Hold authenticated launches until both signals
+    // arrive; guests keep the immediate path because HOME_PAGE_INTERACTIVE may
+    // not fire on a guest/login screen.
+    let needs_auth = crate::identity::enabled() && crate::identity::known();
+    let launch_ready = should_dispatch_launch(
+        needs_auth,
+        tonic_linker_sys::game_activity::home_interactive(),
+        crate::identity::engine_signed_in(),
+    );
     if launch_ready {
         let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
         for json in pending {
@@ -484,5 +491,15 @@ mod tests {
     fn a_number_of_the_wrong_shape_is_refused_rather_than_zeroed() {
         assert!(parse(r#"{"placeId":1818,"joinRequestType":"soon"}"#).is_err());
         assert!(parse(r#"{"placeId":{"id":1818}}"#).is_err());
+    }
+
+    #[test]
+    fn a_guest_launches_immediately_but_a_signed_in_launch_waits_for_home_and_login() {
+        assert!(should_dispatch_launch(false, false, false));
+        assert!(should_dispatch_launch(false, true, false));
+        assert!(!should_dispatch_launch(true, false, false));
+        assert!(!should_dispatch_launch(true, true, false));
+        assert!(!should_dispatch_launch(true, false, true));
+        assert!(should_dispatch_launch(true, true, true));
     }
 }
