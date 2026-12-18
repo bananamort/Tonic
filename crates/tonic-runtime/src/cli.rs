@@ -5,7 +5,9 @@
 //! invocation is engine boot with the flags below.
 
 use crate::deeplink::JoinUrl;
+use crate::graphics::{self, DrawSkip, GraphicsConfig};
 use crate::sha256::Sha256Hash;
+use tonic_core::fflags::FlagsPreset;
 use tonic_core::ipc::GraphicsMode;
 
 pub const USAGE: &str = "\
@@ -21,7 +23,16 @@ engine options:
   --join-url <url>             roblox:// or roblox-player:// link to deliver
   --cookie-env <VAR>           environment variable holding .ROBLOSECURITY
   --graphics-mode <mode>       minimal | cpu-render (default: minimal)
-  --fps <N>                    target FPS override (default: 5)
+  --fps <N>                    target FPS for scheduler + native pacing, 1..=240 (default: 5)
+  --viewport <WxH>             virtual viewport reported to the engine (default: 1280x720)
+  --render-size <WxH>          explicit render target (default: 64x64 minimal, viewport cpu-render)
+  --render-scale <S>           downscale render target from viewport, 0.05..=1.0
+  --skip-swaps                 skip eglSwapBuffers (default in minimal)
+  --no-skip-swaps              perform eglSwapBuffers (default in cpu-render)
+  --skip-draws <mode>          off | all | every-n (default: off)
+  --draw-skip <N>              keep one draw call in every N; 1 = off (default: 1)
+  --flags-preset <preset>      low-detail | none (default: low-detail; none keeps the --fps cap)
+  --metrics-interval <secs>    periodic [perf] log interval; 0 = exit summary only (default: 0)
   --run <secs>                 seconds to pump ALooper after handover (default: 15)
   --host-libc                  resolve libc from the host (diagnostic only)
   --report-unimplemented       print stub and unimplemented-gap reports on exit
@@ -41,8 +52,9 @@ pub struct EngineOptions {
     pub profile: String,
     pub join_url: Option<JoinUrl>,
     pub cookie_env: Option<String>,
-    pub graphics_mode: GraphicsMode,
-    pub fps: u16,
+    pub graphics: GraphicsConfig,
+    pub flags_preset: FlagsPreset,
+    pub metrics_interval: u64,
     pub run_seconds: u64,
     pub host_libc: bool,
     pub report_unimplemented: bool,
@@ -108,7 +120,19 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut join_url = None;
     let mut cookie_env = None;
     let mut graphics_mode = GraphicsMode::Minimal;
-    let mut fps = 5u16;
+    let mut fps = graphics::DEFAULT_FPS;
+    let mut viewport = (
+        graphics::DEFAULT_VIRTUAL_WIDTH,
+        graphics::DEFAULT_VIRTUAL_HEIGHT,
+    );
+    let mut render_size = None;
+    let mut render_scale = None;
+    let mut skip_swaps = None;
+    let mut draw_skip = DrawSkip::Off;
+    let mut skip_draws_flag = false;
+    let mut draw_skip_flag = false;
+    let mut flags_preset = FlagsPreset::LowDetail;
+    let mut metrics_interval = 0u64;
     let mut run_seconds = 15u64;
     let mut host_libc = false;
     let mut report_unimplemented = false;
@@ -156,10 +180,78 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                 let n: u16 = raw
                     .parse()
                     .map_err(|_| "--fps wants a whole number".to_string())?;
-                if n == 0 || n > 240 {
-                    return Err("--fps must be between 1 and 240".into());
+                if !(graphics::MIN_FPS..=graphics::MAX_FPS).contains(&n) {
+                    return Err(format!(
+                        "--fps must be between {} and {}",
+                        graphics::MIN_FPS,
+                        graphics::MAX_FPS
+                    ));
                 }
                 fps = n;
+            }
+            "--viewport" => {
+                let raw = value(iter, "--viewport")?;
+                viewport =
+                    graphics::parse_dimensions(&raw).map_err(|e| format!("--viewport: {e}"))?;
+            }
+            "--render-size" => {
+                let raw = value(iter, "--render-size")?;
+                render_size = Some(
+                    graphics::parse_dimensions(&raw).map_err(|e| format!("--render-size: {e}"))?,
+                );
+            }
+            "--render-scale" => {
+                let raw = value(iter, "--render-scale")?;
+                let scale: f64 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| "--render-scale wants a number".to_string())?;
+                if !scale.is_finite()
+                    || !(graphics::MIN_RENDER_SCALE..=graphics::MAX_RENDER_SCALE).contains(&scale)
+                {
+                    return Err(format!(
+                        "--render-scale must be between {} and {}",
+                        graphics::MIN_RENDER_SCALE,
+                        graphics::MAX_RENDER_SCALE
+                    ));
+                }
+                render_scale = Some(scale);
+            }
+            "--skip-swaps" => skip_swaps = Some(true),
+            "--no-skip-swaps" => skip_swaps = Some(false),
+            "--skip-draws" => {
+                if draw_skip_flag {
+                    return Err("--skip-draws and --draw-skip cannot be combined".into());
+                }
+                let raw = value(iter, "--skip-draws")?;
+                draw_skip = DrawSkip::parse_skip_draws(&raw).ok_or_else(|| {
+                    format!("--skip-draws {raw:?} must be off, all, or every-<N> (N=1 is off)")
+                })?;
+                skip_draws_flag = true;
+            }
+            "--draw-skip" => {
+                if skip_draws_flag {
+                    return Err("--skip-draws and --draw-skip cannot be combined".into());
+                }
+                let raw = value(iter, "--draw-skip")?;
+                draw_skip = DrawSkip::parse_draw_skip(&raw).ok_or_else(|| {
+                    format!(
+                        "--draw-skip {raw:?} must be 1 (off) or N >= 2 to keep one draw call in every N"
+                    )
+                })?;
+                draw_skip_flag = true;
+            }
+            "--flags-preset" => {
+                let raw = value(iter, "--flags-preset")?;
+                flags_preset = FlagsPreset::parse(&raw).ok_or_else(|| {
+                    format!("--flags-preset {raw:?} is not a preset; known: low-detail, none")
+                })?;
+            }
+            "--metrics-interval" => {
+                let raw = value(iter, "--metrics-interval")?;
+                metrics_interval = raw
+                    .parse()
+                    .map_err(|_| "--metrics-interval wants whole seconds".to_string())?;
             }
             "--run" => {
                 let raw = value(iter, "--run")?;
@@ -174,14 +266,24 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         }
     }
     let lib_dir = lib_dir.ok_or("--lib-dir is required")?;
+    let graphics = GraphicsConfig::resolve(
+        graphics_mode,
+        fps,
+        viewport,
+        render_size,
+        render_scale,
+        skip_swaps,
+        draw_skip,
+    )?;
     Ok(Command::Engine(EngineOptions {
         apk,
         lib_dir,
         profile,
         join_url,
         cookie_env,
-        graphics_mode,
-        fps,
+        graphics,
+        flags_preset,
+        metrics_interval,
         run_seconds,
         host_libc,
         report_unimplemented,
@@ -253,6 +355,17 @@ mod tests {
             "cpu-render",
             "--fps",
             "12",
+            "--viewport",
+            "1024x576",
+            "--render-scale",
+            "0.5",
+            "--skip-swaps",
+            "--skip-draws",
+            "every-3",
+            "--flags-preset",
+            "none",
+            "--metrics-interval",
+            "30",
             "--run",
             "45",
             "--host-libc",
@@ -267,8 +380,20 @@ mod tests {
         assert_eq!(opt.profile, "alice");
         assert_eq!(opt.join_url.unwrap().scheme(), "roblox");
         assert_eq!(opt.cookie_env.as_deref(), Some("ROBLOX_COOKIE"));
-        assert_eq!(opt.graphics_mode, GraphicsMode::CpuRender);
-        assert_eq!(opt.fps, 12);
+        assert_eq!(opt.graphics.mode, GraphicsMode::CpuRender);
+        assert_eq!(opt.graphics.fps, 12);
+        assert_eq!(
+            (opt.graphics.viewport_width, opt.graphics.viewport_height),
+            (1024, 576)
+        );
+        assert_eq!(
+            (opt.graphics.target_width, opt.graphics.target_height),
+            (512, 288)
+        );
+        assert!(opt.graphics.skip_swaps);
+        assert_eq!(opt.graphics.draw_skip, DrawSkip::EveryN(3));
+        assert_eq!(opt.flags_preset, FlagsPreset::None);
+        assert_eq!(opt.metrics_interval, 30);
         assert_eq!(opt.run_seconds, 45);
         assert!(opt.host_libc);
         assert!(opt.report_unimplemented);
@@ -281,11 +406,89 @@ mod tests {
             panic!("expected engine command");
         };
         assert_eq!(opt.profile, "default");
-        assert_eq!(opt.graphics_mode, GraphicsMode::Minimal);
-        assert_eq!(opt.fps, 5);
+        assert_eq!(opt.graphics.mode, GraphicsMode::Minimal);
+        assert_eq!(opt.graphics.fps, 5);
+        assert_eq!(
+            (opt.graphics.viewport_width, opt.graphics.viewport_height),
+            (1280, 720)
+        );
+        assert_eq!(
+            (opt.graphics.target_width, opt.graphics.target_height),
+            (64, 64)
+        );
+        assert!(opt.graphics.skip_swaps);
+        assert_eq!(opt.graphics.draw_skip, DrawSkip::Off);
+        assert_eq!(opt.flags_preset, FlagsPreset::LowDetail);
+        assert_eq!(opt.metrics_interval, 0);
         assert_eq!(opt.run_seconds, 15);
         assert!(parse_args(&args(&[])).is_ok());
         assert!(parse_args(&args(&["--profile", "default"])).is_err());
+    }
+
+    #[test]
+    fn graphics_overrides_resolve_per_mode() {
+        let Command::Engine(render) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--graphics-mode",
+            "cpu-render",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(
+            (render.graphics.target_width, render.graphics.target_height),
+            (1280, 720)
+        );
+        assert!(!render.graphics.skip_swaps);
+
+        let Command::Engine(scaled) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--viewport",
+            "800x600",
+            "--render-scale",
+            "0.25",
+            "--no-skip-swaps",
+            "--draw-skip",
+            "4",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(
+            (scaled.graphics.target_width, scaled.graphics.target_height),
+            (200, 150)
+        );
+        assert!(!scaled.graphics.skip_swaps);
+        assert_eq!(scaled.graphics.draw_skip, DrawSkip::EveryN(4));
+
+        let Command::Engine(explicit) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--render-size",
+            "320x180",
+            "--skip-draws",
+            "all",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(
+            (
+                explicit.graphics.target_width,
+                explicit.graphics.target_height
+            ),
+            (320, 180)
+        );
+        assert_eq!(explicit.graphics.draw_skip, DrawSkip::All);
+
+        let Command::Engine(off) =
+            parse_args(&args(&["--lib-dir", "lib", "--draw-skip", "1"])).unwrap()
+        else {
+            panic!("expected engine");
+        };
+        assert_eq!(off.graphics.draw_skip, DrawSkip::Off);
     }
 
     #[test]
@@ -298,6 +501,35 @@ mod tests {
             vec!["--lib-dir", "lib", "--run", "soon"],
             vec!["--lib-dir", "lib", "--join-url", "https://example.com"],
             vec!["--lib-dir", "lib", "--cookie-env", "BAD=NAME"],
+            vec!["--lib-dir", "lib", "--viewport", "0x720"],
+            vec!["--lib-dir", "lib", "--viewport", "1280x"],
+            vec!["--lib-dir", "lib", "--viewport", "16385x720"],
+            vec!["--lib-dir", "lib", "--render-size", "0x64"],
+            vec!["--lib-dir", "lib", "--render-scale", "0.04"],
+            vec!["--lib-dir", "lib", "--render-scale", "1.1"],
+            vec!["--lib-dir", "lib", "--render-scale", "fast"],
+            vec![
+                "--lib-dir",
+                "lib",
+                "--render-size",
+                "64x64",
+                "--render-scale",
+                "0.5",
+            ],
+            vec!["--lib-dir", "lib", "--skip-draws", "every-0"],
+            vec!["--lib-dir", "lib", "--skip-draws", "some"],
+            vec!["--lib-dir", "lib", "--draw-skip", "0"],
+            vec!["--lib-dir", "lib", "--draw-skip", "many"],
+            vec![
+                "--lib-dir",
+                "lib",
+                "--skip-draws",
+                "all",
+                "--draw-skip",
+                "2",
+            ],
+            vec!["--lib-dir", "lib", "--flags-preset", "ultra"],
+            vec!["--lib-dir", "lib", "--metrics-interval", "soon"],
             vec!["--lib-dir", "lib", "--unknown"],
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?}");

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use tonic_core::ipc::GraphicsMode;
 use tonic_runtime::audio;
-use tonic_runtime::graphics::{self, HeadlessGraphics, HeadlessMode};
+use tonic_runtime::graphics::{self, DrawSkip, GraphicsConfig, HeadlessGraphics, HeadlessMode};
 use tonic_runtime::window::{self, LifecycleState, VirtualWindow, FORMAT_RGBA_8888};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -128,6 +128,63 @@ fn cpu_render_egl_clears_to_exact_rgba_bytes() {
     assert_eq!(after.swap_requests - before.swap_requests, 1);
     assert_eq!(after.swaps_performed - before.swaps_performed, 1);
     assert_eq!(after.swaps_skipped - before.swaps_skipped, 0);
+}
+
+#[test]
+fn custom_tuning_config_downscales_and_overrides_swaps() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let config = GraphicsConfig::resolve(
+        GraphicsMode::CpuRender,
+        5,
+        (320, 180),
+        None,
+        Some(0.5),
+        Some(true),
+        DrawSkip::EveryN(3),
+    )
+    .expect("custom tuning config resolves");
+    let graphics =
+        HeadlessGraphics::start_with_config(&config).expect("downscaled cpu-render EGL starts");
+    let stats = graphics.stats();
+    assert_eq!((stats.virtual_width, stats.virtual_height), (320, 180));
+    assert_eq!((stats.target_width, stats.target_height), (160, 90));
+    assert_eq!(graphics.virtual_size(), (320, 180));
+    assert_eq!(graphics.target_size(), (160, 90));
+    assert_eq!(
+        graphics
+            .query_surface_size()
+            .expect("eglQuerySurface reports virtual size"),
+        (320, 180)
+    );
+
+    const EXPECTED: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+    graphics
+        .clear_rgba(EXPECTED)
+        .expect("clear downscaled target");
+    let frame = graphics
+        .read_frame_rgba()
+        .expect("downscaled cpu-render readback");
+    assert_eq!((frame.width, frame.height), (160, 90));
+    assert_eq!(frame.rgba.len(), 160 * 90 * 4);
+    assert!(frame
+        .rgba
+        .chunks_exact(4)
+        .all(|pixel| pixel == EXPECTED.as_slice()));
+
+    let before = graphics.stats();
+    for _ in 0..2 {
+        graphics.swap_buffers().expect("skipped swap succeeds");
+    }
+    let after = graphics.stats();
+    assert_eq!(after.swap_requests - before.swap_requests, 2);
+    assert_eq!(after.swaps_performed - before.swaps_performed, 0);
+    assert_eq!(after.swaps_skipped - before.swaps_skipped, 2);
+    assert_eq!(after.draw_calls, 0);
+    assert_eq!(after.draws_performed, 0);
+    assert_eq!(after.draws_skipped, 0);
 }
 
 #[test]

@@ -391,6 +391,7 @@ jobs:
                 --cookie-env ROBLOX_COOKIE
                 --graphics-mode "$GRAPHICS_MODE"
                 --fps 5
+                --metrics-interval 30
                 --run "$RUN_SECONDS"
                 --report-unimplemented
               )
@@ -409,7 +410,7 @@ jobs:
                   "[FLog"*|"[DFLog"*) return 1 ;;
                 esac
                 case "$line" in
-                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
+                  "[tonic"*|"[engine]"*|"[graphics]"*|"[tuning]"*|"[perf]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
                     ;;
                   *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
                     ;;

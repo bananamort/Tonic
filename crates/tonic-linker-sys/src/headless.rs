@@ -7,6 +7,13 @@ use std::ptr;
 
 pub const GRAPHICS_MODE_MINIMAL: i32 = 0;
 pub const GRAPHICS_MODE_CPU_RENDER: i32 = 1;
+pub const DRAW_SKIP_OFF: i32 = 0;
+pub const DRAW_SKIP_ALL: i32 = 1;
+pub const DRAW_SKIP_EVERY_N: i32 = 2;
+pub const MINIMAL_TARGET_SIZE: i32 = 64;
+pub const MAX_DIMENSION: i32 = 16384;
+pub const MIN_FPS: i32 = 1;
+pub const MAX_FPS: i32 = 240;
 
 const EGL_NO_CONTEXT: *mut c_void = ptr::null_mut();
 const EGL_NONE: i32 = 0x3038;
@@ -30,7 +37,18 @@ const GL_VENDOR: u32 = 0x1F00;
 const GL_NO_ERROR: u32 = 0;
 
 extern "C" {
-    fn tonic_headless_egl_configure(mode: i32, virtual_width: i32, virtual_height: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tonic_headless_egl_configure(
+        mode: i32,
+        virtual_width: i32,
+        virtual_height: i32,
+        target_width: i32,
+        target_height: i32,
+        skip_swaps: i32,
+        draw_skip_mode: i32,
+        draw_skip_n: i32,
+        target_fps: i32,
+    ) -> i32;
     fn tonic_headless_egl_mode() -> i32;
     fn tonic_headless_egl_virtual_width() -> i32;
     fn tonic_headless_egl_virtual_height() -> i32;
@@ -39,6 +57,9 @@ extern "C" {
     fn tonic_headless_egl_swap_requests() -> u64;
     fn tonic_headless_egl_swaps_performed() -> u64;
     fn tonic_headless_egl_swaps_skipped() -> u64;
+    fn tonic_headless_egl_draw_calls() -> u64;
+    fn tonic_headless_egl_draws_performed() -> u64;
+    fn tonic_headless_egl_draws_skipped() -> u64;
     fn tonic_headless_egl_software_env_forced() -> i32;
     fn tonic_headless_egl_read_frame_rgba(
         out: *mut u8,
@@ -115,6 +136,46 @@ impl HeadlessMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessConfig {
+    pub mode: HeadlessMode,
+    pub virtual_width: i32,
+    pub virtual_height: i32,
+    pub target_width: i32,
+    pub target_height: i32,
+    pub skip_swaps: bool,
+    pub draw_skip_mode: i32,
+    pub draw_skip_n: i32,
+    pub target_fps: u16,
+}
+
+impl HeadlessConfig {
+    /// Phase 1 defaults for a mode: minimal is 64x64 with skipped swaps;
+    /// cpu-render is the full viewport with performed swaps.
+    pub fn for_mode(mode: HeadlessMode, virtual_width: i32, virtual_height: i32) -> Self {
+        let minimal = mode == HeadlessMode::Minimal;
+        Self {
+            mode,
+            virtual_width,
+            virtual_height,
+            target_width: if minimal {
+                MINIMAL_TARGET_SIZE
+            } else {
+                virtual_width
+            },
+            target_height: if minimal {
+                MINIMAL_TARGET_SIZE
+            } else {
+                virtual_height
+            },
+            skip_swaps: minimal,
+            draw_skip_mode: DRAW_SKIP_OFF,
+            draw_skip_n: 1,
+            target_fps: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadlessEglStats {
     pub mode: HeadlessMode,
     pub virtual_width: i32,
@@ -124,6 +185,9 @@ pub struct HeadlessEglStats {
     pub swap_requests: u64,
     pub swaps_performed: u64,
     pub swaps_skipped: u64,
+    pub draw_calls: u64,
+    pub draws_performed: u64,
+    pub draws_skipped: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,13 +197,21 @@ pub struct HeadlessFrame {
     pub rgba: Vec<u8>,
 }
 
-pub fn configure(
-    mode: HeadlessMode,
-    virtual_width: i32,
-    virtual_height: i32,
-) -> Result<(), String> {
+pub fn configure(config: HeadlessConfig) -> Result<(), String> {
     // SAFETY: configure only receives integers and touches no caller-owned memory.
-    let rc = unsafe { tonic_headless_egl_configure(mode.as_i32(), virtual_width, virtual_height) };
+    let rc = unsafe {
+        tonic_headless_egl_configure(
+            config.mode.as_i32(),
+            config.virtual_width,
+            config.virtual_height,
+            config.target_width,
+            config.target_height,
+            if config.skip_swaps { 1 } else { 0 },
+            config.draw_skip_mode,
+            config.draw_skip_n,
+            i32::from(config.target_fps),
+        )
+    };
     if rc == 0 {
         Ok(())
     } else {
@@ -267,6 +339,8 @@ pub struct HeadlessEgl {
     mode: HeadlessMode,
     virtual_width: i32,
     virtual_height: i32,
+    target_width: i32,
+    target_height: i32,
 }
 
 impl HeadlessEgl {
@@ -275,7 +349,20 @@ impl HeadlessEgl {
         virtual_width: i32,
         virtual_height: i32,
     ) -> Result<Self, String> {
-        configure(mode, virtual_width, virtual_height)?;
+        Self::start_with_config(HeadlessConfig::for_mode(
+            mode,
+            virtual_width,
+            virtual_height,
+        ))
+    }
+
+    pub fn start_with_config(config: HeadlessConfig) -> Result<Self, String> {
+        let mode = config.mode;
+        let virtual_width = config.virtual_width;
+        let virtual_height = config.virtual_height;
+        let target_width = config.target_width;
+        let target_height = config.target_height;
+        configure(config)?;
 
         // SAFETY: EGL_DEFAULT_DISPLAY is null; the shim maps it to Mesa's
         // surfaceless platform display.
@@ -374,6 +461,8 @@ impl HeadlessEgl {
             mode,
             virtual_width,
             virtual_height,
+            target_width,
+            target_height,
         })
     }
 
@@ -461,14 +550,14 @@ impl HeadlessEgl {
                 last_error()
             ));
         }
-        let width_usize = usize::try_from(self.virtual_width)
-            .map_err(|_| "invalid virtual frame width".to_string())?;
-        let height_usize = usize::try_from(self.virtual_height)
-            .map_err(|_| "invalid virtual frame height".to_string())?;
+        let width_usize = usize::try_from(self.target_width)
+            .map_err(|_| "invalid render target width".to_string())?;
+        let height_usize = usize::try_from(self.target_height)
+            .map_err(|_| "invalid render target height".to_string())?;
         let len = width_usize
             .checked_mul(height_usize)
             .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "invalid virtual frame dimensions".to_string())?;
+            .ok_or_else(|| "invalid render target dimensions".to_string())?;
         let mut rgba = vec![0u8; len];
         let mut out_width = 0;
         let mut out_height = 0;
@@ -485,10 +574,10 @@ impl HeadlessEgl {
         if rc != 0 {
             return Err(format!("read_frame_rgba failed ({rc}): {}", last_error()));
         }
-        if out_width != self.virtual_width || out_height != self.virtual_height {
+        if out_width != self.target_width || out_height != self.target_height {
             return Err(format!(
                 "read_frame_rgba size mismatch: got {out_width}x{out_height}, expected {}x{}",
-                self.virtual_width, self.virtual_height
+                self.target_width, self.target_height
             ));
         }
         Ok(HeadlessFrame {
@@ -510,6 +599,9 @@ impl HeadlessEgl {
                 tonic_headless_egl_swap_requests(),
                 tonic_headless_egl_swaps_performed(),
                 tonic_headless_egl_swaps_skipped(),
+                tonic_headless_egl_draw_calls(),
+                tonic_headless_egl_draws_performed(),
+                tonic_headless_egl_draws_skipped(),
             )
         };
         HeadlessEglStats {
@@ -521,6 +613,9 @@ impl HeadlessEgl {
             swap_requests: values.5,
             swaps_performed: values.6,
             swaps_skipped: values.7,
+            draw_calls: values.8,
+            draws_performed: values.9,
+            draws_skipped: values.10,
         }
     }
 }

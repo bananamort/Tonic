@@ -29,6 +29,7 @@ pub mod game_log;
 pub mod graphics;
 pub mod identity;
 pub mod linking;
+pub mod perf;
 pub mod permissions;
 pub mod post_gate;
 pub mod profile;

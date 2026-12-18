@@ -78,6 +78,8 @@ using FnGlGenFramebuffers = void (*)(int32_t, uint32_t*);
 using FnGlBindFramebuffer = void (*)(uint32_t, uint32_t);
 using FnGlDeleteFramebuffers = void (*)(int32_t, const uint32_t*);
 using FnGlGetIntegerv = void (*)(uint32_t, int32_t*);
+using FnGlDrawArrays = void (*)(uint32_t, int32_t, int32_t);
+using FnGlDrawElements = void (*)(uint32_t, int32_t, uint32_t, const void*);
 
 template <typename Fn>
 Fn load_gl(const char* name) {
@@ -185,7 +187,10 @@ void assert_surface_size(EGLDisplay display, EGLSurface surface, EGLint want_w, 
 void test_minimal_egl() {
     tonic_game_activity_reset();
     assert(tonic_game_activity_start(1280, 720, TONIC_WINDOW_FORMAT_RGBA_8888) == 0);
-    assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720) == 0);
+    assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720,
+                                        TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
+                                        TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
+                                        1, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
     assert(tonic_headless_egl_target_width() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
     assert(tonic_headless_egl_target_height() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
     assert(tonic_headless_egl_software_env_forced() == 1);
@@ -222,7 +227,8 @@ void test_minimal_egl() {
 }
 
 void test_cpu_render_egl() {
-    assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_CPU_RENDER, 1280, 720) == 0);
+    assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_CPU_RENDER, 1280, 720,
+                                        1280, 720, 0, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
     assert(tonic_headless_egl_target_width() == 1280);
     assert(tonic_headless_egl_target_height() == 720);
     assert(tonic_headless_egl_swap_requests() == 0);
@@ -284,6 +290,157 @@ void test_cpu_render_egl() {
     assert(tonic_headless_egl_swap_requests() == 2);
     assert(tonic_headless_egl_swaps_performed() == 2);
     assert(tonic_headless_egl_swaps_skipped() == 0);
+}
+
+void test_explicit_target_and_overrides() {
+    {
+        assert(tonic_headless_egl_configure(
+                   TONIC_GRAPHICS_MODE_MINIMAL, 800, 600, 160, 120,
+                   0, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
+        assert(tonic_headless_egl_target_width() == 160);
+        assert(tonic_headless_egl_target_height() == 120);
+        assert(tonic_headless_egl_virtual_width() == 800);
+        assert(tonic_headless_egl_virtual_height() == 600);
+        EglSession egl;
+        assert_surface_size(egl.display, egl.surface, 800, 600);
+        assert(eglSwapBuffers(egl.display, egl.surface) != 0);
+        assert(tonic_headless_egl_swap_requests() == 1);
+        assert(tonic_headless_egl_swaps_performed() == 1);
+        assert(tonic_headless_egl_swaps_skipped() == 0);
+    }
+    {
+        assert(tonic_headless_egl_configure(
+                   TONIC_GRAPHICS_MODE_CPU_RENDER, 320, 180, 160, 90,
+                   1, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
+        assert(tonic_headless_egl_target_width() == 160);
+        assert(tonic_headless_egl_target_height() == 90);
+        EglSession egl;
+        assert_surface_size(egl.display, egl.surface, 320, 180);
+        GlTestApi gl;
+        const uint8_t expected[4] = {0x11, 0x22, 0x33, 0xFF};
+        gl.viewport(0, 0, 320, 180);
+        gl.clear_color(static_cast<float>(expected[0]) / 255.0f,
+                       static_cast<float>(expected[1]) / 255.0f,
+                       static_cast<float>(expected[2]) / 255.0f,
+                       static_cast<float>(expected[3]) / 255.0f);
+        gl.clear(kGlColorBufferBit);
+        gl.finish();
+        std::vector<uint8_t> frame(160 * 90 * 4, 0);
+        int frame_width = 0;
+        int frame_height = 0;
+        assert(tonic_headless_egl_read_frame_rgba(
+                   frame.data(), frame.size(), &frame_width, &frame_height) == 0);
+        assert(frame_width == 160);
+        assert(frame_height == 90);
+        for (size_t i = 0; i < frame.size(); i += 4) {
+            assert(frame[i + 0] == expected[0]);
+            assert(frame[i + 1] == expected[1]);
+            assert(frame[i + 2] == expected[2]);
+            assert(frame[i + 3] == expected[3]);
+        }
+        assert(eglSwapBuffers(egl.display, egl.surface) != 0);
+        assert(eglSwapBuffers(egl.display, egl.surface) != 0);
+        assert(tonic_headless_egl_swap_requests() == 2);
+        assert(tonic_headless_egl_swaps_performed() == 0);
+        assert(tonic_headless_egl_swaps_skipped() == 2);
+    }
+}
+
+void test_draw_skip() {
+    auto draw_arrays = load_gl<FnGlDrawArrays>("glDrawArrays");
+    auto draw_elements = load_gl<FnGlDrawElements>("glDrawElements");
+    constexpr int32_t kTriangles = 0x0004;
+    constexpr uint32_t kUnsignedInt = 0x1405;
+    {
+        assert(tonic_headless_egl_configure(
+                   TONIC_GRAPHICS_MODE_MINIMAL, 64, 64, 64, 64,
+                   1, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
+        EglSession egl;
+        draw_arrays(kTriangles, 0, 0);
+        draw_arrays(kTriangles, 0, 0);
+        draw_elements(kTriangles, 0, kUnsignedInt, nullptr);
+        draw_elements(kTriangles, 0, kUnsignedInt, nullptr);
+        assert(tonic_headless_egl_draw_calls() == 4);
+        assert(tonic_headless_egl_draws_performed() == 4);
+        assert(tonic_headless_egl_draws_skipped() == 0);
+    }
+    {
+        assert(tonic_headless_egl_configure(
+                   TONIC_GRAPHICS_MODE_MINIMAL, 64, 64, 64, 64,
+                   1, TONIC_DRAW_SKIP_EVERY_N, 3, 240) == 0);
+        EglSession egl;
+        for (int i = 0; i < 6; ++i) {
+            draw_arrays(kTriangles, 0, 0);
+        }
+        assert(tonic_headless_egl_draw_calls() == 6);
+        assert(tonic_headless_egl_draws_performed() == 2);
+        assert(tonic_headless_egl_draws_skipped() == 4);
+        for (int i = 0; i < 3; ++i) {
+            draw_elements(kTriangles, 0, kUnsignedInt, nullptr);
+        }
+        assert(tonic_headless_egl_draw_calls() == 9);
+        assert(tonic_headless_egl_draws_performed() == 3);
+        assert(tonic_headless_egl_draws_skipped() == 6);
+    }
+    {
+        assert(tonic_headless_egl_configure(
+                   TONIC_GRAPHICS_MODE_MINIMAL, 64, 64, 64, 64,
+                   1, TONIC_DRAW_SKIP_ALL, 1, 240) == 0);
+        EglSession egl;
+        draw_arrays(kTriangles, 0, 0);
+        draw_elements(kTriangles, 0, kUnsignedInt, nullptr);
+        assert(tonic_headless_egl_draw_calls() == 2);
+        assert(tonic_headless_egl_draws_performed() == 0);
+        assert(tonic_headless_egl_draws_skipped() == 2);
+    }
+}
+
+void test_frame_pacing() {
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               1, TONIC_DRAW_SKIP_OFF, 1, 20) == 0);
+    EglSession egl;
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4; ++i) {
+        assert(eglSwapBuffers(egl.display, egl.surface) != 0);
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    // The first swap arms the deadline; the next three wait ~50 ms each.
+    assert(elapsed_ms >= 120);
+    assert(elapsed_ms < 1500);
+}
+
+void test_invalid_configure() {
+    assert(tonic_headless_egl_configure(
+               99, 1280, 720, 64, 64, 0, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 0, 720, 64, 64,
+               0, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 0, 64,
+               0, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720,
+               TONIC_HEADLESS_MAX_DIMENSION + 1, 64,
+               0, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               2, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               0, 99, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               0, TONIC_DRAW_SKIP_EVERY_N, 1, 5) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               0, TONIC_DRAW_SKIP_OFF, 1, 0) < 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               0, TONIC_DRAW_SKIP_OFF, 1, 241) < 0);
+    assert(tonic_headless_egl_last_error()[0] != '\0');
 }
 
 bool wait_until(const std::atomic<int>& value, int want) {
@@ -703,6 +860,10 @@ void test_virtual_window() {
 int main() {
     test_minimal_egl();
     test_cpu_render_egl();
+    test_explicit_target_and_overrides();
+    test_draw_skip();
+    test_frame_pacing();
+    test_invalid_configure();
     test_aaudio();
     test_opensl();
     test_virtual_window();
