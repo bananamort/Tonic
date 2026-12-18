@@ -163,7 +163,7 @@ fn answering_correctly(symbol: &str) -> bool {
 pub fn report() {
     let guard = HITS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(hits) = guard.as_ref() else {
-        eprintln!("\n=== no stubs were called ===");
+        eprintln!("[stubs] === no stubs were called ===");
         return;
     };
 
@@ -171,11 +171,11 @@ pub fn report() {
     called.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     eprintln!(
-        "\n=== stubs called: {} distinct of {} ===",
+        "[stubs] === stubs called: {} distinct of {} ===",
         called.len(),
         SYMBOLS.len()
     );
     for (i, count) in called {
-        eprintln!("  {count:>9}  {}", SYMBOLS[i].0);
+        eprintln!("[stubs] {count:>9}  {}", SYMBOLS[i].0);
     }
 }

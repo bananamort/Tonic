@@ -3,8 +3,10 @@
 //! Adapted from Cordial's `crates/cordial-runtime/src/android/looper.rs`
 //! (GPL-3.0-or-later). The epoll/eventfd implementation and registration
 //! semantics are kept; Cordial's desktop-only pump actions, devctl, clipboard,
-//! Wayland/X11 hooks and game log/cookie integration are stripped out. The
-//! headless pump still drives GameActivity focus transitions for a live handle.
+//! Wayland/X11 hooks are stripped out. The headless pump still drives
+//! GameActivity focus transitions for a live handle and runs the engine-side
+//! housekeeping (cookie flush, game log, deeplink and Game.launch ticks) on
+//! this thread.
 
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
@@ -369,6 +371,14 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
+        // Engine-side housekeeping runs on this thread, as it does in
+        // Cordial: Android's UI thread is where Java answers Game.launch and
+        // delivers session lifecycle callbacks, and `nativeAppBridgeV2StartGameWithParam`
+        // must be called from it rather than a background helper thread.
+        crate::cookies::flush_if_dirty();
+        crate::game_log::poll();
+        crate::deeplink::tick();
+        crate::game_launch::tick();
     }
 }
 

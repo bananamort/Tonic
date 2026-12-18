@@ -440,6 +440,16 @@ extern "C" unsigned cordial_home_ready(void) {
     return g_home_ready.load(std::memory_order_acquire);
 }
 
+/// Whether the engine has reported `HOME_PAGE_INTERACTIVE` for the Lua app.
+/// A cold-start `Game.launch` can arrive before the app shell is interactive;
+/// calling `nativeAppBridgeV2StartGameWithParam` then launches into a
+/// DataModel that is immediately finalized instead of joining.
+static std::atomic<bool> g_home_interactive{false};
+
+extern "C" unsigned cordial_home_interactive(void) {
+    return g_home_interactive.load(std::memory_order_acquire) ? 1u : 0u;
+}
+
 /// How many times the engine has said its flag load failed. Cordial's own
 /// bootstrap delivers settings and flags and the engine answers
 /// `onFlagsFailed` when it has no usable flag cache; with a valid cache it
@@ -1190,6 +1200,9 @@ public:
         fprintf(stderr, "[roblox] datamodel notification: %s %s\n",
                 type ? type->c_str() : "(null)", payload.c_str());
 
+        if (kind == "HOME_PAGE_INTERACTIVE") {
+            ::g_home_interactive.store(true, std::memory_order_release);
+        }
         if (kind == "APP_READY") {
             {
                 std::lock_guard<std::mutex> lock(g_app_screen_mutex);

@@ -1,9 +1,10 @@
 //! `Game.launch` -> `nativeAppBridgeV2StartGameWithParam`: the Java half of a
 //! join for a bring-up driven through the app bridge directly.
 //!
-//! Adapted from Cordial's `game_launch.rs` (GPL-3.0-or-later). On the standard
-//! phone build with AGDK the engine answers `Game.launch` itself, so the CLI
-//! only arms this on the app-bridge path.
+//! Adapted from Cordial's `game_launch.rs` (GPL-3.0-or-later). Tonic boots the
+//! app shell through the app bridge rather than Roblox's Java
+//! `ActivityNativeMain`, so the Rust subscriber is armed by default; the engine
+//! does not answer `Game.launch` itself on this bring-up.
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Mutex, OnceLock};
@@ -181,10 +182,30 @@ pub fn request_join(place: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn should_dispatch_launch(needs_auth: bool, home_interactive: bool, signed_in: bool) -> bool {
+    !needs_auth || (home_interactive && signed_in)
+}
+
 pub fn tick() {
-    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-    for json in pending {
-        start(&json);
+    // A cold-start deeplink can make the app shell publish Game.launch before
+    // it has finished signing in and before its home screen is interactive.
+    // For an authenticated launch, the engine confirms sign-in with DID_LOG_IN
+    // and announces readiness with HOME_PAGE_INTERACTIVE; a StartGameParams
+    // issued before then launches a DataModel that is immediately finalized
+    // instead of joining. Hold authenticated launches until both signals
+    // arrive; guests keep the immediate path because HOME_PAGE_INTERACTIVE may
+    // not fire on a guest/login screen.
+    let needs_auth = crate::identity::enabled() && crate::identity::known();
+    let launch_ready = should_dispatch_launch(
+        needs_auth,
+        tonic_linker_sys::game_activity::home_interactive(),
+        crate::identity::engine_signed_in(),
+    );
+    if launch_ready {
+        let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        for json in pending {
+            start(&json);
+        }
     }
     if LEAVE.swap(false, std::sync::atomic::Ordering::Acquire) {
         leave();
@@ -470,5 +491,15 @@ mod tests {
     fn a_number_of_the_wrong_shape_is_refused_rather_than_zeroed() {
         assert!(parse(r#"{"placeId":1818,"joinRequestType":"soon"}"#).is_err());
         assert!(parse(r#"{"placeId":{"id":1818}}"#).is_err());
+    }
+
+    #[test]
+    fn a_guest_launches_immediately_but_a_signed_in_launch_waits_for_home_and_login() {
+        assert!(should_dispatch_launch(false, false, false));
+        assert!(should_dispatch_launch(false, true, false));
+        assert!(!should_dispatch_launch(true, false, false));
+        assert!(!should_dispatch_launch(true, true, false));
+        assert!(!should_dispatch_launch(true, false, true));
+        assert!(should_dispatch_launch(true, true, true));
     }
 }

@@ -26,6 +26,7 @@ pub enum Event {
     },
     Left,
     SettingsRefreshed,
+    Disconnected(String),
 }
 
 pub fn parse_line(line: &str) -> Option<Event> {
@@ -67,6 +68,31 @@ pub fn parse_line(line: &str) -> Option<Event> {
         });
     }
     None
+}
+
+/// A network disconnect or kick, kept separate from `parse_line` so a
+/// disconnect is never mistaken for a leave. Websocket 401s from
+/// `SignalRCoreError` are unrelated and ignored.
+pub fn parse_disconnect(line: &str) -> Option<String> {
+    if line.contains("[DFLog::SignalRCoreError]") {
+        return None;
+    }
+    let disconnect = line.contains("Disconnection Notification")
+        || (line.contains("[DFLog::NetworkClient]") && line.contains("Client:Disconnect"));
+    if !disconnect {
+        return None;
+    }
+    let reason = line
+        .split_once("Reason:")
+        .map(|(_, rest)| rest.trim().trim_end_matches('.').trim().to_owned())
+        .filter(|r| !r.is_empty());
+    Some(reason.unwrap_or_else(|| {
+        if line.contains("Disconnection Notification") {
+            "Disconnection Notification".to_owned()
+        } else {
+            "Client:Disconnect".to_owned()
+        }
+    }))
 }
 
 fn field_u64(line: &str, key: &str) -> Option<u64> {
@@ -135,6 +161,8 @@ impl Watcher {
                         let whole = std::mem::take(&mut self.partial) + line.trim_end();
                         if let Some(event) = parse_line(&whole) {
                             events.push(event);
+                        } else if let Some(reason) = parse_disconnect(&whole) {
+                            events.push(Event::Disconnected(reason));
                         }
                     } else {
                         self.partial.push_str(&line);
@@ -238,6 +266,9 @@ pub fn poll() {
                     crate::android::looper::request_quit();
                 }
             }
+            Event::Disconnected(reason) => {
+                println!("[game] disconnected: {reason}");
+            }
         }
     }
 }
@@ -318,6 +349,41 @@ mod tests {
         ] {
             assert_eq!(parse_line(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn disconnects_are_reported_separately_from_leaves() {
+        let client = "2026-08-31T03:14:53.338Z,194.338837,bf08c6c0,6,Info [DFLog::NetworkClient] Client:Disconnect";
+        let kicked = "2026-08-31T03:16:55.333Z,316.333099,5b43f6c0,7 [FLog::Network] Disconnection Notification. Reason: 267";
+        let kicked_304 = "2026-08-31T03:16:55.333Z,316.333099,5b43f6c0,7 [FLog::Network] Disconnection Notification. Reason: 304.";
+        let websocket = "2026-08-31T03:11:44.510Z,5.510133,409d16c0,6 [DFLog::SignalRCoreError] ID: 1 Disconnected - Websocket error: 401 Unauthorized";
+        assert_eq!(parse_disconnect(client), Some("Client:Disconnect".into()));
+        assert_eq!(parse_disconnect(kicked), Some("267".into()));
+        assert_eq!(parse_disconnect(kicked_304), Some("304".into()));
+        assert_eq!(parse_disconnect(websocket), None);
+        assert_eq!(parse_disconnect(LEAVE), None);
+        assert_eq!(parse_disconnect(""), None);
+    }
+
+    #[test]
+    fn the_watcher_reports_a_disconnect_when_the_line_lands() {
+        let dir =
+            std::env::temp_dir().join(format!("tonic-gamelog-disconnect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("player.log");
+        std::fs::write(&log, format!("{JOIN}\n")).unwrap();
+        let mut w = Watcher::new(&dir);
+        assert_eq!(w.poll().len(), 1);
+        let line = "2026-08-31T03:16:55.333Z,316.333099,5b43f6c0,7 [FLog::Network] Disconnection Notification. Reason: 267\n";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+        assert_eq!(w.poll(), vec![Event::Disconnected("267".into())]);
+        let websocket = "2026-08-31T03:11:44.510Z,5.510133,409d16c0,6 [DFLog::SignalRCoreError] ID: 1 Disconnected - Websocket error: 401 Unauthorized\n";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(websocket.as_bytes()).unwrap();
+        assert_eq!(w.poll(), Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

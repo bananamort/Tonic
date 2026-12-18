@@ -2683,6 +2683,7 @@ extern "C" {
     fn cordial_games_loaded() -> u32;
     fn cordial_experience_starts() -> u32;
     fn cordial_home_ready() -> u32;
+    fn cordial_home_interactive() -> u32;
     fn cordial_flags_failed() -> u32;
     fn cordial_last_place() -> i64;
     fn cordial_game_activity_window_focus(
@@ -2971,6 +2972,13 @@ pub fn flags_failed() -> u32 {
 pub fn home_ready() -> u32 {
     // SAFETY: a plain atomic load on the C++ side.
     unsafe { cordial_home_ready() }
+}
+
+/// Whether the engine has announced `HOME_PAGE_INTERACTIVE`. A launch issued
+/// before this point can be discarded by the app shell.
+pub fn home_interactive() -> bool {
+    // SAFETY: a plain atomic load on the C++ side.
+    unsafe { cordial_home_interactive() != 0 }
 }
 
 /// The place id of the most recent load, or 0 if none has been reported.

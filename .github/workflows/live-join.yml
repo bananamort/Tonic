@@ -24,7 +24,7 @@ on:
       run_seconds:
         description: "Seconds to keep the headless engine running"
         required: false
-        default: "45"
+        default: "120"
       graphics_mode:
         description: "Headless graphics mode"
         required: false
@@ -66,7 +66,7 @@ jobs:
       TONIC_PROXY: ${{ secrets.TONIC_PROXY }}
       PLACE_ID: ${{ github.event.inputs.place_id || vars.LIVE_JOIN_PLACE_ID || '1818' }}
       JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
-      RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '30' }}
+      RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '120' }}
       GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode || 'minimal' }}
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
@@ -93,6 +93,9 @@ jobs:
 
       - name: Build GPU-less Ubuntu 24.04 container
         uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          DOCKER_BUILD_SUMMARY: "false"
         with:
           context: .
           load: true
@@ -101,6 +104,7 @@ jobs:
             type=gha,scope=tonic-ci
             type=gha,scope=tonic-live
           cache-to: type=gha,scope=tonic-live,mode=max
+          provenance: false
 
       - name: Fetch verified APK, boot headless engine, print sanitized diagnostics
         run: |
@@ -111,7 +115,7 @@ jobs:
           mkdir -p "${{ runner.temp }}/cargo-home"
           EXTRA_DOCKER_ARGS=()
           if [ -n "${WG_CONF:-}" ]; then
-            EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun)
+            EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1)
           else
             EXTRA_DOCKER_ARGS+=(--user "$(id -u):$(id -g)")
           fi
@@ -149,26 +153,96 @@ jobs:
                 exit 2
               fi
 
+              HAS_WG_CONF=0
               if [ -n "${WG_CONF:-}" ]; then
+                HAS_WG_CONF=1
                 apt-get update >/dev/null
-                apt-get install -y --no-install-recommends wireguard-tools iproute2 >/dev/null
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables >/dev/null
                 (umask 077 && printf "%s\n" "$WG_CONF" > /tmp/wg0.conf)
-                wg-quick up /tmp/wg0.conf
-                trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true" EXIT
                 unset WG_CONF
-              fi
+                trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true; if [ -f /tmp/resolv.conf.bak ]; then cat /tmp/resolv.conf.bak > /etc/resolv.conf 2>/dev/null || true; fi; rm -f /tmp/resolv.conf.bak /tmp/wg0.conf /tmp/wg0.conf.*" EXIT
 
-              if [ -n "${JOIN_URL_INPUT:-}" ]; then
-                JOIN_URL="$JOIN_URL_INPUT"
-              elif [ -n "${PLACE_ID:-}" ]; then
-                if ! printf "%s" "$PLACE_ID" | grep -Eq "^[0-9]+$"; then
-                  echo "[live] place_id must be numeric" >&2
-                  exit 2
+                WG_IPV6_AVAILABLE=0
+                if ip -6 route show default 2>/dev/null | grep -q .; then
+                  WG_IPV6_AVAILABLE=1
                 fi
-                JOIN_URL="roblox://experiences/start?placeId=${PLACE_ID}"
-              else
-                echo "[live] provide either place_id or join_url" >&2
-                exit 2
+                WG_DNS_ENTRIES=()
+                TMP_CONF=$(mktemp /tmp/wg0.conf.XXXXXX)
+                while IFS= read -r line || [ -n "$line" ]; do
+                  line=$(printf "%s" "$line" | tr -d "\r")
+                  trimmed="${line#"${line%%[![:space:]]*}"}"
+                  case "$trimmed" in
+                    ""|\#*|\;*)
+                      printf "%s\n" "$line" >> "$TMP_CONF"
+                      ;;
+                    *=*)
+                      raw_key="${trimmed%%=*}"
+                      key="${raw_key%"${raw_key##*[![:space:]]}"}"
+                      case "$key" in
+                        Address|AllowedIPs|DNS)
+                          rest="${trimmed#*=}"
+                          kept=""
+                          IFS=, read -r -a parts <<< "$rest"
+                          for item in "${parts[@]}"; do
+                            item="${item#"${item%%[![:space:]]*}"}"
+                            item="${item%"${item##*[![:space:]]}"}"
+                            [ -n "$item" ] || continue
+                            if [ "$WG_IPV6_AVAILABLE" = "0" ]; then
+                              case "$item" in
+                                *:*) continue ;;
+                              esac
+                            fi
+                            if [ "$key" = "DNS" ]; then
+                              WG_DNS_ENTRIES+=("$item")
+                              continue
+                            fi
+                            if [ -n "$kept" ]; then kept+=", "; fi
+                            kept+="$item"
+                          done
+                          if [ "$key" = "Address" ] || [ "$key" = "AllowedIPs" ]; then
+                            if [ -n "$kept" ]; then printf "%s = %s\n" "$key" "$kept" >> "$TMP_CONF"; fi
+                          fi
+                          ;;
+                        *)
+                          printf "%s\n" "$line" >> "$TMP_CONF"
+                          ;;
+                      esac
+                      ;;
+                    *)
+                      printf "%s\n" "$line" >> "$TMP_CONF"
+                      ;;
+                  esac
+                done < /tmp/wg0.conf
+                chmod 600 "$TMP_CONF"
+                mv "$TMP_CONF" /tmp/wg0.conf
+                wg-quick up /tmp/wg0.conf
+
+                if [ "${#WG_DNS_ENTRIES[@]}" -gt 0 ]; then
+                  cp /etc/resolv.conf /tmp/resolv.conf.bak
+                  {
+                    for entry in "${WG_DNS_ENTRIES[@]}"; do
+                      case "$entry" in
+                        *:*)
+                          if [[ "$entry" =~ ^[0-9A-Fa-f:]+$ ]]; then
+                            printf "nameserver %s\n" "$entry"
+                          else
+                            printf "search %s\n" "$entry"
+                          fi
+                          ;;
+                        *[!0-9.]*)
+                          printf "search %s\n" "$entry"
+                          ;;
+                        *)
+                          if [[ "$entry" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+                            printf "nameserver %s\n" "$entry"
+                          else
+                            printf "search %s\n" "$entry"
+                          fi
+                          ;;
+                      esac
+                    done
+                  } > /etc/resolv.conf
+                fi
               fi
 
               redact_line() {
@@ -184,6 +258,108 @@ jobs:
                 done
                 printf "%s\n" "$line"
               }
+
+              cloudflare_challenge() {
+                grep -qiE "^cf-mitigated:[[:space:]]*challenge" "$1" 2>/dev/null \
+                  || grep -qiE "cf-error-details|challenge-platform|cf-chl-|Just a moment|Attention Required" "$2" 2>/dev/null
+              }
+
+              # Fast preflight before downloading the APK or booting the
+              # engine. It separates an expired/invalidated cookie (HTTP 401)
+              # from Roblox blocking or rate-limiting this egress IP
+              # (403/429/Cloudflare challenge/settings non-200) and local
+              # network/DNS/TLS/proxy failures (HTTP 000), without printing
+              # the cookie or any authenticated identity JSON.
+              SETTINGS_STATUS=000
+              SETTINGS_STATUS=$(curl -sS --max-time 15 -L --max-redirs 3 \
+                -A "Tonic/live-join-preflight (Linux)" \
+                -H "Accept: application/json" \
+                -D /tmp/preflight-settings.headers \
+                -o /tmp/preflight-settings.json \
+                -w "%{http_code}" \
+                "https://clientsettings.roblox.com/v2/settings/application/AndroidApp" \
+                2>/dev/null) || SETTINGS_STATUS=000
+              case "$SETTINGS_STATUS" in
+                [0-9][0-9][0-9]) ;;
+                *) SETTINGS_STATUS=000 ;;
+              esac
+              echo "[live] preflight settings: HTTP ${SETTINGS_STATUS}"
+              if [ "$SETTINGS_STATUS" = "000" ]; then
+                echo "[live] preflight failure: network/DNS/TLS/proxy error reaching https://clientsettings.roblox.com/v2/settings/application/AndroidApp (HTTP 000)" >&2
+                exit 1
+              fi
+              if [ "$SETTINGS_STATUS" != "200" ] \
+                || cloudflare_challenge /tmp/preflight-settings.headers /tmp/preflight-settings.json; then
+                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${SETTINGS_STATUS})" >&2
+                exit 1
+              fi
+
+              AUTH_COOKIE_CONFIG=$(printf "%s" "$ROBLOX_COOKIE" | tr -d "\r\n")
+              AUTH_COOKIE_CONFIG=${AUTH_COOKIE_CONFIG//\\/\\\\}
+              AUTH_COOKIE_CONFIG=${AUTH_COOKIE_CONFIG//\"/\\\"}
+              AUTH_STATUS=000
+              AUTH_STATUS=$(
+                printf "header = \"Cookie: .ROBLOSECURITY=%s\"\n" "$AUTH_COOKIE_CONFIG" \
+                  | curl -sS --max-time 15 -K - \
+                    -A "Tonic/live-join-preflight (Linux)" \
+                    -H "Accept: application/json" \
+                    -D /tmp/preflight-auth.headers \
+                    -o /tmp/preflight-auth.json \
+                    -w "%{http_code}" \
+                    "https://users.roblox.com/v1/users/authenticated" \
+                    2>/dev/null
+              ) || AUTH_STATUS=000
+              unset AUTH_COOKIE_CONFIG
+              case "$AUTH_STATUS" in
+                [0-9][0-9][0-9]) ;;
+                *) AUTH_STATUS=000 ;;
+              esac
+              if [ "$AUTH_STATUS" = "000" ]; then
+                echo "[live] preflight failure: network/DNS/TLS/proxy error reaching https://users.roblox.com/v1/users/authenticated (HTTP 000)" >&2
+                exit 1
+              fi
+              if [ "$AUTH_STATUS" = "200" ]; then
+                if cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
+                  echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                  exit 1
+                fi
+                echo "[live] preflight auth: HTTP 200 (cookie valid)"
+                rm -f /tmp/preflight-settings.json /tmp/preflight-settings.headers /tmp/preflight-auth.json /tmp/preflight-auth.headers
+              elif [ "$AUTH_STATUS" = "401" ]; then
+                AUTH_ERROR_CODE=$(sed -n "s/^.*\"code\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
+                AUTH_ERROR_MESSAGE=$(sed -n "s/^.*\"message\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
+                AUTH_ERROR_CODE=${AUTH_ERROR_CODE//[^0-9]/}
+                AUTH_ERROR_CODE=${AUTH_ERROR_CODE:0:16}
+                if [ -n "$AUTH_ERROR_MESSAGE" ]; then
+                  AUTH_ERROR_MESSAGE=$(printf "%s" "$AUTH_ERROR_MESSAGE" | tr "\r\n\t" "   " | cut -c1-200)
+                fi
+                if [ -n "$AUTH_ERROR_CODE" ] || [ -n "$AUTH_ERROR_MESSAGE" ]; then
+                  AUTH_ERROR_SUMMARY="[live] preflight auth error: code=${AUTH_ERROR_CODE:-unknown} message=${AUTH_ERROR_MESSAGE:-unknown}"
+                  redact_line "$AUTH_ERROR_SUMMARY" >&2
+                fi
+                if [ "$HAS_WG_CONF" = "1" ]; then
+                  echo "[live] preflight failure: ROBLOX_COOKIE expired/invalidated (HTTP 401 over WG_CONF)" >&2
+                else
+                  echo "[live] preflight failure: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated OR rejected on bare Azure IP; set WG_CONF if valid locally)" >&2
+                fi
+                exit 1
+              else
+                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                exit 1
+              fi
+
+              if [ -n "${JOIN_URL_INPUT:-}" ]; then
+                JOIN_URL="$JOIN_URL_INPUT"
+              elif [ -n "${PLACE_ID:-}" ]; then
+                if ! printf "%s" "$PLACE_ID" | grep -Eq "^[0-9]+$"; then
+                  echo "[live] place_id must be numeric" >&2
+                  exit 2
+                fi
+                JOIN_URL="roblox://experiences/start?placeId=${PLACE_ID}"
+              else
+                echo "[live] provide either place_id or join_url" >&2
+                exit 2
+              fi
 
               APK_DIR=/tmp/tonic-apk
               rm -rf "$APK_DIR"
@@ -233,9 +409,11 @@ jobs:
                   "[FLog"*|"[DFLog"*) return 1 ;;
                 esac
                 case "$line" in
-                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[bootstrap"*)
+                  "[tonic"*|"[engine]"*|"[graphics]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
                     ;;
-                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                  *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
+                    ;;
+                  "=== "*|"*** "*|"No JNI gaps"*|"    "*"at "*|"  assets:"*|"  bootstrapTheApp:"*|"  client settings:"*|"  agdk "*|"  post gate:"*|"  linking:"*|"  permissions:"*|"  launch:"*|"    nativeInit"*|"    flags "*)
                     ;;
                   *) return 1 ;;
                 esac
@@ -250,6 +428,66 @@ jobs:
               if [ "$COUNT" -eq 0 ]; then
                 echo "[live] runtime produced no sanitized lines; exit_status=${STATUS}"
               fi
+              runtime_diagnosis() {
+                if grep -Eq "HTTP 401" /tmp/tonic-sanitized.log; then
+                  if [ "$HAS_WG_CONF" = "1" ]; then
+                    echo "[live] runtime failure diagnosis: ROBLOX_COOKIE expired/invalidated (HTTP 401 over WG_CONF)" >&2
+                  else
+                    echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated OR rejected on bare Azure IP; set WG_CONF if valid locally)" >&2
+                  fi
+                elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|HTTP (403|429)" /tmp/tonic-sanitized.log; then
+                  echo "[live] runtime failure diagnosis: Roblox blocked or rate-limited egress IP (HTTP 403/429, captcha, or exitGameWithError)" >&2
+                fi
+              }
+              dump_kick_log() {
+                local found=0
+                local f
+                for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
+                  [ -f "$f" ] || continue
+                  while IFS= read -r line; do
+                    [ -n "$line" ] || continue
+                    redact_line "$line" >&2
+                    found=1
+                  done < <(grep -E "Disconnection Notification|Client:Disconnect|Error" "$f" 2>/dev/null || true)
+                done
+                if [ "$found" -eq 0 ]; then
+                  echo "[live] engine logs contained no disconnect/error lines" >&2
+                fi
+              }
               echo "[live] exit_status=${STATUS}"
+              if [ "$STATUS" -ne 0 ]; then
+                runtime_diagnosis
+                echo "[live] engine did not exit cleanly (exit_status=${STATUS})" >&2
+                dump_kick_log
+                exit "$STATUS"
+              fi
+              if [ -n "${ROBLOX_COOKIE:-}" ]; then
+                JOIN_EVIDENCE=0
+                if [ -n "${JOIN_URL_INPUT:-}" ]; then
+                  if grep -Eq "^\[engine\] run complete: .* last_place=[1-9][0-9]*$" /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] joined place " /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] server " /tmp/tonic-sanitized.log; then
+                    JOIN_EVIDENCE=1
+                  fi
+                else
+                  if grep -Eq "^\[engine\] run complete: .* last_place=${PLACE_ID}$" /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] joined place ${PLACE_ID}( |$)" /tmp/tonic-sanitized.log \
+                    || grep -Eq "^\[game\] server " /tmp/tonic-sanitized.log; then
+                    JOIN_EVIDENCE=1
+                  fi
+                fi
+                if [ "$JOIN_EVIDENCE" -ne 1 ]; then
+                  runtime_diagnosis
+                  echo "[live] no verified experience join: missing last_place=${PLACE_ID:-<join_url>} / [game] joined place / [game] server evidence (exit_status=${STATUS})" >&2
+                  dump_kick_log
+                  exit 1
+                fi
+                if grep -Eq "\[game\] disconnected:|\[game\] left experience|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" /tmp/tonic-sanitized.log; then
+                  echo "[live] disconnected/kicked before 120s run ended" >&2
+                  dump_kick_log
+                  exit 1
+                fi
+                echo "[live] verified experience join"
+              fi
               exit "$STATUS"
             '

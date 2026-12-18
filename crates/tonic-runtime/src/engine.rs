@@ -22,7 +22,7 @@ use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tonic_linker_sys::game_activity;
 use tonic_linker_sys::Library;
@@ -808,7 +808,17 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     }
     crate::linking::arm(|name| lib.symbol(name));
     crate::permissions::arm(|name| lib.symbol(name));
-    if std::env::var_os("TONIC_ARM_GAME_LAUNCH").is_some() {
+    // Tonic boots the app shell through the app bridge, not Roblox's Java
+    // `ActivityNativeMain`, so nothing else subscribes to `Game.launch`. The
+    // 2.749 live run showed that without this subscriber the app shell
+    // published the launch and nothing ever called
+    // `nativeAppBridgeV2StartGameWithParam` (last_place stayed 0). Arm on by
+    // default; `TONIC_ARM_GAME_LAUNCH=0` and `TONIC_NO_GAME_LAUNCH` remain the
+    // controls.
+    let arm_launch = std::env::var("TONIC_ARM_GAME_LAUNCH")
+        .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(true);
+    if arm_launch {
         crate::game_launch::arm(|name| lib.symbol(name), &asset_folder, WIDTH, HEIGHT);
         crate::game_launch::arm_live(lib);
     }
@@ -908,28 +918,9 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     spawn_late_post_with_logs(lib, files.clone());
 
-    let running = Arc::new(AtomicBool::new(true));
-    let hk = Arc::clone(&running);
-    let housekeeping = std::thread::Builder::new()
-        .name("tonic-housekeeping".into())
-        .spawn(move || {
-            while hk.load(Ordering::Relaxed) {
-                crate::game_log::poll();
-                crate::game_launch::tick();
-                crate::deeplink::tick();
-                crate::cookies::flush_if_dirty();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        })
-        .ok();
-
     let secs = opt.run_seconds;
     println!("[engine] pumping ALooper for {secs}s");
     crate::android::looper::pump(Duration::from_secs(secs), Some(handle));
-    running.store(false, Ordering::Relaxed);
-    if let Some(h) = housekeeping {
-        let _ = h.join();
-    }
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
     if opt.report_unimplemented {

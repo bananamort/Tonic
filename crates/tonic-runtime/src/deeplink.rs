@@ -133,6 +133,12 @@ pub fn tick() {
     let launched = lib
         .symbol("Java_com_roblox_universalapp_messagebus_MessageBus_getLastRaw")
         .and_then(|f| read_last(f, GAME_LAUNCH));
+    if launched.is_none() && crate::game_launch::arrived() {
+        println!(
+            "[deeplink] the app shell asked to launch an experience; Game.launch reached the app-bridge subscriber"
+        );
+        return;
+    }
     match launched {
         Some(_) => println!(
             "[deeplink] the app shell asked to launch an experience; the link reached the engine"
