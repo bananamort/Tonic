@@ -9,6 +9,7 @@
 
 use crate::secret_file;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const FILE: &str = "identity";
@@ -16,6 +17,7 @@ const SCHEMA: u64 = 1;
 const AUTH_URL: &str = "https://users.roblox.com/v1/users/authenticated";
 
 static CURRENT: Mutex<Option<Identity>> = Mutex::new(None);
+static ENGINE_DID_LOG_IN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, PartialEq)]
 pub struct Identity {
@@ -226,6 +228,7 @@ pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
     if let Ok(mut current) = CURRENT.lock() {
         *current = Some(id.clone());
     }
+    ENGINE_DID_LOG_IN.store(true, Ordering::Release);
     publish(&id);
     let dir = crate::profile::active();
     match save(&dir, &id) {
@@ -239,6 +242,7 @@ pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
 }
 
 pub extern "C" fn observe_logout() {
+    ENGINE_DID_LOG_IN.store(false, Ordering::Release);
     if !enabled() {
         return;
     }
@@ -274,6 +278,21 @@ pub fn restore() -> bool {
         *current = Some(id);
     }
     true
+}
+
+/// Whether a cached or adopted identity is available to sign the engine in
+/// with. A restored/adopted identity is known before the engine starts, but
+/// the engine only confirms it is signed in when `DID_LOG_IN` arrives.
+pub fn known() -> bool {
+    CURRENT
+        .lock()
+        .map(|current| current.is_some())
+        .unwrap_or(false)
+}
+
+/// Whether the engine itself has reported `DID_LOG_IN` in this run.
+pub fn engine_signed_in() -> bool {
+    ENGINE_DID_LOG_IN.load(Ordering::Acquire)
 }
 
 /// Fetch identity from the authenticated endpoint for a `.ROBLOSECURITY`
