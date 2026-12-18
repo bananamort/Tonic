@@ -115,7 +115,7 @@ jobs:
           mkdir -p "${{ runner.temp }}/cargo-home"
           EXTRA_DOCKER_ARGS=()
           if [ -n "${WG_CONF:-}" ]; then
-            EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun)
+            EXTRA_DOCKER_ARGS+=(--cap-add=NET_ADMIN --device=/dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1)
           else
             EXTRA_DOCKER_ARGS+=(--user "$(id -u):$(id -g)")
           fi
@@ -157,11 +157,40 @@ jobs:
               if [ -n "${WG_CONF:-}" ]; then
                 HAS_WG_CONF=1
                 apt-get update >/dev/null
-                apt-get install -y --no-install-recommends wireguard-tools iproute2 >/dev/null
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools iproute2 openresolv iptables >/dev/null
                 (umask 077 && printf "%s\n" "$WG_CONF" > /tmp/wg0.conf)
-                wg-quick up /tmp/wg0.conf
-                trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true" EXIT
                 unset WG_CONF
+                trap "wg-quick down /tmp/wg0.conf >/dev/null 2>&1 || true; rm -f /tmp/wg0.conf" EXIT
+                if ! ip -6 route show default 2>/dev/null | grep -q .; then
+                  TMP_CONF=$(mktemp /tmp/wg0.conf.XXXXXX)
+                  while IFS= read -r line || [ -n "$line" ]; do
+                    case "$line" in
+                      Address*=*|AllowedIPs*=*)
+                        key="${line%%=*}="
+                        rest="${line#*=}"
+                        kept=""
+                        IFS=, read -r -a parts <<< "$rest"
+                        for item in "${parts[@]}"; do
+                          item="${item#"${item%%[![:space:]]*}"}"
+                          item="${item%"${item##*[![:space:]]}"}"
+                          [ -n "$item" ] || continue
+                          case "$item" in
+                            *:*) continue ;;
+                          esac
+                          if [ -n "$kept" ]; then kept+=", "; fi
+                          kept+="$item"
+                        done
+                        if [ -n "$kept" ]; then printf "%s %s\n" "$key" "$kept" >> "$TMP_CONF"; fi
+                        ;;
+                      *)
+                        printf "%s\n" "$line" >> "$TMP_CONF"
+                        ;;
+                    esac
+                  done < /tmp/wg0.conf
+                  chmod 600 "$TMP_CONF"
+                  mv "$TMP_CONF" /tmp/wg0.conf
+                fi
+                wg-quick up /tmp/wg0.conf
               fi
 
               redact_line() {
