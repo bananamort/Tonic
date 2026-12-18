@@ -21,9 +21,9 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
    - Ported AOSP Bionic linker + `glibc` shim (`cordial` / `host` / `stub` symbol routing).
    - Fake-JNI (`libjnivm`) + virtual `GameActivity` keeping window focus and lifecycle alive when headless.
    - Null `AAudio` / `OpenSL ES` sink (no PipeWire/PulseAudio daemon required).
-   - **CPU Graphics Adapter (`llvmpipe` GLES / offscreen or windowed, 2 runtime modes):**
-     1. `minimal` (default): valid offscreen context with `64x64` target and skipped `eglSwapBuffers`, throttled FPS (`2-5 FPS`), normal `1280x720` virtual `ViewportSize`, zero display server dependency.
-     2. `cpu-render`: full CPU rendering via Mesa `llvmpipe` — opens an X11/Wayland window with normal input when `DISPLAY` or `WAYLAND_DISPLAY` is available (physical screen or SSH/remote-desktop tunnel into the OS), or renders offscreen with RGBA readback for CLI screenshots when headless.
+   - **CPU Graphics Adapter (`llvmpipe` GLES / offscreen or windowed, 2 runtime modes with user-configurable overrides):**
+     1. `minimal` (default): valid offscreen context with configurable defaults (`64x64` render target, skipped `eglSwapBuffers`/draws, `5` FPS pacing, `1280x720` virtual `ViewportSize`) and zero display server dependency.
+     2. `cpu-render`: full CPU rendering via Mesa `llvmpipe` (default `1280x720` target, configurable render size/downscale, virtual viewport, and frame pacing) — opens an X11/Wayland window with normal input when `DISPLAY` or `WAYLAND_DISPLAY` is available (physical screen or SSH/remote-desktop tunnel into the OS), or renders offscreen with RGBA readback for CLI screenshots when headless.
 
 ## Host Baseline
 
@@ -38,9 +38,9 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 
 ## Build Phases
 
-- **Phase 0 — Baseline & Container:** Scaffold workspace + licenses, build a GPU-less/display-less Ubuntu 24.04 test container, and wire GitHub Actions CI + fuzzing (`ubuntu-24.04`).
-- **Phase 1 — Single `x86_64` Headless Boot:** Add null audio sink, virtual `GameActivity` focus, and offscreen `Lavapipe` / `llvmpipe` / `SwiftShader` graphics; verify joining and staying past the kick window via manual `workflow_dispatch` using cookie auth first (falling back to a paid residential proxy if IP-blocked).
-- **Phase 2 — Cheap-VPS CPU Tuning:** Add low-detail `fflags.json` preset, configurable frame pacing, and internal downscaling / draw-skipping; measure vCPU % and RSS per instance.
+- **Phase 0 — Baseline & Container (done):** Scaffold workspace + licenses, build a GPU-less/display-less Ubuntu 24.04 test container, and wire GitHub Actions CI + fuzzing (`ubuntu-24.04`).
+- **Phase 1 — Single `x86_64` Headless Boot (done):** Add null audio sink, virtual `GameActivity` focus, and offscreen `Lavapipe` / `llvmpipe` / `SwiftShader` graphics; verify joining and staying past the kick window via manual `workflow_dispatch` using cookie auth first (falling back to a paid residential proxy if IP-blocked).
+- **Phase 2 — Cheap-VPS CPU Tuning:** Expose all tuning levers as user-configurable CLI/profile settings with sensible defaults: selectable/overridable low-detail FastFlags preset (`--flags-preset` + `flags.json` / `TONIC_FLAGS`), configurable frame pacing (`--fps` driving scheduler + native pacing), configurable render target size / internal downscaling, virtual viewport, and draw/swap skipping, plus configurable/reported per-instance vCPU % and RSS telemetry.
 - **Phase 3 — Multi-Instance Orchestrator:** Add Rust supervisor, isolated per-instance dirs, Unix control sockets, restart policies, and per-instance proxy support; verify `N` concurrent instances without collisions.
 - **Phase 4 — Windowed CPU Display Mode:** Implement windowed CPU rendering (`cpu-render` presenting onto a standard X11/Wayland display with input forwarding when `DISPLAY`/`WAYLAND_DISPLAY` is set, plus CLI PNG screenshot readback) alongside headless `minimal` mode — no browser UI or built-in VNC.
 - **Phase 5 — `arm64` Parity:** Complete/verify Bionic TLS (`TPIDR_EL0`) and `R_AARCH64_*` relocations + `arm64-v8a` APK pipeline on `ubuntu-24.04-arm` (4 KB-page ARM64 Linux).
