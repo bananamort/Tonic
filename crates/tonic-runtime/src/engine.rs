@@ -22,7 +22,7 @@ use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tonic_linker_sys::game_activity;
 use tonic_linker_sys::Library;
@@ -918,28 +918,9 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     spawn_late_post_with_logs(lib, files.clone());
 
-    let running = Arc::new(AtomicBool::new(true));
-    let hk = Arc::clone(&running);
-    let housekeeping = std::thread::Builder::new()
-        .name("tonic-housekeeping".into())
-        .spawn(move || {
-            while hk.load(Ordering::Relaxed) {
-                crate::game_log::poll();
-                crate::game_launch::tick();
-                crate::deeplink::tick();
-                crate::cookies::flush_if_dirty();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        })
-        .ok();
-
     let secs = opt.run_seconds;
     println!("[engine] pumping ALooper for {secs}s");
     crate::android::looper::pump(Duration::from_secs(secs), Some(handle));
-    running.store(false, Ordering::Relaxed);
-    if let Some(h) = housekeeping {
-        let _ = h.join();
-    }
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
     if opt.report_unimplemented {
