@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let mut response_cursor = Cursor::new(data);
     let _ = read_frame::<_, ControlResponse>(&mut response_cursor);
 
-    if let Ok((req, consumed)) = decode_frame::<ControlRequest>(data) {
+    if let Ok(Some((req, consumed))) = decode_frame::<ControlRequest>(data) {
         if consumed == data.len() {
             let _ = encode_frame(&req);
             let mut encoded = Vec::new();
