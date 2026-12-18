@@ -93,6 +93,9 @@ jobs:
 
       - name: Build GPU-less Ubuntu 24.04 container
         uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          DOCKER_BUILD_SUMMARY: "false"
         with:
           context: .
           load: true
@@ -181,8 +184,9 @@ jobs:
               # Fast preflight before downloading the APK or booting the
               # engine. It separates an expired/invalidated cookie (HTTP 401)
               # from Roblox blocking or rate-limiting this egress IP
-              # (403/429/Cloudflare challenge/settings non-200), without
-              # printing the cookie or any authenticated identity JSON.
+              # (403/429/Cloudflare challenge/settings non-200) and local
+              # network/DNS/TLS/proxy failures (HTTP 000), without printing
+              # the cookie or any authenticated identity JSON.
               SETTINGS_STATUS=000
               SETTINGS_STATUS=$(curl -sS --max-time 15 -L --max-redirs 3 \
                 -A "Tonic/live-join-preflight (Linux)" \
@@ -197,6 +201,10 @@ jobs:
                 *) SETTINGS_STATUS=000 ;;
               esac
               echo "[live] preflight settings: HTTP ${SETTINGS_STATUS}"
+              if [ "$SETTINGS_STATUS" = "000" ]; then
+                echo "[live] preflight failure: network/DNS/TLS/proxy error reaching https://clientsettings.roblox.com/v2/settings/application/AndroidApp (HTTP 000)" >&2
+                exit 1
+              fi
               if [ "$SETTINGS_STATUS" != "200" ] \
                 || cloudflare_challenge /tmp/preflight-settings.headers /tmp/preflight-settings.json; then
                 echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${SETTINGS_STATUS})" >&2
@@ -223,6 +231,10 @@ jobs:
                 [0-9][0-9][0-9]) ;;
                 *) AUTH_STATUS=000 ;;
               esac
+              if [ "$AUTH_STATUS" = "000" ]; then
+                echo "[live] preflight failure: network/DNS/TLS/proxy error reaching https://users.roblox.com/v1/users/authenticated (HTTP 000)" >&2
+                exit 1
+              fi
               if [ "$AUTH_STATUS" = "200" ]; then
                 if cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
                   echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
@@ -330,9 +342,9 @@ jobs:
                 echo "[live] runtime produced no sanitized lines; exit_status=${STATUS}"
               fi
               runtime_diagnosis() {
-                if grep -Eq "(^|[^0-9])401([^0-9]|$)" /tmp/tonic-sanitized.log; then
+                if grep -Eq "HTTP 401" /tmp/tonic-sanitized.log; then
                   echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated, not an IP block)" >&2
-                elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|(^|[^0-9])(403|429)([^0-9]|$)" /tmp/tonic-sanitized.log; then
+                elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|HTTP (403|429)" /tmp/tonic-sanitized.log; then
                   echo "[live] runtime failure diagnosis: Roblox blocked or rate-limited egress IP (HTTP 403/429, captcha, or exitGameWithError)" >&2
                 fi
               }
