@@ -184,13 +184,16 @@ pub fn request_join(place: u64) -> Result<(), String> {
 
 pub fn tick() {
     // A cold-start deeplink can make the app shell publish Game.launch before
-    // it has finished signing in. The engine confirms sign-in with DID_LOG_IN,
-    // and a StartGameParams built before that point is ignored even though
-    // nativeAppBridgeV2StartGameWithParam returns 1. Hold the launch until the
-    // engine is signed in; guests (no identity) keep the old immediate path.
-    let launch_ready = !crate::identity::enabled()
-        || !crate::identity::known()
-        || crate::identity::engine_signed_in();
+    // it has finished signing in and before its home screen is interactive.
+    // The engine confirms sign-in with DID_LOG_IN and announces readiness with
+    // HOME_PAGE_INTERACTIVE; a StartGameParams issued before then launches a
+    // DataModel that is immediately finalized instead of joining. Hold the
+    // launch until both signals arrive; guests (no identity) still wait for
+    // the home screen.
+    let launch_ready = tonic_linker_sys::game_activity::home_interactive()
+        && (!crate::identity::enabled()
+            || !crate::identity::known()
+            || crate::identity::engine_signed_in());
     if launch_ready {
         let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
         for json in pending {
