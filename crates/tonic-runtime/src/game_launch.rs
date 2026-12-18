@@ -8,6 +8,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tonic_linker_sys::game_activity::StartGame;
 
 const GAME_LAUNCH: &str = "Game.launch";
@@ -182,8 +183,58 @@ pub fn request_join(place: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn should_dispatch_launch(needs_auth: bool, home_interactive: bool, signed_in: bool) -> bool {
-    !needs_auth || (home_interactive && signed_in)
+/// How long to wait after the second app shell's `LUA_HOME_PAGE_LOADED` for a
+/// `HOME_PAGE_INTERACTIVE` before treating the loaded home page as ready. The
+/// two notifications arrive back-to-back on a healthy boot; a warm restarted
+/// shell may emit only the former.
+const HOME_PAGE_LOADED_SETTLE: Duration = Duration::from_millis(250);
+
+static HOME_PAGE_LOADED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn home_page_loaded_for() -> Option<Duration> {
+    let mut at = HOME_PAGE_LOADED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !tonic_linker_sys::game_activity::home_page_loaded() {
+        *at = None;
+        return None;
+    }
+    let started = *at.get_or_insert_with(Instant::now);
+    Some(started.elapsed())
+}
+
+fn should_dispatch_launch(
+    needs_auth: bool,
+    signed_in: bool,
+    home_interactive: bool,
+    home_ready: u32,
+    flags_failed: u32,
+    home_page_loaded_for: Option<Duration>,
+) -> bool {
+    if !needs_auth {
+        return true;
+    }
+    if !signed_in {
+        return false;
+    }
+    // With no flag failure the engine started its only Lua app itself; the
+    // original interactive gate is the right one.
+    if flags_failed == 0 {
+        return home_interactive;
+    }
+    // A launch with onFlagsFailed is followed by the late post-settings/retry
+    // handshake, which begins a second app shell boot. The first shell can
+    // already have reported HOME_PAGE_INTERACTIVE when the account logs in
+    // quickly; dispatching then is finalized at once and the engine returns to
+    // the app shell. Wait for the second boot's Home (home_ready >= 2) and
+    // either its fresh HOME_PAGE_INTERACTIVE or a settled LUA_HOME_PAGE_LOADED.
+    if home_ready < 2 {
+        return false;
+    }
+    if home_interactive {
+        return true;
+    }
+    home_page_loaded_for.is_some_and(|elapsed| elapsed >= HOME_PAGE_LOADED_SETTLE)
 }
 
 pub fn tick() {
@@ -192,14 +243,18 @@ pub fn tick() {
     // For an authenticated launch, the engine confirms sign-in with DID_LOG_IN
     // and announces readiness with HOME_PAGE_INTERACTIVE; a StartGameParams
     // issued before then launches a DataModel that is immediately finalized
-    // instead of joining. Hold authenticated launches until both signals
-    // arrive; guests keep the immediate path because HOME_PAGE_INTERACTIVE may
-    // not fire on a guest/login screen.
+    // instead of joining. With onFlagsFailed the late retry also starts a
+    // second app shell, so readiness must come from that boot, not the first.
+    // Guests keep the immediate path because HOME_PAGE_INTERACTIVE may not
+    // fire on a guest/login screen.
     let needs_auth = crate::identity::enabled() && crate::identity::known();
     let launch_ready = should_dispatch_launch(
         needs_auth,
-        tonic_linker_sys::game_activity::home_interactive(),
         crate::identity::engine_signed_in(),
+        tonic_linker_sys::game_activity::home_interactive(),
+        tonic_linker_sys::game_activity::home_ready(),
+        tonic_linker_sys::game_activity::flags_failed(),
+        home_page_loaded_for(),
     );
     if launch_ready {
         let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
@@ -495,11 +550,42 @@ mod tests {
 
     #[test]
     fn a_guest_launches_immediately_but_a_signed_in_launch_waits_for_home_and_login() {
-        assert!(should_dispatch_launch(false, false, false));
-        assert!(should_dispatch_launch(false, true, false));
-        assert!(!should_dispatch_launch(true, false, false));
-        assert!(!should_dispatch_launch(true, true, false));
-        assert!(!should_dispatch_launch(true, false, true));
-        assert!(should_dispatch_launch(true, true, true));
+        assert!(should_dispatch_launch(false, false, false, 0, 1, None));
+        assert!(should_dispatch_launch(false, true, false, 0, 0, None));
+        assert!(!should_dispatch_launch(true, false, false, 2, 1, None));
+        assert!(!should_dispatch_launch(true, true, false, 2, 1, None));
+        assert!(!should_dispatch_launch(true, false, true, 2, 1, None));
+        assert!(should_dispatch_launch(true, true, true, 2, 1, None));
+        assert!(should_dispatch_launch(true, true, true, 1, 0, None));
+    }
+
+    #[test]
+    fn a_flag_failed_launch_waits_for_the_second_app_shell_boot() {
+        // The first shell can reach HOME_PAGE_INTERACTIVE once login completes;
+        // it must not be used when the late post/retry cycle still starts a
+        // second shell.
+        assert!(!should_dispatch_launch(true, true, true, 1, 1, None));
+        assert!(!should_dispatch_launch(true, true, false, 2, 1, None));
+        assert!(should_dispatch_launch(true, true, true, 2, 1, None));
+    }
+
+    #[test]
+    fn the_second_boot_falls_back_to_a_settled_lua_home_page_load() {
+        assert!(!should_dispatch_launch(
+            true,
+            true,
+            false,
+            2,
+            1,
+            Some(HOME_PAGE_LOADED_SETTLE - Duration::from_millis(1))
+        ));
+        assert!(should_dispatch_launch(
+            true,
+            true,
+            false,
+            2,
+            1,
+            Some(HOME_PAGE_LOADED_SETTLE)
+        ));
     }
 }
