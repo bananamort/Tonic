@@ -1,3 +1,4 @@
+#include "egl_headless.h"
 #include "elf_probe.h"
 #include "log.h"
 
@@ -154,6 +155,42 @@ int main() {
     assert(info.has_dynamic == 1);
     assert(info.has_relr == 1);
     assert(info.has_textrel == 0);
+
+    struct TonicNativeSymbol {
+        const char* name;
+        void* address;
+    };
+    size_t egl_symbol_count = 0;
+    const auto* egl_symbols = static_cast<const TonicNativeSymbol*>(
+        tonic_egl_headless_symbols(&egl_symbol_count));
+    assert(egl_symbols != nullptr && egl_symbol_count > 0);
+    auto has_egl_symbol = [&](const char* name) {
+        for (size_t i = 0; i < egl_symbol_count; ++i) {
+            if (egl_symbols[i].name != nullptr &&
+                std::strcmp(egl_symbols[i].name, name) == 0 &&
+                egl_symbols[i].address != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const char* name : {"eglGetDisplay",
+                             "eglSwapBuffers",
+                             "glDrawArrays",
+                             "glDrawElements",
+                             "glDrawArraysInstanced",
+                             "glDrawElementsInstanced",
+                             "glDrawRangeElements",
+                             "glViewport",
+                             "glScissor"}) {
+        assert(has_egl_symbol(name));
+    }
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 64, 64,
+               1, TONIC_DRAW_SKIP_OFF, 1, 5) == 0);
+    assert(tonic_headless_egl_configure(
+               TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 0, 64,
+               1, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
 
     std::printf("tonic_native_test: ok\n");
     return 0;

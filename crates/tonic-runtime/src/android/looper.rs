@@ -365,6 +365,11 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
             }
             super::pump_input_events(handle);
         }
+        // Frame pacing (`--fps`) is applied in native `eglSwapBuffers` on the
+        // render thread, never as a sleep in this pump. This thread also
+        // delivers `Game.launch` and ticks cookies/game log, and delaying it
+        // would stall ALooper wakeups, `DID_LOG_IN` and `HOME_PAGE_INTERACTIVE`
+        // delivery. Keep the poll timeout bounded as before.
         looper_poll_once(
             50,
             std::ptr::null_mut(),

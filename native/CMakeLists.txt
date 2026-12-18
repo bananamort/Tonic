@@ -105,6 +105,7 @@ if(TONIC_BUILD_NATIVE_TESTS)
     tonic_linker_shim
     tonic_jni_shim
     tonic_elf_probe
+    tonic_egl_headless
     z
     dl
     pthread)

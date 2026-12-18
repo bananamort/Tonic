@@ -28,6 +28,10 @@
 #include <vector>
 #include <memory>
 
+/// Defined in `crates/tonic-runtime/src/identity.rs`; weak so native CTest
+/// executables, which do not link the Rust runtime, still link this archive.
+extern "C" void cordial_identity_reset_engine_login(void) __attribute__((weak));
+
 /// Set when the engine reports `gameDidLeave`; taken by `game_launch::tick`.
 static std::atomic<bool> g_game_left{false};
 extern "C" int cordial_take_game_left() { return g_game_left.exchange(false, std::memory_order_acq_rel) ? 1 : 0; }
@@ -440,14 +444,26 @@ extern "C" unsigned cordial_home_ready(void) {
     return g_home_ready.load(std::memory_order_acquire);
 }
 
-/// Whether the engine has reported `HOME_PAGE_INTERACTIVE` for the Lua app.
-/// A cold-start `Game.launch` can arrive before the app shell is interactive;
-/// calling `nativeAppBridgeV2StartGameWithParam` then launches into a
-/// DataModel that is immediately finalized instead of joining.
+/// Whether the engine has reported `HOME_PAGE_INTERACTIVE` for the current
+/// app shell boot. A cold-start `Game.launch` can arrive before the app shell
+/// is interactive; calling `nativeAppBridgeV2StartGameWithParam` then launches
+/// into a DataModel that is immediately finalized instead of joining.
+/// Reset on each `APP_READY PlatformAccountRouter` boot, because a signed-in
+/// startup can reach the first shell's home interactive before the late
+/// settings/retry cycle replaces that shell with the second one.
 static std::atomic<bool> g_home_interactive{false};
 
 extern "C" unsigned cordial_home_interactive(void) {
     return g_home_interactive.load(std::memory_order_acquire) ? 1u : 0u;
+}
+
+/// Whether the current app shell boot has reported `LUA_HOME_PAGE_LOADED`.
+/// The home page can load on a warm/restarted shell without re-emitting
+/// `HOME_PAGE_INTERACTIVE`; this is the settle fallback for the second boot.
+static std::atomic<bool> g_home_page_loaded{false};
+
+extern "C" unsigned cordial_home_page_loaded(void) {
+    return g_home_page_loaded.load(std::memory_order_acquire) ? 1u : 0u;
 }
 
 /// How many times the engine has said its flag load failed. Cordial's own
@@ -1200,10 +1216,20 @@ public:
         fprintf(stderr, "[roblox] datamodel notification: %s %s\n",
                 type ? type->c_str() : "(null)", payload.c_str());
 
+        if (kind == "LUA_HOME_PAGE_LOADED") {
+            ::g_home_page_loaded.store(true, std::memory_order_release);
+        }
         if (kind == "HOME_PAGE_INTERACTIVE") {
             ::g_home_interactive.store(true, std::memory_order_release);
         }
         if (kind == "APP_READY") {
+            if (payload == "PlatformAccountRouter") {
+                ::g_home_interactive.store(false, std::memory_order_release);
+                ::g_home_page_loaded.store(false, std::memory_order_release);
+                if (cordial_identity_reset_engine_login != nullptr) {
+                    cordial_identity_reset_engine_login();
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(g_app_screen_mutex);
                 g_app_screen = payload;

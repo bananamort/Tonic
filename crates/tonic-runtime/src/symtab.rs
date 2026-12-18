@@ -1063,6 +1063,23 @@ mod tests {
         assert_eq!(gles.source, Source::Host);
         assert!(!gles.address.is_null());
 
+        // Draw-skip and downscaled default-framebuffer viewport/scissor
+        // wrappers resolve to the Tonic EGL shim; the rest of GLES is host.
+        for symbol in [
+            "glDrawArrays",
+            "glDrawElements",
+            "glDrawArraysInstanced",
+            "glDrawElementsInstanced",
+            "glDrawRangeElements",
+            "glViewport",
+            "glScissor",
+        ] {
+            let entry = find_entry(&table, "libGLESv2.so", symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from libGLESv2.so"));
+            assert_eq!(entry.source, Source::Tonic, "{symbol}");
+            assert!(!entry.address.is_null(), "{symbol}");
+        }
+
         for (library, symbol) in [
             ("libandroid.so", "ANativeWindow_getWidth"),
             ("libandroid.so", "AAssetManager_open"),

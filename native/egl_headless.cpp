@@ -8,14 +8,19 @@
 
 #include "egl_headless.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -47,8 +52,7 @@ constexpr uint32_t kGlUnsignedByte = 0x1401;
 constexpr uint32_t kGlPackAlignment = 0x0D05;
 constexpr uint32_t kGlFramebuffer = 0x8D40;
 constexpr uint32_t kGlFramebufferBinding = 0x8CA6;
-
-constexpr int kMinimalTargetSize = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
+constexpr uint32_t kGlDrawFramebufferBinding = 0x8CA6;
 
 using PFN_eglGetPlatformDisplay = void* (*)(EGLenum, void*, const void*);
 using PFN_eglInitialize = EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*);
@@ -85,6 +89,15 @@ using PFN_glFinish = void (*)();
 using PFN_glReadPixels = void (*)(int32_t, int32_t, int32_t, int32_t, uint32_t,
                                   uint32_t, void*);
 using PFN_glGetError = uint32_t (*)();
+using PFN_glDrawArrays = void (*)(uint32_t, int32_t, int32_t);
+using PFN_glDrawElements = void (*)(uint32_t, int32_t, uint32_t, const void*);
+using PFN_glDrawArraysInstanced = void (*)(uint32_t, int32_t, int32_t, int32_t);
+using PFN_glDrawElementsInstanced =
+    void (*)(uint32_t, int32_t, uint32_t, const void*, int32_t);
+using PFN_glDrawRangeElements =
+    void (*)(uint32_t, uint32_t, uint32_t, int32_t, uint32_t, const void*);
+using PFN_glViewport = void (*)(int32_t, int32_t, int32_t, int32_t);
+using PFN_glScissor = void (*)(int32_t, int32_t, int32_t, int32_t);
 
 template <typename Fn>
 void* fn_to_void(Fn fn) {
@@ -146,6 +159,13 @@ struct HostApi {
     PFN_glFinish gl_finish = nullptr;
     PFN_glReadPixels gl_read_pixels = nullptr;
     PFN_glGetError gl_get_error = nullptr;
+    PFN_glDrawArrays gl_draw_arrays = nullptr;
+    PFN_glDrawElements gl_draw_elements = nullptr;
+    PFN_glDrawArraysInstanced gl_draw_arrays_instanced = nullptr;
+    PFN_glDrawElementsInstanced gl_draw_elements_instanced = nullptr;
+    PFN_glDrawRangeElements gl_draw_range_elements = nullptr;
+    PFN_glViewport gl_viewport = nullptr;
+    PFN_glScissor gl_scissor = nullptr;
 };
 
 HostApi g_host;
@@ -266,6 +286,13 @@ void load_host() {
     require_gl("glFinish", g_host.gl_finish);
     require_gl("glReadPixels", g_host.gl_read_pixels);
     require_gl("glGetError", g_host.gl_get_error);
+    require_gl("glDrawArrays", g_host.gl_draw_arrays);
+    require_gl("glDrawElements", g_host.gl_draw_elements);
+    require_gl("glDrawArraysInstanced", g_host.gl_draw_arrays_instanced);
+    require_gl("glDrawElementsInstanced", g_host.gl_draw_elements_instanced);
+    require_gl("glDrawRangeElements", g_host.gl_draw_range_elements);
+    require_gl("glViewport", g_host.gl_viewport);
+    require_gl("glScissor", g_host.gl_scissor);
 
     if (ok) {
         g_host.loaded = true;
@@ -292,12 +319,130 @@ std::mutex g_state_mutex;
 int g_mode = TONIC_GRAPHICS_MODE_MINIMAL;
 int g_virtual_width = TONIC_HEADLESS_DEFAULT_WIDTH;
 int g_virtual_height = TONIC_HEADLESS_DEFAULT_HEIGHT;
+int g_target_width = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
+int g_target_height = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
+bool g_skip_swaps = true;
 uint64_t g_swap_requests = 0;
 uint64_t g_swaps_performed = 0;
 uint64_t g_swaps_skipped = 0;
 std::unordered_map<void*, SurfaceRecord*> g_surfaces;
 std::unordered_map<void*, SurfaceRecord*> g_host_surfaces;
 thread_local void* t_current_draw = nullptr;
+
+std::atomic<int> g_draw_skip_mode{TONIC_DRAW_SKIP_OFF};
+std::atomic<int> g_draw_skip_n{1};
+std::atomic<uint64_t> g_draw_calls{0};
+std::atomic<uint64_t> g_draws_performed{0};
+std::atomic<uint64_t> g_draws_skipped{0};
+
+std::atomic<int> g_target_fps{5};
+std::mutex g_pace_mutex;
+bool g_pace_active = false;
+std::chrono::steady_clock::time_point g_pace_next{};
+
+/// Native frame pacing for the swap path. Sleeping here throttles only the
+/// render thread calling eglSwapBuffers; it never sleeps inside ALooper_poll
+/// or the looper housekeeping path, so wakeups, DID_LOG_IN,
+/// HOME_PAGE_INTERACTIVE and Game.launch delivery are not delayed.
+void pace_frame() {
+    const int fps = g_target_fps.load(std::memory_order_relaxed);
+    if (fps <= 0) {
+        return;
+    }
+    const auto period = std::chrono::nanoseconds(1000000000LL / fps);
+    std::chrono::steady_clock::time_point deadline;
+    {
+        std::lock_guard<std::mutex> lock(g_pace_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (!g_pace_active) {
+            g_pace_active = true;
+            g_pace_next = now + period;
+            return;
+        }
+        deadline = g_pace_next;
+        if (now >= deadline) {
+            g_pace_next = now + period;
+            return;
+        }
+        g_pace_next = deadline + period;
+    }
+    std::this_thread::sleep_until(deadline);
+}
+
+bool should_skip_draw() {
+    const uint64_t call = g_draw_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int mode = g_draw_skip_mode.load(std::memory_order_relaxed);
+    bool skip = false;
+    if (mode == TONIC_DRAW_SKIP_ALL) {
+        skip = true;
+    } else if (mode == TONIC_DRAW_SKIP_EVERY_N) {
+        const int n = g_draw_skip_n.load(std::memory_order_relaxed);
+        skip = n >= 2 && ((call - 1) % static_cast<uint64_t>(n)) != 0;
+    }
+    if (skip) {
+        g_draws_skipped.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_draws_performed.fetch_add(1, std::memory_order_relaxed);
+    }
+    return skip;
+}
+
+int32_t scale_dimension(int32_t value, int32_t virtual_dim, int32_t target_dim) {
+    const int64_t scaled =
+        (static_cast<int64_t>(value) * static_cast<int64_t>(target_dim)) /
+        static_cast<int64_t>(virtual_dim);
+    const int64_t clamped = std::clamp<int64_t>(
+        scaled,
+        std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int32_t>::max());
+    return static_cast<int32_t>(clamped);
+}
+
+/// Scale a default-framebuffer `glViewport` / `glScissor` rect from the
+/// virtual viewport to the downscaled render target. Offscreen FBOs keep their
+/// own coordinate space and pass through untouched.
+bool scale_default_framebuffer_rect(int32_t& x, int32_t& y, int32_t& width,
+                                    int32_t& height) {
+    int virtual_width = 0;
+    int virtual_height = 0;
+    int target_width = 0;
+    int target_height = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        virtual_width = g_virtual_width;
+        virtual_height = g_virtual_height;
+        target_width = g_target_width;
+        target_height = g_target_height;
+    }
+    if (virtual_width <= 0 || virtual_height <= 0 || target_width <= 0 ||
+        target_height <= 0) {
+        return false;
+    }
+    if (target_width == virtual_width && target_height == virtual_height) {
+        return false;
+    }
+    if (g_host.gl_get_integer_v == nullptr) {
+        return false;
+    }
+    int32_t binding = -1;
+    g_host.gl_get_integer_v(kGlDrawFramebufferBinding, &binding);
+    if (binding != 0) {
+        return false;
+    }
+    const int32_t original_width = width;
+    const int32_t original_height = height;
+    x = scale_dimension(x, virtual_width, target_width);
+    y = scale_dimension(y, virtual_height, target_height);
+    width = scale_dimension(width, virtual_width, target_width);
+    height = scale_dimension(height, virtual_height, target_height);
+    if (original_width > 0 && width < 1) {
+        width = 1;
+    }
+    if (original_height > 0 && height < 1) {
+        height = 1;
+    }
+    return true;
+}
 
 EGLSurface register_surface(EGLSurface host_surface, int mode, int target_width,
                             int target_height, int virtual_width,
@@ -330,6 +475,17 @@ extern "C" {
 EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id);
 EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
                                  const void* attrib_list);
+void glDrawArrays(uint32_t mode, int32_t first, int32_t count);
+void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
+                    const void* indices);
+void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
+                           int32_t instancecount);
+void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
+                             const void* indices, int32_t instancecount);
+void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
+                         int32_t count, uint32_t type, const void* indices);
+void glViewport(int32_t x, int32_t y, int32_t width, int32_t height);
+void glScissor(int32_t x, int32_t y, int32_t width, int32_t height);
 EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
                                     const void* attrib_list);
 EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor);
@@ -403,6 +559,13 @@ const ProcEntry kOurEglProcs[] = {
     {"eglGetCurrentSurface", fn_to_void(&eglGetCurrentSurface)},
     {"eglGetProcAddress", fn_to_void(&eglGetProcAddress)},
     {"eglReleaseThread", fn_to_void(&eglReleaseThread)},
+    {"glDrawArrays", fn_to_void(&glDrawArrays)},
+    {"glDrawElements", fn_to_void(&glDrawElements)},
+    {"glDrawArraysInstanced", fn_to_void(&glDrawArraysInstanced)},
+    {"glDrawElementsInstanced", fn_to_void(&glDrawElementsInstanced)},
+    {"glDrawRangeElements", fn_to_void(&glDrawRangeElements)},
+    {"glViewport", fn_to_void(&glViewport)},
+    {"glScissor", fn_to_void(&glScissor)},
 };
 
 }  // namespace
@@ -531,15 +694,16 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
     int mode = TONIC_GRAPHICS_MODE_MINIMAL;
     int virtual_width = TONIC_HEADLESS_DEFAULT_WIDTH;
     int virtual_height = TONIC_HEADLESS_DEFAULT_HEIGHT;
+    int target_width = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
+    int target_height = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         mode = g_mode;
         virtual_width = g_virtual_width;
         virtual_height = g_virtual_height;
+        target_width = g_target_width;
+        target_height = g_target_height;
     }
-    const bool minimal = mode == TONIC_GRAPHICS_MODE_MINIMAL;
-    const int target_width = minimal ? kMinimalTargetSize : virtual_width;
-    const int target_height = minimal ? kMinimalTargetSize : virtual_height;
     EGLint pbuffer_attribs[] = {
         kEglWidth, target_width,
         kEglHeight, target_height,
@@ -655,6 +819,7 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     if (!ensure_host()) {
         return kEglFalse;
     }
+    pace_frame();
     EGLSurface host_surface = surface;
     bool skip = false;
     {
@@ -662,8 +827,8 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
         auto it = g_surfaces.find(surface);
         if (it != g_surfaces.end()) {
             host_surface = it->second->host_surface;
-            skip = it->second->mode == TONIC_GRAPHICS_MODE_MINIMAL;
         }
+        skip = g_skip_swaps;
         ++g_swap_requests;
         if (skip) {
             ++g_swaps_skipped;
@@ -824,15 +989,114 @@ EGLBoolean eglReleaseThread(void) {
     return g_host.release_thread();
 }
 
-int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height) {
+void glDrawArrays(uint32_t mode, int32_t first, int32_t count) {
+    if (!ensure_host() || g_host.gl_draw_arrays == nullptr) {
+        return;
+    }
+    if (should_skip_draw()) {
+        return;
+    }
+    g_host.gl_draw_arrays(mode, first, count);
+}
+
+void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
+                    const void* indices) {
+    if (!ensure_host() || g_host.gl_draw_elements == nullptr) {
+        return;
+    }
+    if (should_skip_draw()) {
+        return;
+    }
+    g_host.gl_draw_elements(mode, count, type, indices);
+}
+
+void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
+                           int32_t instancecount) {
+    if (!ensure_host() || g_host.gl_draw_arrays_instanced == nullptr) {
+        return;
+    }
+    if (should_skip_draw()) {
+        return;
+    }
+    g_host.gl_draw_arrays_instanced(mode, first, count, instancecount);
+}
+
+void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
+                             const void* indices, int32_t instancecount) {
+    if (!ensure_host() || g_host.gl_draw_elements_instanced == nullptr) {
+        return;
+    }
+    if (should_skip_draw()) {
+        return;
+    }
+    g_host.gl_draw_elements_instanced(mode, count, type, indices, instancecount);
+}
+
+void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
+                         int32_t count, uint32_t type, const void* indices) {
+    if (!ensure_host() || g_host.gl_draw_range_elements == nullptr) {
+        return;
+    }
+    if (should_skip_draw()) {
+        return;
+    }
+    g_host.gl_draw_range_elements(mode, start, end, count, type, indices);
+}
+
+void glViewport(int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!ensure_host() || g_host.gl_viewport == nullptr) {
+        return;
+    }
+    scale_default_framebuffer_rect(x, y, width, height);
+    g_host.gl_viewport(x, y, width, height);
+}
+
+void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!ensure_host() || g_host.gl_scissor == nullptr) {
+        return;
+    }
+    scale_default_framebuffer_rect(x, y, width, height);
+    g_host.gl_scissor(x, y, width, height);
+}
+
+int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height,
+                                 int target_width, int target_height,
+                                 int skip_swaps, int draw_skip_mode,
+                                 int draw_skip_n, int target_fps) {
     if (mode != TONIC_GRAPHICS_MODE_MINIMAL &&
         mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
         set_error("invalid Tonic graphics mode");
         return -1;
     }
-    if (virtual_width <= 0 || virtual_height <= 0) {
-        set_error("virtual viewport dimensions must be positive");
+    if (virtual_width <= 0 || virtual_height <= 0 ||
+        virtual_width > TONIC_HEADLESS_MAX_DIMENSION ||
+        virtual_height > TONIC_HEADLESS_MAX_DIMENSION) {
+        set_error("virtual viewport dimensions must be between 1 and 16384");
         return -2;
+    }
+    if (target_width <= 0 || target_height <= 0 ||
+        target_width > TONIC_HEADLESS_MAX_DIMENSION ||
+        target_height > TONIC_HEADLESS_MAX_DIMENSION) {
+        set_error("render target dimensions must be between 1 and 16384");
+        return -3;
+    }
+    if (skip_swaps != 0 && skip_swaps != 1) {
+        set_error("skip_swaps must be 0 or 1");
+        return -4;
+    }
+    if (draw_skip_mode != TONIC_DRAW_SKIP_OFF &&
+        draw_skip_mode != TONIC_DRAW_SKIP_ALL &&
+        draw_skip_mode != TONIC_DRAW_SKIP_EVERY_N) {
+        set_error("invalid draw-skip mode");
+        return -5;
+    }
+    if (draw_skip_mode == TONIC_DRAW_SKIP_EVERY_N && draw_skip_n < 2) {
+        set_error("every-n draw skipping requires n >= 2");
+        return -6;
+    }
+    if (target_fps < 1 || target_fps > 240) {
+        set_error("target_fps must be between 1 and 240");
+        return -7;
     }
     enforce_environment();
     {
@@ -840,9 +1104,24 @@ int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height
         g_mode = mode;
         g_virtual_width = virtual_width;
         g_virtual_height = virtual_height;
+        g_target_width = target_width;
+        g_target_height = target_height;
+        g_skip_swaps = skip_swaps != 0;
         g_swap_requests = 0;
         g_swaps_performed = 0;
         g_swaps_skipped = 0;
+    }
+    g_draw_skip_mode.store(draw_skip_mode, std::memory_order_relaxed);
+    g_draw_skip_n.store(draw_skip_mode == TONIC_DRAW_SKIP_EVERY_N ? draw_skip_n : 1,
+                        std::memory_order_relaxed);
+    g_draw_calls.store(0, std::memory_order_relaxed);
+    g_draws_performed.store(0, std::memory_order_relaxed);
+    g_draws_skipped.store(0, std::memory_order_relaxed);
+    g_target_fps.store(target_fps, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_pace_mutex);
+        g_pace_active = false;
+        g_pace_next = std::chrono::steady_clock::time_point{};
     }
     g_last_error[0] = '\0';
     return 0;
@@ -865,16 +1144,12 @@ int tonic_headless_egl_virtual_height(void) {
 
 int tonic_headless_egl_target_width(void) {
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    return g_mode == TONIC_GRAPHICS_MODE_MINIMAL
-               ? kMinimalTargetSize
-               : g_virtual_width;
+    return g_target_width;
 }
 
 int tonic_headless_egl_target_height(void) {
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    return g_mode == TONIC_GRAPHICS_MODE_MINIMAL
-               ? kMinimalTargetSize
-               : g_virtual_height;
+    return g_target_height;
 }
 
 uint64_t tonic_headless_egl_swap_requests(void) {
@@ -890,6 +1165,18 @@ uint64_t tonic_headless_egl_swaps_performed(void) {
 uint64_t tonic_headless_egl_swaps_skipped(void) {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     return g_swaps_skipped;
+}
+
+uint64_t tonic_headless_egl_draw_calls(void) {
+    return g_draw_calls.load(std::memory_order_relaxed);
+}
+
+uint64_t tonic_headless_egl_draws_performed(void) {
+    return g_draws_performed.load(std::memory_order_relaxed);
+}
+
+uint64_t tonic_headless_egl_draws_skipped(void) {
+    return g_draws_skipped.load(std::memory_order_relaxed);
 }
 
 int tonic_headless_egl_software_env_forced(void) {
@@ -920,10 +1207,10 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
         set_error("read_frame_rgba requires cpu-render mode");
         return -12;
     }
-    const int width = rec_copy.virtual_width;
-    const int height = rec_copy.virtual_height;
+    const int width = rec_copy.target_width;
+    const int height = rec_copy.target_height;
     if (width <= 0 || height <= 0) {
-        set_error("invalid offscreen surface dimensions");
+        set_error("invalid offscreen target dimensions");
         return -13;
     }
     if (out == nullptr) {

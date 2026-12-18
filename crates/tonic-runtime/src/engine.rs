@@ -16,7 +16,7 @@
 //! claimed as verified.
 
 use crate::cli::{EngineOptions, FetchApkOptions};
-use crate::graphics::{self, HeadlessGraphics};
+use crate::graphics::HeadlessGraphics;
 use crate::profile;
 use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
@@ -27,8 +27,6 @@ use std::time::Duration;
 use tonic_linker_sys::game_activity;
 use tonic_linker_sys::Library;
 
-const WIDTH: i32 = 1280;
-const HEIGHT: i32 = 720;
 const FORMAT_RGBA_8888: i32 = 1;
 const SETTINGS_CLASS: &str = "com/roblox/engine/jni/NativeSettingsInterface";
 const MAIN_ACTIVITY_CLASS: &str = "com/roblox/client/startup/MainGameActivity";
@@ -305,10 +303,15 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// Boot the headless engine and pump until `--run` expires. Exits via `_exit`
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
+    let metrics = crate::perf::start(opt.metrics_interval);
     match run_inner(opt) {
-        Ok(()) => crate::exit_process(0),
+        Ok(()) => {
+            metrics.finish();
+            crate::exit_process(0)
+        }
         Err(e) => {
             eprintln!("[tonic] engine boot failed: {e}");
+            metrics.finish();
             crate::exit_process(1);
         }
     }
@@ -319,7 +322,13 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     let _claim = profile::claim_profile(&opt.profile)?;
     println!("[engine] profile: {}", profile::active().display());
-    crate::flags::set_fps(opt.fps);
+    let graphics_config = opt.graphics;
+    let viewport_width = graphics_config.viewport_width;
+    let viewport_height = graphics_config.viewport_height;
+    crate::flags::set_fps(graphics_config.fps);
+    crate::flags::set_preset(opt.flags_preset);
+    crate::flags::report_preset();
+    graphics_config.report(opt.flags_preset, opt.metrics_interval);
 
     let lib_dir = std::fs::canonicalize(&opt.lib_dir)
         .map_err(|e| format!("--lib-dir {}: {e}", opt.lib_dir.display()))?;
@@ -363,20 +372,19 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         println!("[cookies] injected .ROBLOSECURITY from environment (value not logged)");
     }
 
-    graphics::report_mode(opt.graphics_mode);
     {
-        let probe = HeadlessGraphics::start_with_size(opt.graphics_mode, WIDTH, HEIGHT)?;
+        let probe = HeadlessGraphics::start_with_config(&graphics_config)?;
         if let Ok(renderer) = probe.renderer() {
             println!("[graphics] renderer: {renderer}");
         }
     }
-    let _window = VirtualWindow::start_default()?;
+    let _window = VirtualWindow::start(viewport_width, viewport_height, FORMAT_RGBA_8888)?;
     println!(
-        "[window] virtual GameActivity {WIDTH}x{HEIGHT} focus={}",
+        "[window] virtual GameActivity {viewport_width}x{viewport_height} focus={}",
         game_activity::has_focus()
     );
-    crate::android::config::set_screen(WIDTH, HEIGHT);
-    game_activity::set_display_size(WIDTH, HEIGHT);
+    crate::android::config::set_screen(viewport_width, viewport_height);
+    game_activity::set_display_size(viewport_width, viewport_height);
     game_activity::set_display_physical_mm(0, 0);
     game_activity::set_ui_mode_night(0);
     game_activity::set_touchscreen_present(false);
@@ -544,8 +552,8 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     println!("[engine] native handle {handle:#x}");
     wait_for_settings_delivery(true);
 
-    crate::android::config::set_screen(WIDTH, HEIGHT);
-    game_activity::set_display_size(WIDTH, HEIGHT);
+    crate::android::config::set_screen(viewport_width, viewport_height);
+    game_activity::set_display_size(viewport_width, viewport_height);
     game_activity::set_display_physical_mm(0, 0);
     crate::android::system::set_files_dir(Path::new(&files));
     create_layout(&root);
@@ -554,7 +562,7 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         lib.symbol("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetDeviceInfo")
     {
         // SAFETY: resolved setDeviceInfo export from libroblox.so.
-        match unsafe { game_activity::set_device_info(f, WIDTH, HEIGHT) } {
+        match unsafe { game_activity::set_device_info(f, viewport_width, viewport_height) } {
             Ok(()) => println!("[engine] device info set"),
             Err(e) => println!("[engine] nativeSetDeviceInfo failed: {e}"),
         }
@@ -656,7 +664,9 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         lib.symbol("Java_com_roblox_client_startup_MainGameActivity_nativeAppBridgeSetInitParams")
     {
         // SAFETY: resolved setInitParams export; asset folder outlives call.
-        match unsafe { game_activity::set_init_params(f, &asset_folder, WIDTH, HEIGHT) } {
+        match unsafe {
+            game_activity::set_init_params(f, &asset_folder, viewport_width, viewport_height)
+        } {
             Ok(()) => println!("[engine] init params set"),
             Err(e) => println!("[engine] init params failed: {e}"),
         }
@@ -669,8 +679,8 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         let rc = unsafe {
             cordial_update_screen_orientation(
                 f,
-                WIDTH,
-                HEIGHT,
+                viewport_width,
+                viewport_height,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
             )
@@ -783,8 +793,10 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         return Err("nativeAppBridgeV2InitWithParams is not exported by this build".into());
     };
     // SAFETY: resolved app-bridge init export; asset folder outlives call.
-    unsafe { game_activity::appbridge_init(ab_init, &asset_folder, WIDTH, HEIGHT) }
-        .map_err(|e| format!("app bridge init failed: {e}"))?;
+    unsafe {
+        game_activity::appbridge_init(ab_init, &asset_folder, viewport_width, viewport_height)
+    }
+    .map_err(|e| format!("app bridge init failed: {e}"))?;
     println!("[engine] app bridge initialised");
 
     if let Some(f) = push {
@@ -819,7 +831,12 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
         .unwrap_or(true);
     if arm_launch {
-        crate::game_launch::arm(|name| lib.symbol(name), &asset_folder, WIDTH, HEIGHT);
+        crate::game_launch::arm(
+            |name| lib.symbol(name),
+            &asset_folder,
+            viewport_width,
+            viewport_height,
+        );
         crate::game_launch::arm_live(lib);
     }
 
@@ -854,8 +871,15 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         return Err("nativeAppBridgeV2StartAppWithParams is not exported by this build".into());
     };
     // SAFETY: resolved StartApp export; asset folder outlives the call.
-    unsafe { game_activity::appbridge_start_app(start_app, &asset_folder, WIDTH, HEIGHT) }
-        .map_err(|e| format!("StartApp failed: {e}"))?;
+    unsafe {
+        game_activity::appbridge_start_app(
+            start_app,
+            &asset_folder,
+            viewport_width,
+            viewport_height,
+        )
+    }
+    .map_err(|e| format!("StartApp failed: {e}"))?;
     println!("[engine] app started with surface");
 
     for (name, game) in [
@@ -875,8 +899,8 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
                     game_activity::appbridge_update_surface(
                         f,
                         &asset_folder,
-                        WIDTH,
-                        HEIGHT,
+                        viewport_width,
+                        viewport_height,
                         game,
                     )
                 } {
@@ -898,7 +922,7 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         }
     }
 
-    game_activity::start(handle, WIDTH, HEIGHT, FORMAT_RGBA_8888)
+    game_activity::start(handle, viewport_width, viewport_height, FORMAT_RGBA_8888)
         .map_err(|e| format!("GameActivity surface/lifecycle failed: {e}"))?;
     println!("[engine] AGDK surface, lifecycle and focus callbacks delivered");
 
