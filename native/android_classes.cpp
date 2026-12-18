@@ -28,6 +28,10 @@
 #include <vector>
 #include <memory>
 
+/// Defined in `crates/tonic-runtime/src/identity.rs`; weak so native CTest
+/// executables, which do not link the Rust runtime, still link this archive.
+extern "C" void cordial_identity_reset_engine_login(void) __attribute__((weak));
+
 /// Set when the engine reports `gameDidLeave`; taken by `game_launch::tick`.
 static std::atomic<bool> g_game_left{false};
 extern "C" int cordial_take_game_left() { return g_game_left.exchange(false, std::memory_order_acq_rel) ? 1 : 0; }
@@ -1222,6 +1226,9 @@ public:
             if (payload == "PlatformAccountRouter") {
                 ::g_home_interactive.store(false, std::memory_order_release);
                 ::g_home_page_loaded.store(false, std::memory_order_release);
+                if (cordial_identity_reset_engine_login != nullptr) {
+                    cordial_identity_reset_engine_login();
+                }
             }
             {
                 std::lock_guard<std::mutex> lock(g_app_screen_mutex);

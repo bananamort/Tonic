@@ -8,6 +8,7 @@
 
 #include "egl_headless.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -386,9 +388,14 @@ bool should_skip_draw() {
 }
 
 int32_t scale_dimension(int32_t value, int32_t virtual_dim, int32_t target_dim) {
-    return static_cast<int32_t>(
+    const int64_t scaled =
         (static_cast<int64_t>(value) * static_cast<int64_t>(target_dim)) /
-        static_cast<int64_t>(virtual_dim));
+        static_cast<int64_t>(virtual_dim);
+    const int64_t clamped = std::clamp<int64_t>(
+        scaled,
+        std::numeric_limits<int32_t>::min(),
+        std::numeric_limits<int32_t>::max());
+    return static_cast<int32_t>(clamped);
 }
 
 /// Scale a default-framebuffer `glViewport` / `glScissor` rect from the
@@ -983,10 +990,10 @@ EGLBoolean eglReleaseThread(void) {
 }
 
 void glDrawArrays(uint32_t mode, int32_t first, int32_t count) {
-    if (should_skip_draw()) {
+    if (!ensure_host() || g_host.gl_draw_arrays == nullptr) {
         return;
     }
-    if (!ensure_host() || g_host.gl_draw_arrays == nullptr) {
+    if (should_skip_draw()) {
         return;
     }
     g_host.gl_draw_arrays(mode, first, count);
@@ -994,10 +1001,10 @@ void glDrawArrays(uint32_t mode, int32_t first, int32_t count) {
 
 void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
                     const void* indices) {
-    if (should_skip_draw()) {
+    if (!ensure_host() || g_host.gl_draw_elements == nullptr) {
         return;
     }
-    if (!ensure_host() || g_host.gl_draw_elements == nullptr) {
+    if (should_skip_draw()) {
         return;
     }
     g_host.gl_draw_elements(mode, count, type, indices);
@@ -1005,10 +1012,10 @@ void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
 
 void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
                            int32_t instancecount) {
-    if (should_skip_draw()) {
+    if (!ensure_host() || g_host.gl_draw_arrays_instanced == nullptr) {
         return;
     }
-    if (!ensure_host() || g_host.gl_draw_arrays_instanced == nullptr) {
+    if (should_skip_draw()) {
         return;
     }
     g_host.gl_draw_arrays_instanced(mode, first, count, instancecount);
@@ -1016,10 +1023,10 @@ void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
 
 void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
                              const void* indices, int32_t instancecount) {
-    if (should_skip_draw()) {
+    if (!ensure_host() || g_host.gl_draw_elements_instanced == nullptr) {
         return;
     }
-    if (!ensure_host() || g_host.gl_draw_elements_instanced == nullptr) {
+    if (should_skip_draw()) {
         return;
     }
     g_host.gl_draw_elements_instanced(mode, count, type, indices, instancecount);
@@ -1027,10 +1034,10 @@ void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
 
 void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
                          int32_t count, uint32_t type, const void* indices) {
-    if (should_skip_draw()) {
+    if (!ensure_host() || g_host.gl_draw_range_elements == nullptr) {
         return;
     }
-    if (!ensure_host() || g_host.gl_draw_range_elements == nullptr) {
+    if (should_skip_draw()) {
         return;
     }
     g_host.gl_draw_range_elements(mode, start, end, count, type, indices);

@@ -189,18 +189,42 @@ pub fn request_join(place: u64) -> Result<(), String> {
 /// shell may emit only the former.
 const HOME_PAGE_LOADED_SETTLE: Duration = Duration::from_millis(250);
 
-static HOME_PAGE_LOADED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static HOME_PAGE_LOADED_AT: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
-fn home_page_loaded_for() -> Option<Duration> {
+/// Elapsed time since the current app-shell boot first observed
+/// `LUA_HOME_PAGE_LOADED`, keyed by `home_ready` so a `true -> false -> true`
+/// transition between two polls still starts a fresh settle window for the
+/// new boot.
+fn home_page_loaded_elapsed(
+    state: &mut Option<(u32, Instant)>,
+    home_ready: u32,
+    loaded: bool,
+    now: Instant,
+) -> Option<Duration> {
+    if !loaded {
+        *state = None;
+        return None;
+    }
+    let started = match *state {
+        Some((boot, started)) if boot == home_ready => started,
+        _ => {
+            *state = Some((home_ready, now));
+            now
+        }
+    };
+    Some(now.saturating_duration_since(started))
+}
+
+fn home_page_loaded_for(home_ready: u32) -> Option<Duration> {
     let mut at = HOME_PAGE_LOADED_AT
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !tonic_linker_sys::game_activity::home_page_loaded() {
-        *at = None;
-        return None;
-    }
-    let started = *at.get_or_insert_with(Instant::now);
-    Some(started.elapsed())
+    home_page_loaded_elapsed(
+        &mut at,
+        home_ready,
+        tonic_linker_sys::game_activity::home_page_loaded(),
+        Instant::now(),
+    )
 }
 
 fn should_dispatch_launch(
@@ -244,17 +268,20 @@ pub fn tick() {
     // and announces readiness with HOME_PAGE_INTERACTIVE; a StartGameParams
     // issued before then launches a DataModel that is immediately finalized
     // instead of joining. With onFlagsFailed the late retry also starts a
-    // second app shell, so readiness must come from that boot, not the first.
+    // second app shell, so readiness must come from that boot, not the first;
+    // if that boot emits LUA_HOME_PAGE_LOADED without HOME_PAGE_INTERACTIVE,
+    // a 250 ms settle fallback treats the loaded home page as ready.
     // Guests keep the immediate path because HOME_PAGE_INTERACTIVE may not
     // fire on a guest/login screen.
     let needs_auth = crate::identity::enabled() && crate::identity::known();
+    let home_ready = tonic_linker_sys::game_activity::home_ready();
     let launch_ready = should_dispatch_launch(
         needs_auth,
         crate::identity::engine_signed_in(),
         tonic_linker_sys::game_activity::home_interactive(),
-        tonic_linker_sys::game_activity::home_ready(),
+        home_ready,
         tonic_linker_sys::game_activity::flags_failed(),
-        home_page_loaded_for(),
+        home_page_loaded_for(home_ready),
     );
     if launch_ready {
         let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
@@ -587,5 +614,45 @@ mod tests {
             1,
             Some(HOME_PAGE_LOADED_SETTLE)
         ));
+    }
+
+    #[test]
+    fn a_new_app_shell_boot_restarts_the_home_page_settle_timer() {
+        let start = Instant::now();
+        let mut state = None;
+        assert_eq!(
+            home_page_loaded_elapsed(&mut state, 1, true, start),
+            Some(Duration::ZERO)
+        );
+        let settled = start + HOME_PAGE_LOADED_SETTLE;
+        assert_eq!(
+            home_page_loaded_elapsed(&mut state, 1, true, settled),
+            Some(HOME_PAGE_LOADED_SETTLE)
+        );
+        // Even when the loaded flag stayed true across the poll interval, a
+        // new home_ready boot must not inherit the previous boot's timestamp.
+        assert_eq!(
+            home_page_loaded_elapsed(&mut state, 2, true, settled),
+            Some(Duration::ZERO)
+        );
+        assert!(!should_dispatch_launch(
+            true,
+            true,
+            false,
+            2,
+            1,
+            home_page_loaded_elapsed(&mut state, 2, true, settled)
+        ));
+        // An observed false still clears the timer, and the next true starts
+        // a new window for the same boot count.
+        assert_eq!(
+            home_page_loaded_elapsed(&mut state, 2, false, settled),
+            None
+        );
+        assert!(state.is_none());
+        assert_eq!(
+            home_page_loaded_elapsed(&mut state, 2, true, settled),
+            Some(Duration::ZERO)
+        );
     }
 }

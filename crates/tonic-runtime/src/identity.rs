@@ -259,6 +259,27 @@ pub extern "C" fn observe_logout() {
     }
 }
 
+/// Clear the engine's `DID_LOG_IN` confirmation for a new app-shell boot.
+///
+/// `APP_READY PlatformAccountRouter` fires again when the late settings/retry
+/// handshake restarts the Lua app shell. Startup #2 must not inherit Startup
+/// #1's stale login confirmation; `observe_login` sets it again when the new
+/// boot's `DID_LOG_IN` arrives.
+pub fn reset_engine_login() {
+    ENGINE_DID_LOG_IN.store(false, Ordering::Release);
+}
+
+/// C entry point for `native/android_classes.cpp`.
+#[no_mangle]
+pub extern "C" fn cordial_identity_reset_engine_login() {
+    reset_engine_login();
+}
+
+/// Keep the C entry point in the final link so native shims can call it.
+#[used]
+#[allow(dead_code)]
+static C_ENTRY_ANCHOR: extern "C" fn() = cordial_identity_reset_engine_login;
+
 pub fn restore() -> bool {
     if !enabled() {
         println!("  [identity] off (TONIC_SKIP_IDENTITY)");
@@ -465,5 +486,14 @@ mod tests {
         assert!(!shown.contains("Test User"), "{shown}");
         assert!(!shown.contains("12345"), "{shown}");
         assert!(shown.contains("8 bytes"), "{shown}");
+    }
+
+    #[test]
+    fn a_new_app_shell_boot_clears_the_engine_login_confirmation() {
+        reset_engine_login();
+        ENGINE_DID_LOG_IN.store(true, Ordering::Release);
+        assert!(engine_signed_in());
+        reset_engine_login();
+        assert!(!engine_signed_in());
     }
 }
