@@ -12,7 +12,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const DEFAULT_NAME: &str = "default";
+pub use tonic_core::profile::{is_valid_name, DEFAULT_NAME};
 
 /// Root holding per-profile directories.
 ///
@@ -28,17 +28,6 @@ pub fn root() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir)
         .join("tonic/profiles")
-}
-
-/// A profile name is one path component, never a path.
-pub fn is_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn dir(name: &str) -> Result<PathBuf, String> {

@@ -330,6 +330,15 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     crate::flags::report_preset();
     graphics_config.report(opt.flags_preset, opt.metrics_interval);
 
+    let control_path =
+        crate::control::resolve_socket_path(&profile::active(), opt.control_socket.as_deref());
+    crate::control::note_activity("starting", None);
+    let _control = crate::control::ControlServer::start(
+        &control_path,
+        std::sync::Arc::new(crate::control::RuntimeBackend::new(&graphics_config)),
+    )?;
+    println!("[engine] control socket: {}", control_path.display());
+
     let lib_dir = std::fs::canonicalize(&opt.lib_dir)
         .map_err(|e| format!("--lib-dir {}: {e}", opt.lib_dir.display()))?;
     if !lib_dir.is_dir() {
@@ -942,9 +951,11 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     spawn_late_post_with_logs(lib, files.clone());
 
+    crate::control::note_state_if_current("starting", "running");
     let secs = opt.run_seconds;
     println!("[engine] pumping ALooper for {secs}s");
     crate::android::looper::pump(Duration::from_secs(secs), Some(handle));
+    crate::control::note_state("stopping");
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
     if opt.report_unimplemented {

@@ -116,6 +116,11 @@ fn read_status() -> ProcStatus {
         .unwrap_or_default()
 }
 
+/// Current RSS/peak RSS snapshot for control-status responses.
+pub fn self_status() -> ProcStatus {
+    read_status()
+}
+
 fn format_mib(value: Option<f64>) -> String {
     match value {
         Some(mib) => format!("{mib:.1}MiB"),

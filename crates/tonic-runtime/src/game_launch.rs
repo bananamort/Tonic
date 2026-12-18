@@ -297,6 +297,7 @@ pub fn tick() {
     }
     let place = JOIN.swap(0, std::sync::atomic::Ordering::AcqRel);
     if place != 0 {
+        crate::control::note_activity("joining", Some(place));
         let id = place.to_string();
         let url = format!("roblox://experiences/start?placeId={id}");
         match crate::deeplink::validate(&url) {
