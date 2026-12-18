@@ -24,7 +24,7 @@ on:
       run_seconds:
         description: "Seconds to keep the headless engine running"
         required: false
-        default: "45"
+        default: "120"
       graphics_mode:
         description: "Headless graphics mode"
         required: false
@@ -66,7 +66,7 @@ jobs:
       TONIC_PROXY: ${{ secrets.TONIC_PROXY }}
       PLACE_ID: ${{ github.event.inputs.place_id || vars.LIVE_JOIN_PLACE_ID || '1818' }}
       JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
-      RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '30' }}
+      RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '120' }}
       GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode || 'minimal' }}
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
@@ -153,7 +153,9 @@ jobs:
                 exit 2
               fi
 
+              HAS_WG_CONF=0
               if [ -n "${WG_CONF:-}" ]; then
+                HAS_WG_CONF=1
                 apt-get update >/dev/null
                 apt-get install -y --no-install-recommends wireguard-tools iproute2 >/dev/null
                 (umask 077 && printf "%s\n" "$WG_CONF" > /tmp/wg0.conf)
@@ -254,7 +256,11 @@ jobs:
                   AUTH_ERROR_SUMMARY="[live] preflight auth error: code=${AUTH_ERROR_CODE:-unknown} message=${AUTH_ERROR_MESSAGE:-unknown}"
                   redact_line "$AUTH_ERROR_SUMMARY" >&2
                 fi
-                echo "[live] preflight failure: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated, not an IP block)" >&2
+                if [ "$HAS_WG_CONF" = "1" ]; then
+                  echo "[live] preflight failure: ROBLOX_COOKIE expired/invalidated (HTTP 401 over WG_CONF)" >&2
+                else
+                  echo "[live] preflight failure: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated OR rejected on bare Azure IP; set WG_CONF if valid locally)" >&2
+                fi
                 exit 1
               else
                 echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
@@ -343,15 +349,35 @@ jobs:
               fi
               runtime_diagnosis() {
                 if grep -Eq "HTTP 401" /tmp/tonic-sanitized.log; then
-                  echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated, not an IP block)" >&2
+                  if [ "$HAS_WG_CONF" = "1" ]; then
+                    echo "[live] runtime failure diagnosis: ROBLOX_COOKIE expired/invalidated (HTTP 401 over WG_CONF)" >&2
+                  else
+                    echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated OR rejected on bare Azure IP; set WG_CONF if valid locally)" >&2
+                  fi
                 elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|HTTP (403|429)" /tmp/tonic-sanitized.log; then
                   echo "[live] runtime failure diagnosis: Roblox blocked or rate-limited egress IP (HTTP 403/429, captcha, or exitGameWithError)" >&2
+                fi
+              }
+              dump_kick_log() {
+                local found=0
+                local f
+                for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
+                  [ -f "$f" ] || continue
+                  while IFS= read -r line; do
+                    [ -n "$line" ] || continue
+                    redact_line "$line" >&2
+                    found=1
+                  done < <(grep -E "Disconnection Notification|Client:Disconnect|Error" "$f" 2>/dev/null || true)
+                done
+                if [ "$found" -eq 0 ]; then
+                  echo "[live] engine logs contained no disconnect/error lines" >&2
                 fi
               }
               echo "[live] exit_status=${STATUS}"
               if [ "$STATUS" -ne 0 ]; then
                 runtime_diagnosis
                 echo "[live] engine did not exit cleanly (exit_status=${STATUS})" >&2
+                dump_kick_log
                 exit "$STATUS"
               fi
               if [ -n "${ROBLOX_COOKIE:-}" ]; then
@@ -372,6 +398,12 @@ jobs:
                 if [ "$JOIN_EVIDENCE" -ne 1 ]; then
                   runtime_diagnosis
                   echo "[live] no verified experience join: missing last_place=${PLACE_ID:-<join_url>} / [game] joined place / [game] server evidence (exit_status=${STATUS})" >&2
+                  dump_kick_log
+                  exit 1
+                fi
+                if grep -Eq "\[game\] disconnected:|\[game\] left experience|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" /tmp/tonic-sanitized.log; then
+                  echo "[live] disconnected/kicked before 120s run ended" >&2
+                  dump_kick_log
                   exit 1
                 fi
                 echo "[live] verified experience join"
