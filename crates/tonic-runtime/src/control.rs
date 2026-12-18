@@ -11,14 +11,20 @@
 //! socket, and is unlinked when the server is dropped on clean engine exit.
 
 use crate::graphics::{mode_label, GraphicsConfig};
+use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tonic_core::ipc::{read_frame, write_frame, ControlRequest, ControlResponse, GraphicsMode};
 use tonic_linker_sys::game_activity;
+
+const MAX_CONTROL_CONNECTIONS: usize = 8;
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
+const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(200);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Structured process state returned by [`ControlRequest::Status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +60,9 @@ impl ControlStatus {
 /// touching the real global hooks.
 pub trait ControlBackend: Send + Sync + 'static {
     fn status(&self) -> ControlStatus;
+    /// Cheap identity for non-Status replies; must not read `/proc`.
+    fn mode(&self) -> GraphicsMode;
+    fn pid(&self) -> u32;
     fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String>;
     fn leave(&self) -> Result<(), String>;
     fn shutdown(&self) -> Result<(), String>;
@@ -149,8 +158,16 @@ impl ControlBackend for RuntimeBackend {
         }
     }
 
+    fn mode(&self) -> GraphicsMode {
+        self.mode
+    }
+
+    fn pid(&self) -> u32 {
+        std::process::id()
+    }
+
     fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String> {
-        if job_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        if job_id.is_some() {
             return Err(
                 "job_id-targeted launches are not supported; launch by place_id only".into(),
             );
@@ -174,11 +191,11 @@ impl ControlBackend for RuntimeBackend {
 }
 
 fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlResponse, bool) {
-    let status = backend.status();
-    let (mode, pid) = (status.mode, status.pid);
+    let mode = backend.mode();
+    let pid = backend.pid();
     let ok = || ControlResponse::Ok { mode, pid };
     match request {
-        ControlRequest::Status => (status.into_response(), false),
+        ControlRequest::Status => (backend.status().into_response(), false),
         ControlRequest::Launch { place_id, job_id } => match backend.launch(place_id, job_id) {
             Ok(()) => (ok(), false),
             Err(message) => (ControlResponse::Error { message }, false),
@@ -273,14 +290,60 @@ impl Drop for ControlServer {
     }
 }
 
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control connection deadline elapsed",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(now);
+        self.stream
+            .set_read_timeout(Some(remaining.min(READ_SLICE_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
 fn serve(listener: UnixListener, backend: Arc<dyn ControlBackend>, stop: Arc<AtomicBool>) {
+    let active = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                handle_connection(stream, backend.as_ref(), &stop);
+                if active.load(Ordering::Acquire) >= MAX_CONTROL_CONNECTIONS {
+                    // Drop excess connections without blocking the accept loop.
+                    continue;
+                }
+                active.fetch_add(1, Ordering::AcqRel);
+                let backend = Arc::clone(&backend);
+                let stop = Arc::clone(&stop);
+                let active_thread = Arc::clone(&active);
+                let spawn = std::thread::Builder::new()
+                    .name("tonic-control-conn".into())
+                    .spawn(move || {
+                        let _active = ActiveConnection(active_thread);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                        let deadline = Instant::now() + CONNECTION_DEADLINE;
+                        handle_connection(stream, backend.as_ref(), &stop, deadline);
+                    });
+                if spawn.is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -291,24 +354,48 @@ fn serve(listener: UnixListener, backend: Arc<dyn ControlBackend>, stop: Arc<Ato
     }
 }
 
-fn handle_connection(mut stream: UnixStream, backend: &dyn ControlBackend, stop: &AtomicBool) {
+fn handle_connection(
+    mut stream: UnixStream,
+    backend: &dyn ControlBackend,
+    stop: &AtomicBool,
+    deadline: Instant,
+) {
     loop {
-        let request = match read_frame::<_, ControlRequest>(&mut stream) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let read = {
+            let mut reader = DeadlineReader {
+                stream: &mut stream,
+                deadline,
+            };
+            read_frame::<_, ControlRequest>(&mut reader)
+        };
+        let request = match read {
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(e) => {
-                let response = ControlResponse::Error {
-                    message: e.to_string(),
-                };
-                let _ = write_frame(&mut stream, &response);
+                if Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = stream.set_write_timeout(Some(remaining.min(WRITE_TIMEOUT)));
+                    let response = ControlResponse::Error {
+                        message: e.to_string(),
+                    };
+                    let _ = write_frame(&mut stream, &response);
+                }
                 break;
             }
         };
         let (response, stop_after) = dispatch(backend, request);
-        let wrote = write_frame(&mut stream, &response).is_ok();
         if stop_after {
             stop.store(true, Ordering::Release);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(WRITE_TIMEOUT)));
+        let wrote = write_frame(&mut stream, &response).is_ok();
         if stop_after || !wrote {
             break;
         }
@@ -349,6 +436,12 @@ mod tests {
                 rss_kib: Some(1024),
                 peak_rss_kib: Some(2048),
             }
+        }
+        fn mode(&self) -> GraphicsMode {
+            GraphicsMode::CpuRender
+        }
+        fn pid(&self) -> u32 {
+            4242
         }
         fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String> {
             if job_id.is_some() {
@@ -548,6 +641,29 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_client_does_not_starve_shutdown() {
+        let dir = scratch("slow-client");
+        let path = dir.join("control.sock");
+        let server = ControlServer::start(&path, FakeBackend::new()).unwrap();
+        let mut slow = tonic_core::socket::connect(&path).unwrap();
+        slow.write_all(&64u32.to_be_bytes()).unwrap();
+        slow.write_all(b"{\"op\":\"sta").unwrap();
+        // Keep the slow connection open while a separate client sends Shutdown.
+        let started = Instant::now();
+        let response = request(&path, &ControlRequest::Shutdown);
+        assert!(matches!(response, ControlResponse::Ok { .. }));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "Shutdown was starved by the slow client: {:?}",
+            started.elapsed()
+        );
+        drop(slow);
+        server.shutdown();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn socket_path_defaults_under_the_profile_unless_overridden() {
         let profile = Path::new("/tmp/tonic-profile");
         assert_eq!(
@@ -581,6 +697,8 @@ mod tests {
         // These hooks are process-global and only armed under real boot; the
         // control path must surface a clear error rather than crash.
         assert!(backend.launch(1818, None).is_err());
+        let err = backend.launch(1818, Some(String::new())).unwrap_err();
+        assert!(err.contains("job_id"), "{err}");
         assert!(backend.leave().is_err());
     }
 }

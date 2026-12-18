@@ -19,13 +19,13 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
     if parent.as_os_str().is_empty() || parent.exists() {
         return Ok(());
     }
+    // `DirBuilderExt::mode(0o700)` applies only to directories created here.
+    // Pre-existing shared parents (for example /tmp) are never chmodded.
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
     builder
         .create(parent)
-        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("could not restrict {}: {e}", parent.display()))
+        .map_err(|e| format!("could not create {}: {e}", parent.display()))
 }
 
 /// Remove `path` only if it is a stale Unix socket that cannot be connected.
@@ -149,6 +149,29 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+        assert!(connect(&path).is_ok());
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_existing_parent_permissions_are_not_changed() {
+        let dir = scratch("shared-parent");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("nested/deeper/control.sock");
+        let listener = bind_owner_only(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         assert!(connect(&path).is_ok());
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);

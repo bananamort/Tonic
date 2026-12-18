@@ -11,11 +11,11 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,11 @@ const PROXY_ENV_VARS: [&str; 7] = [
     "http_proxy",
     "https_proxy",
 ];
+
+const MAX_STUB_CONNECTIONS: usize = 8;
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
+const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(200);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct Args {
     profile: String,
@@ -109,6 +114,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.fps = raw
                     .parse()
                     .map_err(|_| "--fps wants a whole number".to_string())?;
+                i += 1;
+            }
+            "--cookie-env" => {
+                let _ = take(&mut i, "--cookie-env")?;
+                i += 1;
+            }
+            arg if arg.starts_with("--cookie-env=") => {
                 i += 1;
             }
             "--no-control" => {
@@ -206,14 +218,58 @@ impl Drop for ServerGuard {
     }
 }
 
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control connection deadline elapsed",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(now);
+        self.stream
+            .set_read_timeout(Some(remaining.min(READ_SLICE_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
 fn serve(listener: UnixListener, shared: Arc<Shared>) {
+    let active = Arc::new(AtomicUsize::new(0));
     while !shared.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                handle_connection(stream, &shared);
+                if active.load(Ordering::Acquire) >= MAX_STUB_CONNECTIONS {
+                    continue;
+                }
+                active.fetch_add(1, Ordering::AcqRel);
+                let shared_thread = Arc::clone(&shared);
+                let active_thread = Arc::clone(&active);
+                let spawn = std::thread::Builder::new()
+                    .name("stub-control-conn".into())
+                    .spawn(move || {
+                        let _active = ActiveConnection(active_thread);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                        let deadline = Instant::now() + CONNECTION_DEADLINE;
+                        handle_connection(stream, &shared_thread, deadline);
+                    });
+                if spawn.is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -224,24 +280,39 @@ fn serve(listener: UnixListener, shared: Arc<Shared>) {
     }
 }
 
-fn handle_connection(mut stream: UnixStream, shared: &Shared) {
+fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant) {
     loop {
-        let request = match read_frame::<_, ControlRequest>(&mut stream) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let read = {
+            let mut reader = DeadlineReader {
+                stream: &mut stream,
+                deadline,
+            };
+            read_frame::<_, ControlRequest>(&mut reader)
+        };
+        let request = match read {
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(e) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &ControlResponse::Error {
-                        message: e.to_string(),
-                    },
-                );
+                if Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = stream.set_write_timeout(Some(remaining.min(WRITE_TIMEOUT)));
+                    let _ = write_frame(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            message: e.to_string(),
+                        },
+                    );
+                }
                 break;
             }
         };
-        let status = shared.status();
+        let pid = std::process::id();
+        let mode = shared.mode;
         let (response, stop_after) = match request {
-            ControlRequest::Status => (status.into_response(), false),
+            ControlRequest::Status => (shared.status().into_response(), false),
             ControlRequest::Launch { place_id, job_id } => {
                 if job_id.is_some() {
                     (
@@ -253,25 +324,13 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared) {
                 } else {
                     *shared.place_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(place_id);
                     *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "in_game".into();
-                    (
-                        ControlResponse::Ok {
-                            mode: status.mode,
-                            pid: status.pid,
-                        },
-                        false,
-                    )
+                    (ControlResponse::Ok { mode, pid }, false)
                 }
             }
             ControlRequest::Leave => {
                 *shared.place_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
-                (
-                    ControlResponse::Ok {
-                        mode: status.mode,
-                        pid: status.pid,
-                    },
-                    false,
-                )
+                (ControlResponse::Ok { mode, pid }, false)
             }
             ControlRequest::SetMode { .. } => (
                 ControlResponse::Error {
@@ -287,19 +346,18 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared) {
             ),
             ControlRequest::Shutdown => {
                 *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
-                (
-                    ControlResponse::Ok {
-                        mode: status.mode,
-                        pid: status.pid,
-                    },
-                    true,
-                )
+                (ControlResponse::Ok { mode, pid }, true)
             }
         };
-        let wrote = write_frame(&mut stream, &response).is_ok();
         if stop_after {
             shared.stop.store(true, Ordering::Release);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(WRITE_TIMEOUT)));
+        let wrote = write_frame(&mut stream, &response).is_ok();
         if stop_after || !wrote {
             break;
         }

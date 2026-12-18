@@ -19,7 +19,8 @@ cat > roster.json <<'EOF'
   "instances": [
     {
       "name": "alpha",
-      "args": ["--join-url", "roblox://experiences/start?placeId=1818", "--cookie-env", "ROBLOX_COOKIE"],
+      "args": ["--join-url", "roblox://experiences/start?placeId=1818"],
+      "cookie_env": "ROBLOX_COOKIE",
       "proxy": "socks5://user:pass@127.0.0.1:1080",
       "restart": "on-failure",
       "max_retries": 3,
@@ -29,7 +30,8 @@ cat > roster.json <<'EOF'
     },
     {
       "name": "beta",
-      "args": ["--join-url", "roblox://experiences/start?placeId=1818", "--cookie-env", "ROBLOX_COOKIE"],
+      "args": ["--join-url", "roblox://experiences/start?placeId=1818"],
+      "cookie_env": "ROBLOX_COOKIE",
       "netns": "tonic-beta",
       "restart": "never"
     }
@@ -53,8 +55,12 @@ directories are `<root>/<name>/` (mode `0700`) with `flags.json`,
 `worker.log`, `control.sock`, `.lock`, `supervisor-state.json`, and
 `TONIC_FILES_DIR=<root>/<name>/data`. The runtime is always invoked with
 `--profile <name> --control-socket <root>/<name>/control.sock` and
-`TONIC_PROFILE_ROOT=<root>`. Duplicate names and path-like names are refused
-before any process starts.
+`TONIC_PROFILE_ROOT=<root>`; when `cookie_env` is set, the supervisor also
+passes `--cookie-env <VAR>` (and rejects duplicating `--cookie-env` in
+`worker.args`/`args`). Duplicate names and path-like names are refused before
+any process starts. `flags.json` is rewritten from the manifest's `flags` map
+each time `run` prepares an instance, so edits to the generated file are
+overwritten on supervisor startup.
 
 Restart policies are `never`, `on-failure`, and `always`; `max_retries` caps
 total restart attempts (omitted means unlimited) and backoff is exponential

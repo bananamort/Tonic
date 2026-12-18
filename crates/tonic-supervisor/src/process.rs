@@ -49,6 +49,10 @@ pub const PROXY_ENV_VARS: [&str; 7] = [
     "https_proxy",
 ];
 
+const STATUS_IPC_TIMEOUT: Duration = Duration::from_millis(750);
+const ADMIN_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_IPC_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceState {
     Running,
@@ -71,8 +75,15 @@ impl InstanceState {
 struct RunningChild {
     child: Child,
     pid: u32,
-    #[allow(dead_code)]
-    started_at: Instant,
+}
+
+#[derive(Clone)]
+struct StopTarget {
+    name: String,
+    socket: PathBuf,
+    pid: Option<u32>,
+    log: Arc<Mutex<File>>,
+    redactor: Redactor,
 }
 
 struct Instance {
@@ -114,6 +125,7 @@ pub struct Supervisor {
     redactor: Redactor,
     instances: Vec<Instance>,
     log_threads: Vec<JoinHandle<()>>,
+    helper_threads: Vec<JoinHandle<()>>,
     options: SupervisorOptions,
     stopping: bool,
     shutdown_initiated: bool,
@@ -164,6 +176,7 @@ impl Supervisor {
             redactor,
             instances,
             log_threads: Vec::new(),
+            helper_threads: Vec::new(),
             options,
             stopping: false,
             shutdown_initiated: false,
@@ -201,11 +214,10 @@ impl Supervisor {
                 self.begin_stopping();
             }
             self.poll_children();
+            self.prune_finished_threads();
             if self.stopping && !self.shutdown_initiated {
                 self.shutdown_initiated = true;
-                for idx in 0..self.instances.len() {
-                    self.initiate_instance_stop(idx);
-                }
+                self.initiate_all_stops();
             }
             if !self.stopping {
                 self.start_due();
@@ -221,8 +233,16 @@ impl Supervisor {
         for handle in self.log_threads.drain(..) {
             let _ = handle.join();
         }
+        for handle in self.helper_threads.drain(..) {
+            let _ = handle.join();
+        }
         println!("[supervisor] all workers stopped");
         Ok(())
+    }
+
+    fn prune_finished_threads(&mut self) {
+        prune_finished(&mut self.log_threads);
+        prune_finished(&mut self.helper_threads);
     }
 
     fn begin_stopping(&mut self) {
@@ -250,39 +270,47 @@ impl Supervisor {
     }
 
     fn handle_admin_connection(&mut self, mut stream: UnixStream) {
-        let response = match read_frame::<_, AdminRequest>(&mut stream) {
-            Ok(Some(request)) => self.dispatch_admin(request),
+        let request = match read_frame::<_, AdminRequest>(&mut stream) {
+            Ok(Some(request)) => request,
             Ok(None) => return,
-            Err(e) => AdminResponse::Error {
-                message: e.to_string(),
-            },
+            Err(e) => {
+                let response = AdminResponse::Error {
+                    message: e.to_string(),
+                };
+                let _ = write_frame(&mut stream, &response);
+                return;
+            }
         };
-        let _ = write_frame(&mut stream, &response);
-    }
-
-    fn dispatch_admin(&mut self, request: AdminRequest) -> AdminResponse {
         match request {
-            AdminRequest::List => AdminResponse::List {
-                instances: (0..self.instances.len())
-                    .map(|idx| self.summary(idx))
-                    .collect(),
-            },
+            AdminRequest::List => {
+                let response = AdminResponse::List {
+                    instances: (0..self.instances.len())
+                        .map(|idx| self.summary(idx))
+                        .collect(),
+                };
+                let _ = write_frame(&mut stream, &response);
+            }
             AdminRequest::Status { name } => {
                 let Some(idx) = self.find_instance(&name) else {
-                    return unknown_instance(&name);
+                    let _ = write_frame(&mut stream, &unknown_instance(&name));
+                    return;
                 };
                 let instance = self.summary(idx);
-                let worker = if self.instances[idx].child.is_some() {
-                    send_control_timeout(
-                        &self.instances[idx].paths.control_socket,
-                        &ControlRequest::Status,
-                        Duration::from_millis(750),
-                    )
-                    .ok()
-                } else {
-                    None
-                };
-                AdminResponse::Status { instance, worker }
+                if self.instances[idx].child.is_none() {
+                    let response = AdminResponse::Status {
+                        instance,
+                        worker: None,
+                    };
+                    let _ = write_frame(&mut stream, &response);
+                    return;
+                }
+                let socket = self.instances[idx].paths.control_socket.clone();
+                self.spawn_ipc_reply(stream, move || {
+                    let worker =
+                        send_control_timeout(&socket, &ControlRequest::Status, STATUS_IPC_TIMEOUT)
+                            .ok();
+                    AdminResponse::Status { instance, worker }
+                });
             }
             AdminRequest::Launch {
                 name,
@@ -290,58 +318,88 @@ impl Supervisor {
                 job_id,
             } => {
                 let Some(idx) = self.find_instance(&name) else {
-                    return unknown_instance(&name);
+                    let _ = write_frame(&mut stream, &unknown_instance(&name));
+                    return;
                 };
                 if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-                    return AdminResponse::Error {
+                    let response = AdminResponse::Error {
                         message: format!("instance {name:?} is not running"),
                     };
+                    let _ = write_frame(&mut stream, &response);
+                    return;
                 }
+                let socket = self.instances[idx].paths.control_socket.clone();
                 let request = ControlRequest::Launch { place_id, job_id };
-                match send_control_timeout(
-                    &self.instances[idx].paths.control_socket,
-                    &request,
-                    Duration::from_secs(2),
-                ) {
-                    Ok(response) => AdminResponse::Worker { response },
-                    Err(e) => AdminResponse::Error { message: e },
-                }
+                self.spawn_ipc_reply(stream, move || {
+                    match send_control_timeout(&socket, &request, ADMIN_IPC_TIMEOUT) {
+                        Ok(response) => AdminResponse::Worker { response },
+                        Err(e) => AdminResponse::Error { message: e },
+                    }
+                });
             }
             AdminRequest::Leave { name } => {
                 let Some(idx) = self.find_instance(&name) else {
-                    return unknown_instance(&name);
+                    let _ = write_frame(&mut stream, &unknown_instance(&name));
+                    return;
                 };
                 if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-                    return AdminResponse::Error {
+                    let response = AdminResponse::Error {
                         message: format!("instance {name:?} is not running"),
                     };
+                    let _ = write_frame(&mut stream, &response);
+                    return;
                 }
-                match send_control_timeout(
-                    &self.instances[idx].paths.control_socket,
-                    &ControlRequest::Leave,
-                    Duration::from_secs(2),
-                ) {
-                    Ok(response) => AdminResponse::Worker { response },
-                    Err(e) => AdminResponse::Error { message: e },
-                }
+                let socket = self.instances[idx].paths.control_socket.clone();
+                self.spawn_ipc_reply(stream, move || {
+                    match send_control_timeout(&socket, &ControlRequest::Leave, ADMIN_IPC_TIMEOUT) {
+                        Ok(response) => AdminResponse::Worker { response },
+                        Err(e) => AdminResponse::Error { message: e },
+                    }
+                });
             }
             AdminRequest::Shutdown { name } => {
                 let Some(idx) = self.find_instance(&name) else {
-                    return unknown_instance(&name);
+                    let _ = write_frame(&mut stream, &unknown_instance(&name));
+                    return;
                 };
-                let worker = self.initiate_instance_stop(idx);
-                AdminResponse::Ok {
-                    message: format!("shutdown requested for {name}"),
-                    worker,
+                let target = self.prepare_instance_stop(idx);
+                let message = format!("shutdown requested for {name}");
+                if let Some(target) = target {
+                    self.spawn_ipc_reply(stream, move || {
+                        let worker = finish_instance_stop(&target, SHUTDOWN_IPC_TIMEOUT);
+                        AdminResponse::Ok { message, worker }
+                    });
+                } else {
+                    let response = AdminResponse::Ok {
+                        message,
+                        worker: None,
+                    };
+                    let _ = write_frame(&mut stream, &response);
                 }
             }
             AdminRequest::StopAll => {
                 self.begin_stopping();
-                AdminResponse::Ok {
+                let response = AdminResponse::Ok {
                     message: "supervisor stopping all instances".into(),
                     worker: None,
-                }
+                };
+                let _ = write_frame(&mut stream, &response);
             }
+        }
+    }
+
+    fn spawn_ipc_reply<F>(&mut self, mut stream: UnixStream, task: F)
+    where
+        F: FnOnce() -> AdminResponse + Send + 'static,
+    {
+        let handle = std::thread::Builder::new()
+            .name("tonic-admin-ipc".into())
+            .spawn(move || {
+                let response = task();
+                let _ = write_frame(&mut stream, &response);
+            });
+        if let Ok(handle) = handle {
+            self.helper_threads.push(handle);
         }
     }
 
@@ -436,11 +494,7 @@ impl Supervisor {
                 }
                 {
                     let inst = &mut self.instances[idx];
-                    inst.child = Some(RunningChild {
-                        child,
-                        pid,
-                        started_at: Instant::now(),
-                    });
+                    inst.child = Some(RunningChild { child, pid });
                     inst.state = InstanceState::Running;
                     inst.next_start = None;
                     inst.shutdown_deadline = None;
@@ -467,6 +521,7 @@ impl Supervisor {
 
     fn poll_children(&mut self) {
         let mut exited = Vec::new();
+        let mut wait_errors = Vec::new();
         for (idx, inst) in self.instances.iter_mut().enumerate() {
             let Some(running) = inst.child.as_mut() else {
                 continue;
@@ -484,8 +539,20 @@ impl Supervisor {
                     exited.push((idx, pid, code, signal));
                 }
                 Ok(None) => {}
-                Err(_) => {}
+                Err(e) => wait_errors.push((idx, e.to_string())),
             }
+        }
+        for (idx, message) in wait_errors {
+            let log = Arc::clone(&self.instances[idx].log);
+            let redactor = self.redactor.clone();
+            append_log(
+                &log,
+                &redactor,
+                &format!(
+                    "[supervisor] instance={} wait error: {message}",
+                    self.instances[idx].config.name
+                ),
+            );
         }
         for (idx, pid, code, signal) in exited {
             self.on_child_exit(idx, pid, code, signal);
@@ -616,13 +683,51 @@ impl Supervisor {
         }
     }
 
-    /// Ask one worker to stop (IPC Shutdown, then SIGTERM fallback) and make
-    /// sure it is not restarted under `always`. Returns the worker's IPC reply
-    /// when the socket answered.
-    fn initiate_instance_stop(&mut self, idx: usize) -> Option<ControlResponse> {
+    fn initiate_all_stops(&mut self) {
+        let count = self.instances.len();
+        let mut targets = Vec::new();
+        for idx in 0..count {
+            if let Some(target) = self.prepare_instance_stop(idx) {
+                targets.push(target);
+            }
+        }
+        for target in targets {
+            self.spawn_stop_task(target);
+        }
+    }
+
+    fn spawn_stop_task(&mut self, target: StopTarget) {
+        let fallback = target.clone();
+        let handle = std::thread::Builder::new()
+            .name("tonic-stop-ipc".into())
+            .spawn(move || {
+                let _ = finish_instance_stop(&target, SHUTDOWN_IPC_TIMEOUT);
+            });
+        match handle {
+            Ok(handle) => self.helper_threads.push(handle),
+            Err(e) => {
+                append_log(
+                    &fallback.log,
+                    &fallback.redactor,
+                    &format!(
+                        "[supervisor] instance={} could not start stop thread ({e}); sending SIGTERM",
+                        fallback.name
+                    ),
+                );
+                if let Some(pid) = fallback.pid {
+                    signal_group(pid, Signal::SIGTERM);
+                }
+            }
+        }
+    }
+
+    /// Mark one worker as stopping and arm its deadline without blocking on
+    /// the worker's control socket. The returned target is handed to a
+    /// short-lived thread that performs the bounded IPC Shutdown attempt and
+    /// SIGTERM fallback.
+    fn prepare_instance_stop(&mut self, idx: usize) -> Option<StopTarget> {
         let name = self.instances[idx].config.name.clone();
         let has_child = self.instances[idx].child.is_some();
-        let pid = self.instances[idx].child.as_ref().map(|c| c.pid);
         let already_deadline = self.instances[idx].shutdown_deadline.is_some();
         let socket = self.instances[idx].paths.control_socket.clone();
         let log = Arc::clone(&self.instances[idx].log);
@@ -649,45 +754,15 @@ impl Supervisor {
         if already_deadline {
             return None;
         }
+        let pid = self.instances[idx].child.as_ref().map(|c| c.pid);
         self.instances[idx].shutdown_deadline = Some(Instant::now() + self.options.stop_timeout);
-        match send_control_timeout(
-            &socket,
-            &ControlRequest::Shutdown,
-            Duration::from_millis(750),
-        ) {
-            Ok(response @ ControlResponse::Ok { .. }) => {
-                append_log(
-                    &log,
-                    &redactor,
-                    &format!("[supervisor] instance={name} shutdown requested via control socket"),
-                );
-                Some(response)
-            }
-            Ok(response) => {
-                if let Some(pid) = pid {
-                    signal_group(pid, Signal::SIGTERM);
-                }
-                append_log(
-                    &log,
-                    &redactor,
-                    &format!("[supervisor] instance={name} worker rejected shutdown; sent SIGTERM"),
-                );
-                Some(response)
-            }
-            Err(e) => {
-                if let Some(pid) = pid {
-                    signal_group(pid, Signal::SIGTERM);
-                }
-                append_log(
-                    &log,
-                    &redactor,
-                    &format!(
-                        "[supervisor] instance={name} control socket unavailable ({e}); sent SIGTERM"
-                    ),
-                );
-                None
-            }
-        }
+        Some(StopTarget {
+            name,
+            socket,
+            pid,
+            log,
+            redactor,
+        })
     }
 
     fn enforce_stop_deadlines(&mut self) {
@@ -725,6 +800,18 @@ impl Supervisor {
     }
 }
 
+fn prune_finished(threads: &mut Vec<JoinHandle<()>>) {
+    let mut idx = 0;
+    while idx < threads.len() {
+        if threads[idx].is_finished() {
+            let handle = threads.swap_remove(idx);
+            let _ = handle.join();
+        } else {
+            idx += 1;
+        }
+    }
+}
+
 struct AdminSocketGuard {
     path: PathBuf,
 }
@@ -747,11 +834,58 @@ fn open_log(path: &Path) -> Result<Arc<Mutex<File>>, String> {
     Ok(Arc::new(Mutex::new(file)))
 }
 
-fn append_log(log: &Arc<Mutex<File>>, redactor: &Redactor, line: &str) {
-    let redacted = redactor.redact(line);
+fn write_log_line(log: &Arc<Mutex<File>>, line: &str) {
     let mut file = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = writeln!(file, "{redacted}");
+    let _ = writeln!(file, "{line}");
     let _ = file.flush();
+}
+
+fn append_log(log: &Arc<Mutex<File>>, redactor: &Redactor, line: &str) {
+    write_log_line(log, &redactor.redact(line));
+}
+
+fn finish_instance_stop(target: &StopTarget, ipc_timeout: Duration) -> Option<ControlResponse> {
+    match send_control_timeout(&target.socket, &ControlRequest::Shutdown, ipc_timeout) {
+        Ok(response @ ControlResponse::Ok { .. }) => {
+            append_log(
+                &target.log,
+                &target.redactor,
+                &format!(
+                    "[supervisor] instance={} shutdown requested via control socket",
+                    target.name
+                ),
+            );
+            Some(response)
+        }
+        Ok(response) => {
+            if let Some(pid) = target.pid {
+                signal_group(pid, Signal::SIGTERM);
+            }
+            append_log(
+                &target.log,
+                &target.redactor,
+                &format!(
+                    "[supervisor] instance={} worker rejected shutdown; sent SIGTERM",
+                    target.name
+                ),
+            );
+            Some(response)
+        }
+        Err(e) => {
+            if let Some(pid) = target.pid {
+                signal_group(pid, Signal::SIGTERM);
+            }
+            append_log(
+                &target.log,
+                &target.redactor,
+                &format!(
+                    "[supervisor] instance={} control socket unavailable ({e}); sent SIGTERM",
+                    target.name
+                ),
+            );
+            None
+        }
+    }
 }
 
 fn spawn_log_reader<R: Read + Send + 'static>(
@@ -764,12 +898,18 @@ fn spawn_log_reader<R: Read + Send + 'static>(
     std::thread::Builder::new()
         .name(format!("tonic-{name}-{tag}"))
         .spawn(move || {
-            let reader = BufReader::new(reader);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        let redacted = redactor.redact(&line);
-                        append_log(&log, &redactor, &format!("[{name}:{tag}] {redacted}"));
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while buf.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
+                            buf.pop();
+                        }
+                        let redacted = redactor.redact_bytes_lossy(&buf);
+                        write_log_line(&log, &format!("[{name}:{tag}] {redacted}"));
                     }
                     Err(_) => break,
                 }
@@ -802,6 +942,9 @@ fn build_worker_command(
     command.args(&worker.args).args(&instance.args);
     command.arg("--profile").arg(&instance.name);
     command.arg("--control-socket").arg(&paths.control_socket);
+    if let Some(var) = &instance.cookie_env {
+        command.arg("--cookie-env").arg(var);
+    }
     for key in PROXY_ENV_VARS {
         command.env_remove(key);
     }
@@ -845,6 +988,7 @@ mod tests {
     use crate::restart::RestartPolicy;
     use std::collections::BTreeMap;
     use std::ffi::OsString;
+    use std::io::Cursor;
 
     fn instance(name: &str, proxy: Option<&str>) -> InstanceConfig {
         InstanceConfig {
@@ -946,6 +1090,60 @@ mod tests {
                 "{key} must be explicitly removed"
             );
         }
+    }
+
+    #[test]
+    fn command_passes_cookie_env_from_config_when_configured() {
+        let root = PathBuf::from("/tmp/tonic-root");
+        let paths = InstancePaths::resolve(&root, "alpha").unwrap();
+        let mut cfg = instance("alpha", None);
+        cfg.cookie_env = Some("ROBLOX_COOKIE".into());
+        let command = build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--cookie-env" && w[1] == "ROBLOX_COOKIE"));
+
+        let plain = instance("alpha", None);
+        let command = build_worker_command(&WorkerSpec::default(), &plain, &paths, &root, None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "--cookie-env"));
+    }
+
+    #[test]
+    fn log_reader_keeps_lines_after_invalid_utf8_and_redacts_secret() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("tc-sup-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("worker.log");
+        let log = open_log(&log_path).unwrap();
+        let mut cfg = instance("alpha", None);
+        cfg.cookie_env = Some("ROBLOX_COOKIE".into());
+        let m = manifest(vec![cfg]);
+        let redactor = Redactor::from_lookup(&m, |name| {
+            (name == "ROBLOX_COOKIE").then(|| "cookie-secret".to_string())
+        });
+        let bytes = b"before \xff\xfe invalid\nsecret=cookie-secret after\n".to_vec();
+        let handle =
+            spawn_log_reader("stdout", "alpha".into(), Cursor::new(bytes), log, redactor).unwrap();
+        handle.join().unwrap();
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("[alpha:stdout] before "), "{text}");
+        assert!(text.contains("invalid"), "{text}");
+        assert!(text.contains("secret=[REDACTED] after"), "{text}");
+        assert!(!text.contains("cookie-secret"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

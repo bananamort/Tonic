@@ -264,12 +264,68 @@ jobs:
                   || grep -qiE "cf-error-details|challenge-platform|cf-chl-|Just a moment|Attention Required" "$2" 2>/dev/null
               }
 
+              preflight_header_value() {
+                local headers="$1"
+                local name="$2"
+                [ -f "$headers" ] || return 0
+                tr -d "\r" < "$headers" 2>/dev/null \
+                  | grep -i "^${name}:" 2>/dev/null \
+                  | head -n 1 \
+                  | sed -E "s/^[^:]+:[[:space:]]*//" || true
+              }
+
+              sanitize_preflight_text() {
+                local raw="$1"
+                local max_bytes="${2:-300}"
+                raw=$(redact_line "$raw")
+                printf "%s" "$raw" \
+                  | tr "\r\n\t" "   " \
+                  | tr -s "[:space:]" " " \
+                  | tr -cd "[:print:]" \
+                  | head -c "$max_bytes" \
+                  | sed -E "s/^[[:space:]]+//; s/[[:space:]]+$//" || true
+              }
+
+              log_preflight_error() {
+                local label="$1"
+                local status="$2"
+                local headers="$3"
+                local body="$4"
+                local content_type cf_mitigated cf_match code message raw snippet summary
+                content_type=$(preflight_header_value "$headers" "content-type")
+                cf_mitigated=$(preflight_header_value "$headers" "cf-mitigated")
+                if cloudflare_challenge "$headers" "$body"; then
+                  cf_match="yes"
+                else
+                  cf_match="no"
+                fi
+                code=""
+                message=""
+                if [ "$status" != "200" ] && [ -f "$body" ]; then
+                  code=$(sed -n "s/^.*\"code\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*$/\1/p" "$body" 2>/dev/null | head -n 1 || true)
+                  message=$(sed -n "s/^.*\"message\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*$/\1/p" "$body" 2>/dev/null | head -n 1 || true)
+                  code=${code//[^0-9]/}
+                  code=${code:0:16}
+                  if [ -n "$message" ]; then
+                    message=$(sanitize_preflight_text "$message" 200)
+                  fi
+                fi
+                summary="[live] preflight ${label} error: status=${status} content-type=$(sanitize_preflight_text "${content_type:-unknown}" 200) cf-mitigated=$(sanitize_preflight_text "${cf_mitigated:-none}" 120) cloudflare_challenge=${cf_match} code=${code:-none} message=${message:-none}"
+                redact_line "$summary" >&2
+                if [ "$status" != "200" ] && [ -z "$code" ] && [ -z "$message" ] && [ -f "$body" ]; then
+                  raw=$(head -c 16384 "$body" 2>/dev/null | tr -d "\000" || true)
+                  snippet=$(sanitize_preflight_text "$raw" 300)
+                  if [ -n "$snippet" ]; then
+                    redact_line "[live] preflight ${label} body: ${snippet}" >&2
+                  fi
+                fi
+              }
+
               # Fast preflight before downloading the APK or booting the
               # engine. It separates an expired/invalidated cookie (HTTP 401)
-              # from Roblox blocking or rate-limiting this egress IP
-              # (403/429/Cloudflare challenge/settings non-200) and local
-              # network/DNS/TLS/proxy failures (HTTP 000), without printing
-              # the cookie or any authenticated identity JSON.
+              # from other non-200/Cloudflare failures (403/429/settings
+              # non-200) and local network/DNS/TLS/proxy failures (HTTP 000),
+              # without printing the cookie or any authenticated identity JSON.
               SETTINGS_STATUS=000
               SETTINGS_STATUS=$(curl -sS --max-time 15 -L --max-redirs 3 \
                 -A "Tonic/live-join-preflight (Linux)" \
@@ -290,7 +346,12 @@ jobs:
               fi
               if [ "$SETTINGS_STATUS" != "200" ] \
                 || cloudflare_challenge /tmp/preflight-settings.headers /tmp/preflight-settings.json; then
-                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${SETTINGS_STATUS})" >&2
+                log_preflight_error "settings" "$SETTINGS_STATUS" /tmp/preflight-settings.headers /tmp/preflight-settings.json
+                if cloudflare_challenge /tmp/preflight-settings.headers /tmp/preflight-settings.json; then
+                  echo "[live] preflight failure: Roblox returned a Cloudflare challenge during preflight settings (HTTP ${SETTINGS_STATUS})" >&2
+                else
+                  echo "[live] preflight failure: Roblox preflight settings request failed (HTTP ${SETTINGS_STATUS}); see sanitized preflight error above" >&2
+                fi
                 exit 1
               fi
 
@@ -320,23 +381,14 @@ jobs:
               fi
               if [ "$AUTH_STATUS" = "200" ]; then
                 if cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
-                  echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                  log_preflight_error "auth" "$AUTH_STATUS" /tmp/preflight-auth.headers /tmp/preflight-auth.json
+                  echo "[live] preflight failure: Roblox returned a Cloudflare challenge during preflight auth (HTTP 200)" >&2
                   exit 1
                 fi
                 echo "[live] preflight auth: HTTP 200 (cookie valid)"
                 rm -f /tmp/preflight-settings.json /tmp/preflight-settings.headers /tmp/preflight-auth.json /tmp/preflight-auth.headers
               elif [ "$AUTH_STATUS" = "401" ]; then
-                AUTH_ERROR_CODE=$(sed -n "s/^.*\"code\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
-                AUTH_ERROR_MESSAGE=$(sed -n "s/^.*\"message\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*$/\1/p" /tmp/preflight-auth.json 2>/dev/null | head -n 1 || true)
-                AUTH_ERROR_CODE=${AUTH_ERROR_CODE//[^0-9]/}
-                AUTH_ERROR_CODE=${AUTH_ERROR_CODE:0:16}
-                if [ -n "$AUTH_ERROR_MESSAGE" ]; then
-                  AUTH_ERROR_MESSAGE=$(printf "%s" "$AUTH_ERROR_MESSAGE" | tr "\r\n\t" "   " | cut -c1-200)
-                fi
-                if [ -n "$AUTH_ERROR_CODE" ] || [ -n "$AUTH_ERROR_MESSAGE" ]; then
-                  AUTH_ERROR_SUMMARY="[live] preflight auth error: code=${AUTH_ERROR_CODE:-unknown} message=${AUTH_ERROR_MESSAGE:-unknown}"
-                  redact_line "$AUTH_ERROR_SUMMARY" >&2
-                fi
+                log_preflight_error "auth" "$AUTH_STATUS" /tmp/preflight-auth.headers /tmp/preflight-auth.json
                 if [ "$HAS_WG_CONF" = "1" ]; then
                   echo "[live] preflight failure: ROBLOX_COOKIE expired/invalidated (HTTP 401 over WG_CONF)" >&2
                 else
@@ -344,7 +396,20 @@ jobs:
                 fi
                 exit 1
               else
-                echo "[live] preflight failure: Roblox blocked or rate-limited egress IP (HTTP ${AUTH_STATUS})" >&2
+                log_preflight_error "auth" "$AUTH_STATUS" /tmp/preflight-auth.headers /tmp/preflight-auth.json
+                if [ "$AUTH_STATUS" = "403" ]; then
+                  if grep -qiE "User is moderated|account lock|account[[:space:]]+(is[[:space:]]+)?(locked|disabled|banned)" /tmp/preflight-auth.json 2>/dev/null; then
+                    echo "[live] preflight failure: account is moderated or locked (HTTP 403); check the throwaway account status" >&2
+                  elif cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
+                    echo "[live] preflight failure: Roblox returned a Cloudflare challenge (HTTP 403); request may be challenged or rate-limited" >&2
+                  else
+                    echo "[live] preflight failure: Roblox returned HTTP 403; could be account moderation/lock, a Cloudflare challenge, or an unknown denial (see sanitized preflight error above)" >&2
+                  fi
+                elif cloudflare_challenge /tmp/preflight-auth.headers /tmp/preflight-auth.json; then
+                  echo "[live] preflight failure: Roblox returned a Cloudflare challenge during preflight auth (HTTP ${AUTH_STATUS})" >&2
+                else
+                  echo "[live] preflight failure: Roblox preflight auth request failed (HTTP ${AUTH_STATUS}); see sanitized preflight error above" >&2
+                fi
                 exit 1
               fi
 
@@ -437,7 +502,7 @@ jobs:
                     echo "[live] runtime failure diagnosis: ROBLOX_COOKIE rejected (HTTP 401 — cookie expired/invalidated OR rejected on bare Azure IP; set WG_CONF if valid locally)" >&2
                   fi
                 elif grep -Eq "\[roblox\] app bridge: OPEN_CAPTCHA_VIEW|exitGameWithError|HTTP (403|429)" /tmp/tonic-sanitized.log; then
-                  echo "[live] runtime failure diagnosis: Roblox blocked or rate-limited egress IP (HTTP 403/429, captcha, or exitGameWithError)" >&2
+                  echo "[live] runtime failure diagnosis: Roblox access denied or rate-limited (HTTP 403/429, captcha, or exitGameWithError); see sanitized runtime log" >&2
                 fi
               }
               dump_kick_log() {

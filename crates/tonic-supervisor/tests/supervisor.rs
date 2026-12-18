@@ -337,6 +337,7 @@ fn concurrent_instances_are_isolated_and_answer_independent_ipc() {
                 {
                     "name": "alpha",
                     "args": ["--report", root.join("alpha/env-report.json").to_string_lossy()],
+                    "cookie_env": "ROBLOX_COOKIE",
                     "proxy": alpha_proxy,
                     "restart": "never",
                     "backoff_ms": 20,
@@ -652,7 +653,6 @@ fn concurrent_instances_are_isolated_and_answer_independent_ipc() {
     for secret in [
         "secret-alpha",
         "secret-beta",
-        "secret-alpha",
         "cookie-super-secret",
         "wg-private-secret",
         "leaksecret",

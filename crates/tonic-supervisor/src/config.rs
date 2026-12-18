@@ -218,6 +218,35 @@ fn validate_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_cookie_env_name(var: &str) -> bool {
+    !var.is_empty()
+        && !var.contains('=')
+        && !var
+            .chars()
+            .any(|c| c == '\0' || c.is_whitespace() || c.is_control())
+}
+
+fn has_cookie_env_arg(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--cookie-env" || arg.starts_with("--cookie-env="))
+}
+
+fn root_permission_warning(root: &Path) -> Result<Option<String>, String> {
+    let mode = std::fs::metadata(root)
+        .map_err(|e| format!("could not inspect root {}: {e}", root.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        Ok(Some(format!(
+            "root {} has permissions {:04o} (group/other bits set); consider chmod 700",
+            root.display(),
+            mode & 0o777
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Validate a parsed manifest before any directory is created or process is
 /// spawned. Error messages name the instance/field but never echo proxy
 /// URLs, cookie values, or WG material.
@@ -267,9 +296,21 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             ));
         }
         if let Some(var) = &instance.cookie_env {
-            if var.is_empty() || var.contains('=') {
+            if !valid_cookie_env_name(var) {
                 return Err(format!(
-                    "instance {:?} cookie_env must be an environment variable name",
+                    "instance {:?} cookie_env must be a non-empty environment variable name without whitespace, NUL, or =",
+                    instance.name
+                ));
+            }
+            if has_cookie_env_arg(&manifest.worker.args) {
+                return Err(format!(
+                    "instance {:?} sets cookie_env but worker.args also passes --cookie-env",
+                    instance.name
+                ));
+            }
+            if has_cookie_env_arg(&instance.args) {
+                return Err(format!(
+                    "instance {:?} sets cookie_env but args also passes --cookie-env",
                     instance.name
                 ));
             }
@@ -325,15 +366,24 @@ pub fn resolve_root(
     } else {
         base.join(raw)
     };
-    if !joined.exists() {
+    let created = !joined.exists();
+    if created {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
             .create(&joined)
             .map_err(|e| format!("could not create root {}: {e}", joined.display()))?;
+        std::fs::set_permissions(&joined, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("could not restrict root {}: {e}", joined.display()))?;
     }
     if !joined.is_dir() {
         return Err(format!("root {} is not a directory", joined.display()));
+    }
+    if !created {
+        let warning = root_permission_warning(&joined)?;
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
+        }
     }
     std::fs::canonicalize(&joined)
         .map_err(|e| format!("could not canonicalize root {}: {e}", joined.display()))
@@ -454,6 +504,87 @@ mod tests {
         good.max_retries = Some(3);
         good.restart = RestartPolicy::OnFailure;
         validate_manifest(&manifest(vec![good])).unwrap();
+    }
+
+    #[test]
+    fn cookie_env_rejects_bad_names_and_conflicting_args() {
+        for bad in [
+            "",
+            "BAD=NAME",
+            "WITH SPACE",
+            "TAB\tNAME",
+            "NL\nNAME",
+            "NUL\0NAME",
+        ] {
+            let mut cfg = instance("a");
+            cfg.cookie_env = Some(bad.into());
+            let err = validate_manifest(&manifest(vec![cfg])).unwrap_err();
+            assert!(err.contains("cookie_env"), "{bad:?}: {err}");
+        }
+
+        for conflict in [
+            vec!["--cookie-env".to_string(), "ROBLOX_COOKIE".to_string()],
+            vec!["--cookie-env=ROBLOX_COOKIE".to_string()],
+        ] {
+            let mut cfg = instance("a");
+            cfg.cookie_env = Some("ROBLOX_COOKIE".into());
+            cfg.args = conflict.clone();
+            let err = validate_manifest(&manifest(vec![cfg])).unwrap_err();
+            assert!(err.contains("--cookie-env"), "{conflict:?}: {err}");
+
+            let mut cfg = instance("a");
+            cfg.cookie_env = Some("ROBLOX_COOKIE".into());
+            let mut m = manifest(vec![cfg]);
+            m.worker.args = conflict;
+            let err = validate_manifest(&m).unwrap_err();
+            assert!(err.contains("worker.args"), "{err}");
+        }
+
+        let mut cfg = instance("a");
+        cfg.cookie_env = Some("ROBLOX_COOKIE".into());
+        validate_manifest(&manifest(vec![cfg])).unwrap();
+
+        let mut cfg = instance("a");
+        cfg.args = vec!["--cookie-env".into(), "ROBLOX_COOKIE".into()];
+        validate_manifest(&manifest(vec![cfg])).unwrap();
+    }
+
+    #[test]
+    fn resolve_root_creates_private_new_root_and_warns_for_existing_loose_root() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let base_dir = base.join(format!("tc-sup-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let new_root = base_dir.join("new-root");
+        let mut m = manifest(vec![instance("alpha")]);
+        m.root = Some(new_root.clone());
+        let resolved = resolve_root(&m, &base_dir.join("manifest.json"), None).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&new_root).unwrap());
+        assert_eq!(
+            std::fs::metadata(&new_root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let existing = base_dir.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(root_permission_warning(&existing).unwrap().is_some());
+        let mut m = manifest(vec![instance("alpha")]);
+        m.root = Some(existing.clone());
+        resolve_root(&m, &base_dir.join("manifest.json"), None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing root must not be chmodded"
+        );
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(root_permission_warning(&existing).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     #[test]
