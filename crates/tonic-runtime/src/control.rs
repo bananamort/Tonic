@@ -475,10 +475,16 @@ mod tests {
     fn stale_socket_is_replaced_but_active_and_regular_paths_are_refused() {
         let dir = scratch("stale");
         let path = dir.join("control.sock");
-        drop(UnixListener::bind(&path).unwrap());
+        {
+            let stale = UnixListener::bind(&path).unwrap();
+            let _ = stale;
+        }
         assert!(path.exists());
         let server = ControlServer::start(&path, FakeBackend::new()).unwrap();
-        let err = ControlServer::start(&path, FakeBackend::new()).unwrap_err();
+        let err = match ControlServer::start(&path, FakeBackend::new()) {
+            Ok(_) => panic!("second server on active socket must fail"),
+            Err(err) => err,
+        };
         assert!(err.contains("already in use"), "{err}");
         assert!(matches!(
             request(&path, &ControlRequest::Status),
@@ -489,7 +495,10 @@ mod tests {
 
         let regular = dir.join("regular");
         std::fs::write(&regular, b"keep").unwrap();
-        let err = ControlServer::start(&regular, FakeBackend::new()).unwrap_err();
+        let err = match ControlServer::start(&regular, FakeBackend::new()) {
+            Ok(_) => panic!("server on a regular file must fail"),
+            Err(err) => err,
+        };
         assert!(err.contains("not a Unix socket"), "{err}");
         assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
@@ -511,7 +520,7 @@ mod tests {
             .unwrap()
             .expect("error response");
         assert!(
-            matches!(response, ControlResponse::Error { message } if message.contains("invalid JSON")),
+            matches!(&response, ControlResponse::Error { message } if message.contains("invalid JSON")),
             "{response:?}"
         );
 
@@ -526,7 +535,7 @@ mod tests {
             .unwrap()
             .expect("error response");
         assert!(
-            matches!(response, ControlResponse::Error { message } if message.contains("exceeds")),
+            matches!(&response, ControlResponse::Error { message } if message.contains("exceeds")),
             "{response:?}"
         );
 
