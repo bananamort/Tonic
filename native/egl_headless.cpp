@@ -50,6 +50,7 @@ constexpr uint32_t kGlUnsignedByte = 0x1401;
 constexpr uint32_t kGlPackAlignment = 0x0D05;
 constexpr uint32_t kGlFramebuffer = 0x8D40;
 constexpr uint32_t kGlFramebufferBinding = 0x8CA6;
+constexpr uint32_t kGlDrawFramebufferBinding = 0x8CA6;
 
 using PFN_eglGetPlatformDisplay = void* (*)(EGLenum, void*, const void*);
 using PFN_eglInitialize = EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*);
@@ -88,6 +89,13 @@ using PFN_glReadPixels = void (*)(int32_t, int32_t, int32_t, int32_t, uint32_t,
 using PFN_glGetError = uint32_t (*)();
 using PFN_glDrawArrays = void (*)(uint32_t, int32_t, int32_t);
 using PFN_glDrawElements = void (*)(uint32_t, int32_t, uint32_t, const void*);
+using PFN_glDrawArraysInstanced = void (*)(uint32_t, int32_t, int32_t, int32_t);
+using PFN_glDrawElementsInstanced =
+    void (*)(uint32_t, int32_t, uint32_t, const void*, int32_t);
+using PFN_glDrawRangeElements =
+    void (*)(uint32_t, uint32_t, uint32_t, int32_t, uint32_t, const void*);
+using PFN_glViewport = void (*)(int32_t, int32_t, int32_t, int32_t);
+using PFN_glScissor = void (*)(int32_t, int32_t, int32_t, int32_t);
 
 template <typename Fn>
 void* fn_to_void(Fn fn) {
@@ -151,6 +159,11 @@ struct HostApi {
     PFN_glGetError gl_get_error = nullptr;
     PFN_glDrawArrays gl_draw_arrays = nullptr;
     PFN_glDrawElements gl_draw_elements = nullptr;
+    PFN_glDrawArraysInstanced gl_draw_arrays_instanced = nullptr;
+    PFN_glDrawElementsInstanced gl_draw_elements_instanced = nullptr;
+    PFN_glDrawRangeElements gl_draw_range_elements = nullptr;
+    PFN_glViewport gl_viewport = nullptr;
+    PFN_glScissor gl_scissor = nullptr;
 };
 
 HostApi g_host;
@@ -273,6 +286,11 @@ void load_host() {
     require_gl("glGetError", g_host.gl_get_error);
     require_gl("glDrawArrays", g_host.gl_draw_arrays);
     require_gl("glDrawElements", g_host.gl_draw_elements);
+    require_gl("glDrawArraysInstanced", g_host.gl_draw_arrays_instanced);
+    require_gl("glDrawElementsInstanced", g_host.gl_draw_elements_instanced);
+    require_gl("glDrawRangeElements", g_host.gl_draw_range_elements);
+    require_gl("glViewport", g_host.gl_viewport);
+    require_gl("glScissor", g_host.gl_scissor);
 
     if (ok) {
         g_host.loaded = true;
@@ -367,6 +385,58 @@ bool should_skip_draw() {
     return skip;
 }
 
+int32_t scale_dimension(int32_t value, int32_t virtual_dim, int32_t target_dim) {
+    return static_cast<int32_t>(
+        (static_cast<int64_t>(value) * static_cast<int64_t>(target_dim)) /
+        static_cast<int64_t>(virtual_dim));
+}
+
+/// Scale a default-framebuffer `glViewport` / `glScissor` rect from the
+/// virtual viewport to the downscaled render target. Offscreen FBOs keep their
+/// own coordinate space and pass through untouched.
+bool scale_default_framebuffer_rect(int32_t& x, int32_t& y, int32_t& width,
+                                    int32_t& height) {
+    int virtual_width = 0;
+    int virtual_height = 0;
+    int target_width = 0;
+    int target_height = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        virtual_width = g_virtual_width;
+        virtual_height = g_virtual_height;
+        target_width = g_target_width;
+        target_height = g_target_height;
+    }
+    if (virtual_width <= 0 || virtual_height <= 0 || target_width <= 0 ||
+        target_height <= 0) {
+        return false;
+    }
+    if (target_width == virtual_width && target_height == virtual_height) {
+        return false;
+    }
+    if (g_host.gl_get_integer_v == nullptr) {
+        return false;
+    }
+    int32_t binding = -1;
+    g_host.gl_get_integer_v(kGlDrawFramebufferBinding, &binding);
+    if (binding != 0) {
+        return false;
+    }
+    const int32_t original_width = width;
+    const int32_t original_height = height;
+    x = scale_dimension(x, virtual_width, target_width);
+    y = scale_dimension(y, virtual_height, target_height);
+    width = scale_dimension(width, virtual_width, target_width);
+    height = scale_dimension(height, virtual_height, target_height);
+    if (original_width > 0 && width < 1) {
+        width = 1;
+    }
+    if (original_height > 0 && height < 1) {
+        height = 1;
+    }
+    return true;
+}
+
 EGLSurface register_surface(EGLSurface host_surface, int mode, int target_width,
                             int target_height, int virtual_width,
                             int virtual_height, bool window_mapped) {
@@ -401,6 +471,14 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
 void glDrawArrays(uint32_t mode, int32_t first, int32_t count);
 void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
                     const void* indices);
+void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
+                           int32_t instancecount);
+void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
+                             const void* indices, int32_t instancecount);
+void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
+                         int32_t count, uint32_t type, const void* indices);
+void glViewport(int32_t x, int32_t y, int32_t width, int32_t height);
+void glScissor(int32_t x, int32_t y, int32_t width, int32_t height);
 EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
                                     const void* attrib_list);
 EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor);
@@ -476,6 +554,11 @@ const ProcEntry kOurEglProcs[] = {
     {"eglReleaseThread", fn_to_void(&eglReleaseThread)},
     {"glDrawArrays", fn_to_void(&glDrawArrays)},
     {"glDrawElements", fn_to_void(&glDrawElements)},
+    {"glDrawArraysInstanced", fn_to_void(&glDrawArraysInstanced)},
+    {"glDrawElementsInstanced", fn_to_void(&glDrawElementsInstanced)},
+    {"glDrawRangeElements", fn_to_void(&glDrawRangeElements)},
+    {"glViewport", fn_to_void(&glViewport)},
+    {"glScissor", fn_to_void(&glScissor)},
 };
 
 }  // namespace
@@ -918,6 +1001,55 @@ void glDrawElements(uint32_t mode, int32_t count, uint32_t type,
         return;
     }
     g_host.gl_draw_elements(mode, count, type, indices);
+}
+
+void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
+                           int32_t instancecount) {
+    if (should_skip_draw()) {
+        return;
+    }
+    if (!ensure_host() || g_host.gl_draw_arrays_instanced == nullptr) {
+        return;
+    }
+    g_host.gl_draw_arrays_instanced(mode, first, count, instancecount);
+}
+
+void glDrawElementsInstanced(uint32_t mode, int32_t count, uint32_t type,
+                             const void* indices, int32_t instancecount) {
+    if (should_skip_draw()) {
+        return;
+    }
+    if (!ensure_host() || g_host.gl_draw_elements_instanced == nullptr) {
+        return;
+    }
+    g_host.gl_draw_elements_instanced(mode, count, type, indices, instancecount);
+}
+
+void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
+                         int32_t count, uint32_t type, const void* indices) {
+    if (should_skip_draw()) {
+        return;
+    }
+    if (!ensure_host() || g_host.gl_draw_range_elements == nullptr) {
+        return;
+    }
+    g_host.gl_draw_range_elements(mode, start, end, count, type, indices);
+}
+
+void glViewport(int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!ensure_host() || g_host.gl_viewport == nullptr) {
+        return;
+    }
+    scale_default_framebuffer_rect(x, y, width, height);
+    g_host.gl_viewport(x, y, width, height);
+}
+
+void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!ensure_host() || g_host.gl_scissor == nullptr) {
+        return;
+    }
+    scale_default_framebuffer_rect(x, y, width, height);
+    g_host.gl_scissor(x, y, width, height);
 }
 
 int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height,

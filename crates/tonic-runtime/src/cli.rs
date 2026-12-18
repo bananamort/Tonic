@@ -489,6 +489,13 @@ mod tests {
             panic!("expected engine");
         };
         assert_eq!(off.graphics.draw_skip, DrawSkip::Off);
+
+        let Command::Engine(max) =
+            parse_args(&args(&["--lib-dir", "lib", "--draw-skip", "2147483647"])).unwrap()
+        else {
+            panic!("expected engine");
+        };
+        assert_eq!(max.graphics.draw_skip, DrawSkip::EveryN(i32::MAX as u32));
     }
 
     #[test]
@@ -519,7 +526,11 @@ mod tests {
             vec!["--lib-dir", "lib", "--skip-draws", "every-0"],
             vec!["--lib-dir", "lib", "--skip-draws", "some"],
             vec!["--lib-dir", "lib", "--draw-skip", "0"],
+            vec!["--lib-dir", "lib", "--draw-skip", "3000000000"],
+            vec!["--lib-dir", "lib", "--draw-skip", "2147483648"],
             vec!["--lib-dir", "lib", "--draw-skip", "many"],
+            vec!["--lib-dir", "lib", "--skip-draws", "every-3000000000"],
+            vec!["--lib-dir", "lib", "--skip-draws", "every-2147483648"],
             vec![
                 "--lib-dir",
                 "lib",

@@ -93,6 +93,11 @@ pub enum DrawSkip {
 }
 
 impl DrawSkip {
+    /// Largest accepted draw-skip count. The native configure boundary takes
+    /// an `int`, so values above `i32::MAX` must be refused before they can
+    /// wrap negative.
+    pub const MAX_DRAW_SKIP: u32 = i32::MAX as u32;
+
     /// Parse `--skip-draws <off|all|every-n>`.
     pub fn parse_skip_draws(text: &str) -> Option<Self> {
         let lowered = text.trim().to_ascii_lowercase();
@@ -104,20 +109,22 @@ impl DrawSkip {
                 match count {
                     0 => None,
                     1 => Some(Self::Off),
-                    n => Some(Self::EveryN(n)),
+                    n if n <= Self::MAX_DRAW_SKIP => Some(Self::EveryN(n)),
+                    _ => None,
                 }
             }
         }
     }
 
-    /// Parse `--draw-skip <N>`, where `1` is off (the default) and `N >= 2`
-    /// keeps one draw call in every `N`.
+    /// Parse `--draw-skip <N>`, where `1` is off (the default) and
+    /// `2..=i32::MAX` keeps one draw call in every `N`.
     pub fn parse_draw_skip(text: &str) -> Option<Self> {
         let count: u32 = text.trim().parse().ok()?;
         match count {
             0 => None,
             1 => Some(Self::Off),
-            n => Some(Self::EveryN(n)),
+            n if n <= Self::MAX_DRAW_SKIP => Some(Self::EveryN(n)),
+            _ => None,
         }
     }
 
@@ -133,7 +140,7 @@ impl DrawSkip {
         match self {
             Self::Off => (DRAW_SKIP_OFF, 1),
             Self::All => (DRAW_SKIP_ALL, 1),
-            Self::EveryN(count) => (DRAW_SKIP_EVERY_N, count as i32),
+            Self::EveryN(count) => (DRAW_SKIP_EVERY_N, i32::try_from(count).unwrap_or(i32::MAX)),
         }
     }
 }
@@ -441,6 +448,38 @@ mod tests {
         assert_eq!(DrawSkip::Off.native(), (DRAW_SKIP_OFF, 1));
         assert_eq!(DrawSkip::All.native(), (DRAW_SKIP_ALL, 1));
         assert_eq!(DrawSkip::EveryN(3).native(), (DRAW_SKIP_EVERY_N, 3));
+    }
+
+    #[test]
+    fn draw_skip_counts_are_bounded_to_the_native_int_range() {
+        let max = DrawSkip::MAX_DRAW_SKIP;
+        assert_eq!(max, i32::MAX as u32);
+        assert_eq!(
+            DrawSkip::parse_draw_skip(&max.to_string()),
+            Some(DrawSkip::EveryN(i32::MAX as u32))
+        );
+        assert_eq!(
+            DrawSkip::parse_skip_draws(&format!("every-{max}")),
+            Some(DrawSkip::EveryN(i32::MAX as u32))
+        );
+        assert_eq!(
+            DrawSkip::EveryN(max).native(),
+            (DRAW_SKIP_EVERY_N, i32::MAX)
+        );
+
+        let overflow = (i32::MAX as u32) + 1;
+        assert_eq!(DrawSkip::parse_draw_skip(&overflow.to_string()), None);
+        assert_eq!(DrawSkip::parse_draw_skip("3000000000"), None);
+        assert_eq!(
+            DrawSkip::parse_skip_draws(&format!("every-{overflow}")),
+            None
+        );
+        assert_eq!(DrawSkip::parse_skip_draws("every-3000000000"), None);
+        // Defensively saturated if constructed directly outside the parser.
+        assert_eq!(
+            DrawSkip::EveryN(u32::MAX).native(),
+            (DRAW_SKIP_EVERY_N, i32::MAX)
+        );
     }
 
     #[test]

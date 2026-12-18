@@ -174,8 +174,15 @@ int main() {
         }
         return false;
     };
-    for (const char* name : {"eglGetDisplay", "eglSwapBuffers", "glDrawArrays",
-                             "glDrawElements"}) {
+    for (const char* name : {"eglGetDisplay",
+                             "eglSwapBuffers",
+                             "glDrawArrays",
+                             "glDrawElements",
+                             "glDrawArraysInstanced",
+                             "glDrawElementsInstanced",
+                             "glDrawRangeElements",
+                             "glViewport",
+                             "glScissor"}) {
         assert(has_egl_symbol(name));
     }
     assert(tonic_headless_egl_configure(

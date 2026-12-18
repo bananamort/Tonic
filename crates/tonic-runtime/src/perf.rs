@@ -10,6 +10,7 @@
 //! `/proc` parsers are pure so fixtures cover the tricky fields without needing
 //! a real process.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -132,6 +133,13 @@ fn format_metrics(prefix: &str, elapsed: Duration, vcpu: f64, status: ProcStatus
     )
 }
 
+fn print_metrics(line: &str) {
+    println!("{line}");
+    // Docker and supervisors often pipe stdout; flush so periodic interval
+    // lines are visible immediately instead of waiting for a full buffer.
+    let _ = std::io::stdout().flush();
+}
+
 pub struct Metrics {
     start: Instant,
     start_ticks: Option<u64>,
@@ -189,15 +197,12 @@ fn periodic(interval: Duration, start: Instant, ticks_per_sec: u64, stop: Arc<At
             ticks_per_sec,
         );
         let status = read_status();
-        println!(
-            "{}",
-            format_metrics(
-                "interval",
-                now.saturating_duration_since(start),
-                vcpu,
-                status
-            )
-        );
+        print_metrics(&format_metrics(
+            "interval",
+            now.saturating_duration_since(start),
+            vcpu,
+            status,
+        ));
         last_instant = now;
         last_ticks = now_ticks;
     }
@@ -214,10 +219,7 @@ impl Metrics {
             _ => 0,
         };
         let vcpu = vcpu_percent(delta, elapsed, self.ticks_per_sec);
-        println!(
-            "{}",
-            format_metrics("summary", elapsed, vcpu, read_status())
-        );
+        print_metrics(&format_metrics("summary", elapsed, vcpu, read_status()));
     }
 }
 

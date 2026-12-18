@@ -1063,9 +1063,17 @@ mod tests {
         assert_eq!(gles.source, Source::Host);
         assert!(!gles.address.is_null());
 
-        // Draw skipping wraps these two host GLES entry points in the Tonic
-        // EGL shim; everything else still resolves to host Mesa.
-        for symbol in ["glDrawArrays", "glDrawElements"] {
+        // Draw-skip and downscaled default-framebuffer viewport/scissor
+        // wrappers resolve to the Tonic EGL shim; the rest of GLES is host.
+        for symbol in [
+            "glDrawArrays",
+            "glDrawElements",
+            "glDrawArraysInstanced",
+            "glDrawElementsInstanced",
+            "glDrawRangeElements",
+            "glViewport",
+            "glScissor",
+        ] {
             let entry = find_entry(&table, "libGLESv2.so", symbol)
                 .unwrap_or_else(|| panic!("{symbol} missing from libGLESv2.so"));
             assert_eq!(entry.source, Source::Tonic, "{symbol}");
