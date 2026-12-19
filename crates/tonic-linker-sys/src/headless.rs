@@ -234,7 +234,7 @@ pub struct HeadlessEglStats {
     pub draws_skipped: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessFrame {
     pub width: i32,
     pub height: i32,
