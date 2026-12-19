@@ -230,6 +230,7 @@ fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlRe
 pub struct ControlServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -252,9 +253,11 @@ impl ControlServer {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
+        let serve_active = Arc::clone(&active);
         let thread = std::thread::Builder::new()
             .name("tonic-control".into())
-            .spawn(move || serve(listener, backend, thread_stop))
+            .spawn(move || serve(listener, backend, thread_stop, serve_active))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&path);
                 format!("could not start control thread: {e}")
@@ -262,6 +265,7 @@ impl ControlServer {
         Ok(Self {
             path,
             stop,
+            active,
             thread: Some(thread),
         })
     }
@@ -274,6 +278,10 @@ impl ControlServer {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        let deadline = Instant::now() + CONNECTION_DEADLINE + Duration::from_millis(100);
+        while self.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_file(&self.path);
     }
@@ -319,8 +327,12 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-fn serve(listener: UnixListener, backend: Arc<dyn ControlBackend>, stop: Arc<AtomicBool>) {
-    let active = Arc::new(AtomicUsize::new(0));
+fn serve(
+    listener: UnixListener,
+    backend: Arc<dyn ControlBackend>,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {

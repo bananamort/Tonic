@@ -74,14 +74,14 @@ impl InstanceState {
 
 struct RunningChild {
     child: Child,
-    pid: u32,
+    pid: Arc<Mutex<Option<u32>>>,
 }
 
 #[derive(Clone)]
 struct StopTarget {
     name: String,
     socket: PathBuf,
-    pid: Option<u32>,
+    pid: Arc<Mutex<Option<u32>>>,
     log: Arc<Mutex<File>>,
     redactor: Redactor,
 }
@@ -392,14 +392,31 @@ impl Supervisor {
     where
         F: FnOnce() -> AdminResponse + Send + 'static,
     {
+        let thread_stream = match stream.try_clone() {
+            Ok(clone) => clone,
+            Err(e) => {
+                let response = AdminResponse::Error {
+                    message: format!("could not dispatch admin IPC request: {e}"),
+                };
+                let _ = write_frame(&mut stream, &response);
+                return;
+            }
+        };
         let handle = std::thread::Builder::new()
             .name("tonic-admin-ipc".into())
             .spawn(move || {
                 let response = task();
-                let _ = write_frame(&mut stream, &response);
+                let mut writer = thread_stream;
+                let _ = write_frame(&mut writer, &response);
             });
-        if let Ok(handle) = handle {
-            self.helper_threads.push(handle);
+        match handle {
+            Ok(handle) => self.helper_threads.push(handle),
+            Err(e) => {
+                let response = AdminResponse::Error {
+                    message: format!("could not dispatch admin IPC request: {e}"),
+                };
+                let _ = write_frame(&mut stream, &response);
+            }
         }
     }
 
@@ -414,7 +431,12 @@ impl Supervisor {
         InstanceSummary {
             name: inst.config.name.clone(),
             state: inst.state.label().to_string(),
-            pid: inst.child.as_ref().map(|child| child.pid),
+            pid: inst.child.as_ref().and_then(|child| {
+                *child
+                    .pid
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            }),
             restarts: inst.restarts,
             restart_policy: inst.config.restart,
             max_retries: inst.config.max_retries,
@@ -494,7 +516,10 @@ impl Supervisor {
                 }
                 {
                     let inst = &mut self.instances[idx];
-                    inst.child = Some(RunningChild { child, pid });
+                    inst.child = Some(RunningChild {
+                        child,
+                        pid: Arc::new(Mutex::new(Some(pid))),
+                    });
                     inst.state = InstanceState::Running;
                     inst.next_start = None;
                     inst.shutdown_deadline = None;
@@ -523,23 +548,28 @@ impl Supervisor {
         let mut exited = Vec::new();
         let mut wait_errors = Vec::new();
         for (idx, inst) in self.instances.iter_mut().enumerate() {
-            let Some(running) = inst.child.as_mut() else {
-                continue;
-            };
-            match running.child.try_wait() {
-                Ok(Some(status)) => {
-                    let pid = running.pid;
-                    let code = status.code();
-                    let signal = status.signal();
-                    inst.child = None;
-                    inst.shutdown_deadline = None;
-                    inst.kill_sent = false;
-                    inst.last_exit_code = code;
-                    inst.last_exit_signal = signal;
-                    exited.push((idx, pid, code, signal));
+            let mut reaped = None;
+            if let Some(running) = inst.child.as_mut() {
+                let pid_slot = Arc::clone(&running.pid);
+                let mut pid_guard = pid_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match running.child.try_wait() {
+                    Ok(Some(status)) => {
+                        let pid = pid_guard.take().unwrap_or_default();
+                        reaped = Some((pid, status.code(), status.signal()));
+                    }
+                    Ok(None) => {}
+                    Err(e) => wait_errors.push((idx, e.to_string())),
                 }
-                Ok(None) => {}
-                Err(e) => wait_errors.push((idx, e.to_string())),
+            }
+            if let Some((pid, code, signal)) = reaped {
+                inst.child = None;
+                inst.shutdown_deadline = None;
+                inst.kill_sent = false;
+                inst.last_exit_code = code;
+                inst.last_exit_signal = signal;
+                exited.push((idx, pid, code, signal));
             }
         }
         for (idx, message) in wait_errors {
@@ -706,16 +736,24 @@ impl Supervisor {
         match handle {
             Ok(handle) => self.helper_threads.push(handle),
             Err(e) => {
-                append_log(
-                    &fallback.log,
-                    &fallback.redactor,
-                    &format!(
-                        "[supervisor] instance={} could not start stop thread ({e}); sending SIGTERM",
-                        fallback.name
-                    ),
-                );
-                if let Some(pid) = fallback.pid {
-                    signal_group(pid, Signal::SIGTERM);
+                if signal_shared_pid(&fallback.pid, Signal::SIGTERM) {
+                    append_log(
+                        &fallback.log,
+                        &fallback.redactor,
+                        &format!(
+                            "[supervisor] instance={} could not start stop thread ({e}); sent SIGTERM",
+                            fallback.name
+                        ),
+                    );
+                } else {
+                    append_log(
+                        &fallback.log,
+                        &fallback.redactor,
+                        &format!(
+                            "[supervisor] instance={} could not start stop thread ({e}); worker already exited; skipping SIGTERM",
+                            fallback.name
+                        ),
+                    );
                 }
             }
         }
@@ -727,7 +765,10 @@ impl Supervisor {
     /// SIGTERM fallback.
     fn prepare_instance_stop(&mut self, idx: usize) -> Option<StopTarget> {
         let name = self.instances[idx].config.name.clone();
-        let has_child = self.instances[idx].child.is_some();
+        let pid_slot = self.instances[idx]
+            .child
+            .as_ref()
+            .map(|child| Arc::clone(&child.pid));
         let already_deadline = self.instances[idx].shutdown_deadline.is_some();
         let socket = self.instances[idx].paths.control_socket.clone();
         let log = Arc::clone(&self.instances[idx].log);
@@ -736,13 +777,13 @@ impl Supervisor {
             let inst = &mut self.instances[idx];
             inst.desired_running = false;
             inst.next_start = None;
-            if !has_child {
+            if pid_slot.is_none() {
                 inst.state = InstanceState::Stopped;
                 inst.shutdown_deadline = None;
                 inst.kill_sent = false;
             }
         }
-        if !has_child {
+        let Some(pid) = pid_slot else {
             append_log(
                 &log,
                 &redactor,
@@ -750,11 +791,10 @@ impl Supervisor {
             );
             self.write_state(idx);
             return None;
-        }
+        };
         if already_deadline {
             return None;
         }
-        let pid = self.instances[idx].child.as_ref().map(|c| c.pid);
         self.instances[idx].shutdown_deadline = Some(Instant::now() + self.options.stop_timeout);
         Some(StopTarget {
             name,
@@ -780,22 +820,29 @@ impl Supervisor {
             if now >= deadline && !inst.kill_sent {
                 inst.kill_sent = true;
                 if let Some(child) = &inst.child {
-                    kill_now.push((idx, child.pid));
+                    kill_now.push((idx, Arc::clone(&child.pid)));
                 }
             }
         }
-        for (idx, pid) in kill_now {
-            signal_group(pid, Signal::SIGKILL);
-            let log = Arc::clone(&self.instances[idx].log);
-            let redactor = self.redactor.clone();
-            append_log(
-                &log,
-                &redactor,
-                &format!(
-                    "[supervisor] instance={} stop timeout elapsed; sent SIGKILL",
-                    self.instances[idx].config.name
-                ),
-            );
+        for (idx, pid_slot) in kill_now {
+            let guard = pid_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = *guard;
+            if let Some(pid) = current {
+                signal_group(pid, Signal::SIGKILL);
+                drop(guard);
+                let log = Arc::clone(&self.instances[idx].log);
+                let redactor = self.redactor.clone();
+                append_log(
+                    &log,
+                    &redactor,
+                    &format!(
+                        "[supervisor] instance={} stop timeout elapsed; sent SIGKILL",
+                        self.instances[idx].config.name
+                    ),
+                );
+            }
         }
     }
 }
@@ -844,6 +891,17 @@ fn append_log(log: &Arc<Mutex<File>>, redactor: &Redactor, line: &str) {
     write_log_line(log, &redactor.redact(line));
 }
 
+fn signal_shared_pid(pid: &Arc<Mutex<Option<u32>>>, signal: Signal) -> bool {
+    let guard = pid.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = *guard;
+    if let Some(pid) = current {
+        signal_group(pid, signal);
+        true
+    } else {
+        false
+    }
+}
+
 fn finish_instance_stop(target: &StopTarget, ipc_timeout: Duration) -> Option<ControlResponse> {
     match send_control_timeout(&target.socket, &ControlRequest::Shutdown, ipc_timeout) {
         Ok(response @ ControlResponse::Ok { .. }) => {
@@ -858,31 +916,47 @@ fn finish_instance_stop(target: &StopTarget, ipc_timeout: Duration) -> Option<Co
             Some(response)
         }
         Ok(response) => {
-            if let Some(pid) = target.pid {
-                signal_group(pid, Signal::SIGTERM);
+            if signal_shared_pid(&target.pid, Signal::SIGTERM) {
+                append_log(
+                    &target.log,
+                    &target.redactor,
+                    &format!(
+                        "[supervisor] instance={} worker rejected shutdown; sent SIGTERM",
+                        target.name
+                    ),
+                );
+            } else {
+                append_log(
+                    &target.log,
+                    &target.redactor,
+                    &format!(
+                        "[supervisor] instance={} worker rejected shutdown; worker already exited; skipping SIGTERM",
+                        target.name
+                    ),
+                );
             }
-            append_log(
-                &target.log,
-                &target.redactor,
-                &format!(
-                    "[supervisor] instance={} worker rejected shutdown; sent SIGTERM",
-                    target.name
-                ),
-            );
             Some(response)
         }
         Err(e) => {
-            if let Some(pid) = target.pid {
-                signal_group(pid, Signal::SIGTERM);
+            if signal_shared_pid(&target.pid, Signal::SIGTERM) {
+                append_log(
+                    &target.log,
+                    &target.redactor,
+                    &format!(
+                        "[supervisor] instance={} control socket unavailable ({e}); sent SIGTERM",
+                        target.name
+                    ),
+                );
+            } else {
+                append_log(
+                    &target.log,
+                    &target.redactor,
+                    &format!(
+                        "[supervisor] instance={} control socket unavailable ({e}); worker already exited; skipping SIGTERM",
+                        target.name
+                    ),
+                );
             }
-            append_log(
-                &target.log,
-                &target.redactor,
-                &format!(
-                    "[supervisor] instance={} control socket unavailable ({e}); sent SIGTERM",
-                    target.name
-                ),
-            );
             None
         }
     }
@@ -1143,6 +1217,36 @@ mod tests {
         assert!(text.contains("invalid"), "{text}");
         assert!(text.contains("secret=[REDACTED] after"), "{text}");
         assert!(!text.contains("cookie-secret"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_instance_stop_skips_sigterm_when_shared_pid_is_none() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("tc-sup-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("worker.log");
+        let log = open_log(&log_path).unwrap();
+        let target = StopTarget {
+            name: "alpha".into(),
+            socket: dir.join("missing.sock"),
+            pid: Arc::new(Mutex::new(None)),
+            log,
+            redactor: Redactor::new(),
+        };
+        let response = finish_instance_stop(&target, Duration::from_millis(50));
+        assert!(response.is_none());
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            text.contains("worker already exited; skipping SIGTERM"),
+            "{text}"
+        );
+        assert!(!text.contains("sent SIGTERM"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

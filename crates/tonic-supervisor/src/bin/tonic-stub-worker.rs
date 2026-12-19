@@ -117,10 +117,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 i += 1;
             }
             "--cookie-env" => {
-                let _ = take(&mut i, "--cookie-env")?;
+                let var = take(&mut i, "--cookie-env")?;
+                if var.is_empty() {
+                    return Err("--cookie-env needs a non-empty variable name".into());
+                }
                 i += 1;
             }
             arg if arg.starts_with("--cookie-env=") => {
+                if arg == "--cookie-env=" {
+                    return Err("--cookie-env needs a non-empty variable name".into());
+                }
                 i += 1;
             }
             "--no-control" => {
@@ -186,6 +192,7 @@ impl ControlStatusFields {
 struct ServerGuard {
     path: PathBuf,
     shared: Arc<Shared>,
+    active: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -196,13 +203,16 @@ impl ServerGuard {
             .set_nonblocking(true)
             .map_err(|e| format!("set nonblocking: {e}"))?;
         let thread_shared = Arc::clone(&shared);
+        let active = Arc::new(AtomicUsize::new(0));
+        let serve_active = Arc::clone(&active);
         let thread = std::thread::Builder::new()
             .name("stub-control".into())
-            .spawn(move || serve(listener, thread_shared))
+            .spawn(move || serve(listener, thread_shared, serve_active))
             .map_err(|e| format!("start control thread: {e}"))?;
         Ok(Self {
             path,
             shared,
+            active,
             thread: Some(thread),
         })
     }
@@ -213,6 +223,10 @@ impl Drop for ServerGuard {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        let deadline = Instant::now() + CONNECTION_DEADLINE + Duration::from_millis(100);
+        while self.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_file(&self.path);
     }
@@ -247,8 +261,7 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-fn serve(listener: UnixListener, shared: Arc<Shared>) {
-    let active = Arc::new(AtomicUsize::new(0));
+fn serve(listener: UnixListener, shared: Arc<Shared>, active: Arc<AtomicUsize>) {
     while !shared.stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -572,6 +585,25 @@ fn run() -> Result<i32, String> {
     }
     drop(server);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_env_rejects_empty_values() {
+        let empty_separate = ["--cookie-env".to_string(), String::new()];
+        let err = parse_args(&empty_separate).unwrap_err();
+        assert!(err.contains("non-empty variable name"), "{err}");
+        let empty_equals = ["--cookie-env=".to_string()];
+        let err = parse_args(&empty_equals).unwrap_err();
+        assert!(err.contains("non-empty variable name"), "{err}");
+        let good_separate = ["--cookie-env".to_string(), "ROBLOX_COOKIE".to_string()];
+        assert!(parse_args(&good_separate).is_ok());
+        let good_equals = ["--cookie-env=ROBLOX_COOKIE".to_string()];
+        assert!(parse_args(&good_equals).is_ok());
+    }
 }
 
 fn main() {
