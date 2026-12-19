@@ -284,10 +284,15 @@ int main() {
     GlApi gl;
     load_gl(gl);
     STAGE("gl loaded");
+    STAGE("viewport");
     gl.viewport(0, 0, 320, 240);
+    STAGE("clear_color");
     gl.clear_color(0x24 / 255.0f, 0x68 / 255.0f, 0xAC / 255.0f, 1.0f);
+    STAGE("clear");
     gl.clear(kGlColorBufferBit);
+    STAGE("finish");
     gl.finish();
+    STAGE("get_error");
     assert(gl.get_error() == 0);
     STAGE("cleared");
     assert(eglSwapBuffers(display, surface) != 0);
