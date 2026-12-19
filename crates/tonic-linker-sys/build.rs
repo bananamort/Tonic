@@ -92,6 +92,26 @@ fn main() {
         // Slot 5 (TP+40) must stay free for bionic's stack canary, so link
         // libstdc++ statically here; its TLS variables then live inside the
         // main executable's aligned TLS block instead of occupying TP+40.
+        let mut archive_dir = None;
+        for compiler in ["g++", "c++", "clang++"] {
+            let Ok(output) = std::process::Command::new(compiler)
+                .arg("-print-file-name=libstdc++.a")
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if path.is_absolute() && path.is_file() {
+                archive_dir = path.parent().map(PathBuf::from);
+                break;
+            }
+        }
+        let archive_dir =
+            archive_dir.expect("aarch64 Linux needs static libstdc++.a (install g++)");
+        println!("cargo:rustc-link-search=native={}", archive_dir.display());
         println!("cargo:rustc-link-lib=static=stdc++");
         println!("cargo:rustc-link-lib=dylib=gcc_s");
         println!("cargo:rustc-link-lib=dylib=m");
