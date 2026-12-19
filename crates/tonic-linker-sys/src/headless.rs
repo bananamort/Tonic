@@ -10,6 +10,29 @@ pub const GRAPHICS_MODE_CPU_RENDER: i32 = 1;
 pub const DRAW_SKIP_OFF: i32 = 0;
 pub const DRAW_SKIP_ALL: i32 = 1;
 pub const DRAW_SKIP_EVERY_N: i32 = 2;
+
+pub const WINDOW_BACKEND_NONE: i32 = 0;
+pub const WINDOW_BACKEND_X11: i32 = 1;
+pub const WINDOW_BACKEND_WAYLAND: i32 = 2;
+
+pub const WINDOW_EVENT_MOTION: i32 = 1;
+pub const WINDOW_EVENT_BUTTON: i32 = 2;
+pub const WINDOW_EVENT_SCROLL: i32 = 3;
+pub const WINDOW_EVENT_KEY: i32 = 4;
+pub const WINDOW_EVENT_TOUCH: i32 = 5;
+pub const WINDOW_EVENT_RESIZE: i32 = 6;
+pub const WINDOW_EVENT_CLOSE: i32 = 7;
+pub const WINDOW_EVENT_REDRAW: i32 = 8;
+
+pub const TOUCH_DOWN: i32 = 0;
+pub const TOUCH_UP: i32 = 1;
+pub const TOUCH_MOTION: i32 = 2;
+pub const TOUCH_CANCEL: i32 = 3;
+
+pub const MOD_SHIFT: u32 = 0x1;
+pub const MOD_CTRL: u32 = 0x2;
+pub const MOD_ALT: u32 = 0x4;
+pub const MOD_CAPS: u32 = 0x8;
 pub const MINIMAL_TARGET_SIZE: i32 = 64;
 pub const MAX_DIMENSION: i32 = 16384;
 pub const MIN_FPS: i32 = 1;
@@ -66,6 +89,27 @@ extern "C" {
         out_len: usize,
         out_width: *mut i32,
         out_height: *mut i32,
+    ) -> i32;
+    fn tonic_headless_egl_frame_dimensions(out_width: *mut i32, out_height: *mut i32) -> i32;
+    fn tonic_headless_egl_set_frame_callback(
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
+        user: *mut c_void,
+    );
+    fn tonic_headless_egl_window_backend() -> i32;
+    fn tonic_headless_egl_window_width() -> i32;
+    fn tonic_headless_egl_window_height() -> i32;
+    fn tonic_headless_egl_window_x11_id() -> std::ffi::c_ulong;
+    fn tonic_headless_egl_poll_window_event(out: *mut TonicWindowEvent) -> i32;
+    fn tonic_headless_egl_apply_runtime_config(
+        mode: i32,
+        virtual_width: i32,
+        virtual_height: i32,
+        target_width: i32,
+        target_height: i32,
+        skip_swaps: i32,
+        draw_skip_mode: i32,
+        draw_skip_n: i32,
+        target_fps: i32,
     ) -> i32;
     fn tonic_headless_egl_last_error() -> *const c_char;
 
@@ -195,6 +239,168 @@ pub struct HeadlessFrame {
     pub width: i32,
     pub height: i32,
     pub rgba: Vec<u8>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TonicWindowEvent {
+    pub event_type: i32,
+    pub action: i32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub button: i32,
+    pub touch_id: i32,
+    pub evdev: i32,
+    pub unicode: i32,
+    pub modifiers: u32,
+    pub keysym: u64,
+    pub scroll_h: f32,
+    pub scroll_v: f32,
+}
+
+pub fn apply_runtime_config(config: HeadlessConfig) -> Result<(), String> {
+    // SAFETY: all arguments are plain integers; the native side validates them
+    // and only mutates process-global adapter policy.
+    let rc = unsafe {
+        tonic_headless_egl_apply_runtime_config(
+            config.mode.as_i32(),
+            config.virtual_width,
+            config.virtual_height,
+            config.target_width,
+            config.target_height,
+            if config.skip_swaps { 1 } else { 0 },
+            config.draw_skip_mode,
+            config.draw_skip_n,
+            i32::from(config.target_fps),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "runtime graphics mode switch failed ({rc}): {}",
+            last_error()
+        ))
+    }
+}
+
+pub fn frame_dimensions() -> Result<(i32, i32), String> {
+    let mut width = 0;
+    let mut height = 0;
+    // SAFETY: out pointers are stack locals; the shim validates thread-local
+    // current context state and writes only on success.
+    let rc = unsafe { tonic_headless_egl_frame_dimensions(&mut width, &mut height) };
+    if rc == 0 && width > 0 && height > 0 {
+        Ok((width, height))
+    } else {
+        Err(format!(
+            "no CPU-rendered frame is currently bound ({rc}): {}",
+            last_error()
+        ))
+    }
+}
+
+/// Read the current CPU-rendered frame as bottom-up RGBA8 on the render thread.
+pub fn read_current_frame_rgba() -> Result<HeadlessFrame, String> {
+    let (width, height) = frame_dimensions()?;
+    let width_usize = usize::try_from(width).map_err(|_| "invalid frame width".to_string())?;
+    let height_usize = usize::try_from(height).map_err(|_| "invalid frame height".to_string())?;
+    let len = width_usize
+        .checked_mul(height_usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "invalid frame dimensions".to_string())?;
+    let mut rgba = vec![0u8; len];
+    let mut out_width = 0;
+    let mut out_height = 0;
+    // SAFETY: `rgba` is live for `rgba.len()` bytes and the render thread has
+    // the current EGL context bound.
+    let rc = unsafe {
+        tonic_headless_egl_read_frame_rgba(
+            rgba.as_mut_ptr(),
+            rgba.len(),
+            &mut out_width,
+            &mut out_height,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("read_frame_rgba failed ({rc}): {}", last_error()));
+    }
+    if out_width != width || out_height != height {
+        return Err(format!(
+            "read_frame_rgba size mismatch: got {out_width}x{out_height}, expected {width}x{height}"
+        ));
+    }
+    Ok(HeadlessFrame {
+        width,
+        height,
+        rgba,
+    })
+}
+
+pub fn set_frame_callback(callback: Option<unsafe extern "C" fn(*mut c_void)>) {
+    // SAFETY: the callback is a plain C function pointer stored process-wide;
+    // no user pointer is passed from this wrapper.
+    unsafe { tonic_headless_egl_set_frame_callback(callback, ptr::null_mut()) };
+}
+
+pub fn window_backend() -> i32 {
+    // SAFETY: pure getter over process-global window state.
+    unsafe { tonic_headless_egl_window_backend() }
+}
+
+pub fn window_dimensions() -> (i32, i32) {
+    // SAFETY: pure getters over process-global window state.
+    unsafe {
+        (
+            tonic_headless_egl_window_width(),
+            tonic_headless_egl_window_height(),
+        )
+    }
+}
+
+pub fn window_x11_id() -> u64 {
+    // SAFETY: pure getter over process-global window state.
+    unsafe { tonic_headless_egl_window_x11_id() as u64 }
+}
+
+pub fn poll_window_event() -> Option<TonicWindowEvent> {
+    let mut event = TonicWindowEvent::default();
+    // SAFETY: `event` is a live repr(C) struct matching the native ABI; the
+    // shim only fills it when returning 1.
+    let popped = unsafe { tonic_headless_egl_poll_window_event(&mut event) };
+    (popped > 0).then_some(event)
+}
+
+/// Current process-wide graphics mode policy.
+pub fn current_mode() -> HeadlessMode {
+    // SAFETY: pure getter over adapter state.
+    let value = unsafe { tonic_headless_egl_mode() };
+    HeadlessMode::from_i32(value).unwrap_or(HeadlessMode::Minimal)
+}
+
+/// Current effective render target dimensions after surface clamping.
+pub fn current_target_dimensions() -> (i32, i32) {
+    // SAFETY: pure getters over adapter state.
+    unsafe {
+        (
+            tonic_headless_egl_target_width(),
+            tonic_headless_egl_target_height(),
+        )
+    }
+}
+
+/// Current `(swap_requests, swaps_performed, swaps_skipped)` counters.
+pub fn current_swap_counts() -> (u64, u64, u64) {
+    // SAFETY: pure getters over adapter state.
+    unsafe {
+        (
+            tonic_headless_egl_swap_requests(),
+            tonic_headless_egl_swaps_performed(),
+            tonic_headless_egl_swaps_skipped(),
+        )
+    }
 }
 
 pub fn configure(config: HeadlessConfig) -> Result<(), String> {
@@ -339,8 +545,6 @@ pub struct HeadlessEgl {
     mode: HeadlessMode,
     virtual_width: i32,
     virtual_height: i32,
-    target_width: i32,
-    target_height: i32,
 }
 
 impl HeadlessEgl {
@@ -357,11 +561,20 @@ impl HeadlessEgl {
     }
 
     pub fn start_with_config(config: HeadlessConfig) -> Result<Self, String> {
+        Self::start_with_config_and_window(config, 0)
+    }
+
+    /// Like [`start_with_config`], but passes a non-null native window token to
+    /// `eglCreateWindowSurface` (the real engine hands over its virtual
+    /// `ANativeWindow*`; tests use the same entry point to request a real
+    /// X11/Wayland window).
+    pub fn start_with_config_and_window(
+        config: HeadlessConfig,
+        native_window: usize,
+    ) -> Result<Self, String> {
         let mode = config.mode;
         let virtual_width = config.virtual_width;
         let virtual_height = config.virtual_height;
-        let target_width = config.target_width;
-        let target_height = config.target_height;
         configure(config)?;
 
         // SAFETY: EGL_DEFAULT_DISPLAY is null; the shim maps it to Mesa's
@@ -422,10 +635,12 @@ impl HeadlessEgl {
             ));
         }
 
-        // SAFETY: display/config are valid; the shim maps window surfaces to
-        // offscreen pbuffers regardless of the native window token.
-        let surface =
-            unsafe { eglCreateWindowSurface(display, config, ptr::null_mut(), ptr::null()) };
+        // SAFETY: display/config are valid; the shim maps a null window token
+        // to an offscreen pbuffer and a non-null token to a real OS window
+        // when cpu-render has a reachable display.
+        let surface = unsafe {
+            eglCreateWindowSurface(display, config, native_window as *mut c_void, ptr::null())
+        };
         if surface.is_null() {
             let err = egl_error_code();
             cleanup_display(display, ptr::null_mut(), ptr::null_mut());
@@ -461,8 +676,6 @@ impl HeadlessEgl {
             mode,
             virtual_width,
             virtual_height,
-            target_width,
-            target_height,
         })
     }
 
@@ -550,41 +763,10 @@ impl HeadlessEgl {
                 last_error()
             ));
         }
-        let width_usize = usize::try_from(self.target_width)
-            .map_err(|_| "invalid render target width".to_string())?;
-        let height_usize = usize::try_from(self.target_height)
-            .map_err(|_| "invalid render target height".to_string())?;
-        let len = width_usize
-            .checked_mul(height_usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "invalid render target dimensions".to_string())?;
-        let mut rgba = vec![0u8; len];
-        let mut out_width = 0;
-        let mut out_height = 0;
-        // SAFETY: `rgba` is valid for `rgba.len()` bytes, out pointers are stack
-        // locals, and the current context belongs to this session.
-        let rc = unsafe {
-            tonic_headless_egl_read_frame_rgba(
-                rgba.as_mut_ptr(),
-                rgba.len(),
-                &mut out_width,
-                &mut out_height,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("read_frame_rgba failed ({rc}): {}", last_error()));
-        }
-        if out_width != self.target_width || out_height != self.target_height {
-            return Err(format!(
-                "read_frame_rgba size mismatch: got {out_width}x{out_height}, expected {}x{}",
-                self.target_width, self.target_height
-            ));
-        }
-        Ok(HeadlessFrame {
-            width: out_width,
-            height: out_height,
-            rgba,
-        })
+        // Query the currently bound surface dimensions each time: a window
+        // resize or live SetMode target change updates the native record after
+        // construction.
+        read_current_frame_rgba()
     }
 
     pub fn stats(&self) -> HeadlessEglStats {

@@ -229,7 +229,7 @@ impl GraphicsConfig {
     pub fn report(&self, preset: FlagsPreset, metrics_interval: u64) {
         println!("{}", self.tuning_line(preset, metrics_interval));
         println!(
-            "[graphics] mode: {} (llvmpipe offscreen, {}x{} target, swaps {}, draws {}; virtual {}x{}, {} fps)",
+            "[graphics] mode: {} (llvmpipe CPU, {}x{} target, swaps {}, draws {}; virtual {}x{}, {} fps; cpu-render uses DISPLAY/WAYLAND_DISPLAY when set, otherwise offscreen)",
             mode_label(self.mode),
             self.target_width,
             self.target_height,
@@ -300,6 +300,50 @@ fn to_headless_config(config: &GraphicsConfig) -> HeadlessConfig {
     }
 }
 
+/// Register the render-thread callback used by the SetMode/Screenshot control
+/// path. This is process-global and must be called before the engine starts
+/// swapping frames.
+pub fn install_render_services() {
+    crate::screenshot::install_render_callback();
+}
+
+pub fn apply_runtime_config(config: &GraphicsConfig) -> Result<(), String> {
+    headless::apply_runtime_config(to_headless_config(config))
+}
+
+/// Configure the process-wide adapter from an already-resolved config. Used
+/// after the startup probe drops its temporary context.
+pub fn configure_config(config: &GraphicsConfig) -> Result<(), String> {
+    headless::configure(to_headless_config(config))
+}
+
+pub fn current_mode() -> GraphicsMode {
+    match headless::current_mode() {
+        HeadlessMode::Minimal => GraphicsMode::Minimal,
+        HeadlessMode::CpuRender => GraphicsMode::CpuRender,
+    }
+}
+
+pub fn current_target_size() -> (i32, i32) {
+    headless::current_target_dimensions()
+}
+
+pub fn current_swap_counts() -> (u64, u64, u64) {
+    headless::current_swap_counts()
+}
+
+pub fn window_backend() -> i32 {
+    headless::window_backend()
+}
+
+pub fn window_dimensions() -> (i32, i32) {
+    headless::window_dimensions()
+}
+
+pub fn window_x11_id() -> u64 {
+    headless::window_x11_id()
+}
+
 pub fn configure_default(mode: GraphicsMode) -> Result<(), String> {
     let config = GraphicsConfig::for_mode(mode);
     headless::configure(to_headless_config(&config))
@@ -338,6 +382,22 @@ impl HeadlessGraphics {
 
     pub fn start_with_config(config: &GraphicsConfig) -> Result<Self, String> {
         let inner = HeadlessEgl::start_with_config(to_headless_config(config))?;
+        Ok(Self {
+            inner,
+            mode: config.mode,
+        })
+    }
+
+    /// Like [`start_with_config`], but with a non-null native window token so
+    /// cpu-render can create a real X11/Wayland window when a display is
+    /// available. Used by the X11 integration tests to exercise the same path
+    /// the engine takes with its virtual `ANativeWindow*`.
+    pub fn start_with_config_and_window(
+        config: &GraphicsConfig,
+        native_window: usize,
+    ) -> Result<Self, String> {
+        let inner =
+            HeadlessEgl::start_with_config_and_window(to_headless_config(config), native_window)?;
         Ok(Self {
             inner,
             mode: config.mode,

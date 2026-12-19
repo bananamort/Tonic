@@ -16,7 +16,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
-use tonic_core::ipc::{read_frame, ControlRequest, ControlResponse, MAX_FRAME_LEN};
+use tonic_core::ipc::{read_frame, ControlRequest, ControlResponse, GraphicsMode, MAX_FRAME_LEN};
 use tonic_supervisor::protocol::{
     send_admin, send_control_timeout, AdminRequest, AdminResponse, InstanceSummary,
 };
@@ -769,6 +769,79 @@ fn restart_policies_backoff_retry_caps_and_terminal_states() {
     assert!(!log("never_fail").contains("restart attempt"));
     assert!(!log("onfail_ok").contains("restart attempt"));
 
+    let status = run.stop_all();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn screenshot_command_returns_owner_only_png_and_refuses_minimal() {
+    let dir = TestDir::new("screenshot");
+    let root = dir.path.join("root");
+    let root_canon = std::fs::canonicalize(&dir.path).unwrap().join("root");
+    let root_s = root.to_str().unwrap().to_string();
+    let manifest_path = dir.path.join("manifest.json");
+    write_manifest(
+        &manifest_path,
+        &json!({
+            "worker": { "program": stub_bin().to_string_lossy() },
+            "instances": [{
+                "name": "shot",
+                "args": ["--mode", "cpu-render"],
+                "restart": "never"
+            }]
+        }),
+    );
+    let run = SupervisorRun::start(&dir, &root, &manifest_path, &[], 1000);
+    run.wait_for_running(&["shot"], Duration::from_secs(8));
+
+    let shot = cli_json(&["--root", &root_s, "screenshot", "shot"]);
+    assert_eq!(shot["status"], "worker");
+    assert_eq!(shot["response"]["status"], "screenshot");
+    assert_eq!(shot["response"]["width"], 8);
+    assert_eq!(shot["response"]["height"], 6);
+    let path_text = shot["response"]["path"].as_str().unwrap();
+    let path = PathBuf::from(path_text);
+    assert!(
+        path.starts_with(root_canon.join("shot").join("screenshots")),
+        "screenshot path escaped profile: {path_text}"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        shot["response"]["bytes"].as_u64().unwrap(),
+        bytes.len() as u64
+    );
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(mode_of(&path), 0o600);
+    assert_eq!(mode_of(path.parent().unwrap()), 0o700);
+
+    // The root passed to the stub is the supervisor's resolved root.
+    let control_socket = std::fs::canonicalize(&root)
+        .unwrap()
+        .join("shot/control.sock");
+    assert!(matches!(
+        direct_control(
+            &control_socket,
+            &ControlRequest::SetMode {
+                mode: GraphicsMode::Minimal
+            }
+        ),
+        ControlResponse::Ok {
+            mode: GraphicsMode::Minimal,
+            ..
+        }
+    ));
+    let refused = cli(&["--root", &root_s, "--json", "screenshot", "shot"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refused_json["status"], "worker");
+    assert_eq!(refused_json["response"]["status"], "error");
+    assert!(
+        refused_json["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cpu-render"),
+        "{refused_json}"
+    );
     let status = run.stop_all();
     assert_eq!(status.code(), Some(0));
 }

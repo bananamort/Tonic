@@ -35,6 +35,7 @@ pub mod permissions;
 pub mod post_gate;
 pub mod profile;
 pub mod roblox_api;
+pub mod screenshot;
 mod secret_file;
 pub mod sha256;
 pub mod storage;
@@ -108,11 +109,17 @@ pub fn bootstrap_phase1b_smoke() -> Result<(), &'static str> {
 }
 
 #[cfg(test)]
+pub(crate) static NATIVE_GRAPHICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn smoke_bootstrap_succeeds_headless() {
+        let _lock = NATIVE_GRAPHICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         bootstrap_smoke().expect("headless runtime bootstrap must succeed");
     }
 }

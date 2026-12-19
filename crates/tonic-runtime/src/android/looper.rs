@@ -319,6 +319,11 @@ pub fn request_quit() {
     QUIT_REQUESTED.store(true, Ordering::Release);
 }
 
+/// Whether a clean quit was requested (window close or control Shutdown).
+pub fn quit_requested() -> bool {
+    QUIT_REQUESTED.load(Ordering::Acquire)
+}
+
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 const SIGINT: c_int = 2;

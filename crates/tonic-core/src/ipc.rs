@@ -53,6 +53,15 @@ pub enum ControlResponse {
         #[serde(default)]
         peak_rss_kib: Option<u64>,
     },
+    /// Answer to [`ControlRequest::Screenshot`]: owner-only PNG written under
+    /// `<profile>/screenshots/`. The image itself stays on disk; only its
+    /// path, dimensions and byte count cross the control socket.
+    Screenshot {
+        path: String,
+        width: u32,
+        height: u32,
+        bytes: u64,
+    },
     Error {
         message: String,
     },
@@ -199,6 +208,26 @@ mod tests {
         assert_eq!(json["uptime_ms"], 1500);
         assert_eq!(json["rss_kib"], 1024);
         assert_eq!(json["peak_rss_kib"], 2048);
+    }
+
+    #[test]
+    fn a_screenshot_response_roundtrips_structurally() {
+        let resp = ControlResponse::Screenshot {
+            path: "/tmp/profile/screenshots/screenshot-1.png".into(),
+            width: 1280,
+            height: 720,
+            bytes: 12345,
+        };
+        let bytes = encode_frame(&resp).unwrap();
+        let (decoded, consumed) = decode_frame::<ControlResponse>(&bytes).unwrap().unwrap();
+        assert_eq!(decoded, resp);
+        assert_eq!(consumed, bytes.len());
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["status"], "screenshot");
+        assert_eq!(json["path"], "/tmp/profile/screenshots/screenshot-1.png");
+        assert_eq!(json["width"], 1280);
+        assert_eq!(json["height"], 720);
+        assert_eq!(json["bytes"], 12345);
     }
 
     #[test]

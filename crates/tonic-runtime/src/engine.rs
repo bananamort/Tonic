@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
+use tonic_core::ipc::GraphicsMode;
 use tonic_linker_sys::game_activity;
 use tonic_linker_sys::Library;
 
@@ -329,6 +330,7 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     crate::flags::set_preset(opt.flags_preset);
     crate::flags::report_preset();
     graphics_config.report(opt.flags_preset, opt.metrics_interval);
+    crate::graphics::install_render_services();
 
     let control_path =
         crate::control::resolve_socket_path(&profile::active(), opt.control_socket.as_deref());
@@ -382,11 +384,17 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     }
 
     {
-        let probe = HeadlessGraphics::start_with_config(&graphics_config)?;
+        // The startup probe is always offscreen/surfaceless: on a desktop
+        // display the real cpu-render window is created later by the engine's
+        // own eglCreateWindowSurface, avoiding a transient window flash (and a
+        // pbuffer probe on a window-only EGL config).
+        let probe_config = crate::graphics::GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let probe = HeadlessGraphics::start_with_config(&probe_config)?;
         if let Ok(renderer) = probe.renderer() {
             println!("[graphics] renderer: {renderer}");
         }
     }
+    crate::graphics::configure_config(&graphics_config)?;
     let _window = VirtualWindow::start(viewport_width, viewport_height, FORMAT_RGBA_8888)?;
     println!(
         "[window] virtual GameActivity {viewport_width}x{viewport_height} focus={}",

@@ -67,6 +67,7 @@ constexpr uint32_t kGlRenderer = 0x1F01;
 constexpr uint32_t kGlVersion = 0x1F02;
 constexpr uint32_t kGlFramebuffer = 0x8D40;
 constexpr uint32_t kGlFramebufferBinding = 0x8CA6;
+constexpr uint32_t kGlPackAlignment = 0x0D05;
 
 using FnGlClearColor = void (*)(float, float, float, float);
 using FnGlClear = void (*)(uint32_t);
@@ -78,6 +79,7 @@ using FnGlGenFramebuffers = void (*)(int32_t, uint32_t*);
 using FnGlBindFramebuffer = void (*)(uint32_t, uint32_t);
 using FnGlDeleteFramebuffers = void (*)(int32_t, const uint32_t*);
 using FnGlGetIntegerv = void (*)(uint32_t, int32_t*);
+using FnGlPixelStorei = void (*)(uint32_t, int32_t);
 using FnGlDrawArrays = void (*)(uint32_t, int32_t, int32_t);
 using FnGlDrawElements = void (*)(uint32_t, int32_t, uint32_t, const void*);
 using FnGlDrawArraysInstanced = void (*)(uint32_t, int32_t, int32_t, int32_t);
@@ -192,8 +194,16 @@ void assert_surface_size(EGLDisplay display, EGLSurface surface, EGLint want_w, 
     assert(height == want_h);
 }
 
+std::string read_env(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
+}
+
 void test_minimal_egl() {
     tonic_game_activity_reset();
+    const std::string display_before = read_env("DISPLAY");
+    const std::string wayland_before = read_env("WAYLAND_DISPLAY");
+    const std::string egl_platform_before = read_env("EGL_PLATFORM");
     assert(tonic_game_activity_start(1280, 720, TONIC_WINDOW_FORMAT_RGBA_8888) == 0);
     assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720,
                                         TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
@@ -201,13 +211,15 @@ void test_minimal_egl() {
                                         1, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
     assert(tonic_headless_egl_target_width() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
     assert(tonic_headless_egl_target_height() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
+    assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_NONE);
     assert(tonic_headless_egl_software_env_forced() == 1);
     const char* software = std::getenv("LIBGL_ALWAYS_SOFTWARE");
     assert(software != nullptr && std::strcmp(software, "1") == 0);
-    const char* x11 = std::getenv("DISPLAY");
-    const char* wayland = std::getenv("WAYLAND_DISPLAY");
-    assert(x11 == nullptr || x11[0] == '\0');
-    assert(wayland == nullptr || wayland[0] == '\0');
+    // Display selection is native state; minimal mode must not mutate the
+    // process environment to force surfaceless/offscreen operation.
+    assert(read_env("DISPLAY") == display_before);
+    assert(read_env("WAYLAND_DISPLAY") == wayland_before);
+    assert(read_env("EGL_PLATFORM") == egl_platform_before);
 
     EglSession egl;
     assert_surface_size(egl.display, egl.surface, 1280, 720);
@@ -244,6 +256,7 @@ void test_cpu_render_egl() {
     assert(tonic_headless_egl_swaps_skipped() == 0);
 
     EglSession egl;
+    assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_NONE);
     assert_surface_size(egl.display, egl.surface, 1280, 720);
     GlTestApi gl;
     assert_llvmpipe_gles3(gl);
@@ -264,6 +277,12 @@ void test_cpu_render_egl() {
     auto bind_framebuffer = load_gl<FnGlBindFramebuffer>("glBindFramebuffer");
     auto delete_framebuffers = load_gl<FnGlDeleteFramebuffers>("glDeleteFramebuffers");
     auto get_integer_v = load_gl<FnGlGetIntegerv>("glGetIntegerv");
+    auto pixel_store_i = load_gl<FnGlPixelStorei>("glPixelStorei");
+    constexpr int32_t kSavedPackAlignment = 8;
+    pixel_store_i(kGlPackAlignment, kSavedPackAlignment);
+    int32_t pack_alignment = -1;
+    get_integer_v(kGlPackAlignment, &pack_alignment);
+    assert(pack_alignment == kSavedPackAlignment);
     uint32_t fbo = 0;
     gen_framebuffers(1, &fbo);
     assert(fbo != 0);
@@ -281,6 +300,9 @@ void test_cpu_render_egl() {
                frame.data(), frame.size(), &frame_width, &frame_height) == 0);
     assert(frame_width == static_cast<int>(kWidth));
     assert(frame_height == static_cast<int>(kHeight));
+    pack_alignment = -1;
+    get_integer_v(kGlPackAlignment, &pack_alignment);
+    assert(pack_alignment == kSavedPackAlignment);
     for (size_t i = 0; i < frame.size(); i += 4) {
         assert(frame[i + 0] == expected[0]);
         assert(frame[i + 1] == expected[1]);

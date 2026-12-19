@@ -357,6 +357,30 @@ impl Supervisor {
                     }
                 });
             }
+            AdminRequest::Screenshot { name } => {
+                let Some(idx) = self.find_instance(&name) else {
+                    let _ = write_frame(&mut stream, &unknown_instance(&name));
+                    return;
+                };
+                if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
+                    let response = AdminResponse::Error {
+                        message: format!("instance {name:?} is not running"),
+                    };
+                    let _ = write_frame(&mut stream, &response);
+                    return;
+                }
+                let socket = self.instances[idx].paths.control_socket.clone();
+                self.spawn_ipc_reply(stream, move || {
+                    match send_control_timeout(
+                        &socket,
+                        &ControlRequest::Screenshot,
+                        ADMIN_IPC_TIMEOUT,
+                    ) {
+                        Ok(response) => AdminResponse::Worker { response },
+                        Err(e) => AdminResponse::Error { message: e },
+                    }
+                });
+            }
             AdminRequest::Shutdown { name } => {
                 let Some(idx) = self.find_instance(&name) else {
                     let _ = write_frame(&mut stream, &unknown_instance(&name));
