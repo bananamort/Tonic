@@ -198,9 +198,9 @@ jobs:
                 exit 2
               fi
 
-              VERIFY_SHOT=$(printf "%s" "${VERIFY_SCREENSHOT:-false}" | tr "[:upper:]" "[:lower:]")
+              VERIFY_SHOT=$(printf "%s" "${VERIFY_SCREENSHOT:-false}" | tr "A-Z" "a-z")
               if [ "$VERIFY_SHOT" = "true" ] && [ "${GRAPHICS_MODE:-minimal}" != "cpu-render" ]; then
-                echo "[live] verify_screenshot=true requires graphics_mode=cpu-render" >&2
+                echo "[live] verify_screenshot requires graphics_mode=cpu-render" >&2
                 exit 2
               fi
 
@@ -517,45 +517,8 @@ jobs:
               STATUS=0
               TIMEOUT_SECONDS=$((RUN_SECONDS + 45))
               if [ "$VERIFY_SHOT" = "true" ]; then
-                timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \
-                  cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
-                  > /tmp/tonic-engine.log 2>&1 &
-                ENGINE_PID=$!
-                JOIN_OBSERVED=0
-                DEADLINE=$(( $(date +%s) + TIMEOUT_SECONDS ))
-                while kill -0 "$ENGINE_PID" 2>/dev/null; do
-                  if [ -n "${JOIN_URL_INPUT:-}" ]; then
-                    if grep -Eq "^\[game\] joined place |^\[game\] server " /tmp/tonic-engine.log 2>/dev/null; then
-                      JOIN_OBSERVED=1
-                      break
-                    fi
-                  else
-                    if grep -Eq "^\[game\] joined place ${PLACE_ID}( |$)|^\[game\] server " /tmp/tonic-engine.log 2>/dev/null; then
-                      JOIN_OBSERVED=1
-                      break
-                    fi
-                  fi
-                  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-                    break
-                  fi
-                  sleep 2
-                done
-                if [ "$JOIN_OBSERVED" -eq 1 ]; then
-                  echo "[live] join evidence observed; verifying cpu-render screenshot"
-                  SHOT_STATUS=0
-                  ./target/debug/tonic-runtime verify-screenshot \
-                    --socket /tmp/tonic-profiles/live/control.sock || SHOT_STATUS=$?
-                  if [ "$SHOT_STATUS" -ne 0 ]; then
-                    echo "[live] screenshot verification failed (exit_status=${SHOT_STATUS})" >&2
-                    kill "$ENGINE_PID" 2>/dev/null || true
-                    exit 1
-                  fi
-                elif kill -0 "$ENGINE_PID" 2>/dev/null; then
-                  echo "[live] join evidence not observed before timeout; skipping screenshot check" >&2
-                else
-                  echo "[live] engine exited before join evidence; skipping screenshot check" >&2
-                fi
-                wait "$ENGINE_PID" || STATUS=$?
+                bash .github/scripts/live-join-screenshot.sh "${TIMEOUT_SECONDS}s" \
+                  cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" || STATUS=$?
               else
                 timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \
                   cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
