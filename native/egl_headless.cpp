@@ -1397,11 +1397,26 @@ void glDrawRangeElements(uint32_t mode, uint32_t start, uint32_t end,
 }
 
 void glViewport(int32_t x, int32_t y, int32_t width, int32_t height) {
+    std::fprintf(stderr, "dbg glViewport enter %d %d %d %d\n", x, y, width,
+                 height);
     if (!ensure_host() || g_host.gl_viewport == nullptr) {
+        std::fprintf(stderr, "dbg glViewport early return host=%d ptr=%p\n",
+                     g_host.loaded ? 1 : 0,
+                     reinterpret_cast<void*>(g_host.gl_viewport));
         return;
     }
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        std::fprintf(stderr, "dbg glViewport state v=%dx%d t=%dx%d\n",
+                     g_virtual_width, g_virtual_height, g_target_width,
+                     g_target_height);
+    }
     scale_default_framebuffer_rect(x, y, width, height);
+    std::fprintf(stderr, "dbg glViewport calling host ptr=%p %d %d %d %d\n",
+                 reinterpret_cast<void*>(g_host.gl_viewport), x, y, width,
+                 height);
     g_host.gl_viewport(x, y, width, height);
+    std::fprintf(stderr, "dbg glViewport done\n");
 }
 
 void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
