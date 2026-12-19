@@ -1332,12 +1332,10 @@ mod tests {
             );
         }
         #[cfg(target_arch = "aarch64")]
-        for name in ["__fwrite_chk"] {
-            assert!(
-                !names.contains(name),
-                "{name} is missing on aarch64 and must be excluded"
-            );
-        }
+        assert!(
+            !names.contains("__fwrite_chk"),
+            "__fwrite_chk is missing on aarch64 and must be excluded"
+        );
     }
 
     #[test]
