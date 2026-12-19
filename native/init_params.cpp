@@ -262,7 +262,7 @@ namespace cordial {
 /// roughly 96 dpi is therefore *below* 1.0, not above it, and reporting a
 /// phone's 2.5-3.0 here would make the client lay itself out for a screen held
 /// at arm's length.
-class DisplayMetrics : public Object {
+class DisplayMetrics final : public Object {
 public:
     jfloat density = 1.0f;
     jfloat scaledDensity = 1.0f;
@@ -339,7 +339,7 @@ jint ui_mode_night_bits();
 /// against `CORDIAL_INPUT_TOUCH` before it gets here.
 bool host_has_touchscreen();
 
-class Configuration : public Object {
+class Configuration final : public Object {
 public:
     // Android constants, spelled out so a reader does not have to trust a bare
     // integer. These are platform API values, not anything read out of Roblox.
@@ -454,7 +454,7 @@ public:
 /// both have to be hooked -- an unresolved field is not a field that reads
 /// zero, and `getViewportDisplaySize` has a distinct log line for failing to
 /// get them.
-class Point : public Object {
+class Point final : public Object {
 public:
     jint x = 0;
     jint y = 0;
@@ -512,7 +512,7 @@ public:
 /// and the engine would size its UI by it. A compositor that reports no
 /// physical size for an output -- common for virtual and remote ones -- gets
 /// the null.
-class DeviceUtils : public Object {
+class DeviceUtils final : public Object {
 public:
     static std::shared_ptr<Point> getScreenPhysicalSizeInMillimeters(ENV* env, Class*) {
         const int w = g_width_mm.load(std::memory_order_relaxed);
@@ -546,7 +546,7 @@ std::shared_ptr<Insets> cordial_make_zero_insets(ENV* env) { return Insets::Crea
 /// Distinct powers of two satisfy that. If a future change makes Cordial return
 /// real insets per family, these become load-bearing and should be taken from
 /// the capture rather than from here.
-class WindowInsetsCompatType : public Object {
+class WindowInsetsCompatType final : public Object {
 public:
     static jint statusBars(ENV*, Class*)              { return 1 << 0; }
     static jint navigationBars(ENV*, Class*)          { return 1 << 1; }
@@ -574,7 +574,7 @@ public:
 /// Typed rather than a bare Object because StartAppParams.surface is declared
 /// `Landroid/view/Surface;` and libjnivm matches accessors on the descriptor it
 /// derives from the C++ return type.
-class AppSurface : public Object {
+class AppSurface final : public Object {
 public:
     static std::shared_ptr<AppSurface> Create(ENV* env) {
         auto p = std::make_shared<AppSurface>();
@@ -587,7 +587,7 @@ public:
 };
 
 /// `java.util.Map`, enough of it for the flag result's cache.
-class JavaMap : public Object {
+class JavaMap final : public Object {
 public:
     std::map<std::string, jboolean> entries;
 
@@ -632,7 +632,7 @@ public:
 /// list says exactly that — no prior abnormal exit. Inventing entries would be
 /// telling the engine about crashes that did not happen, which is the kind of
 /// stub that lies.
-class JavaList : public Object {
+class JavaList final : public Object {
 public:
     jint size(ENV*) { return 0; }
     jboolean isEmpty(ENV*) { return true; }
@@ -679,7 +679,7 @@ public:
 ///
 /// Reached as `configuration.getLocales().get(0)`. The engine reads all four
 /// components; script and variant are legitimately empty for a plain en-US.
-class JavaLocale : public Object {
+class JavaLocale final : public Object {
 public:
     std::shared_ptr<String> getLanguage(ENV*) { return S("en"); }
     std::shared_ptr<String> getCountry(ENV*) { return S("US"); }
@@ -708,7 +708,7 @@ public:
 ///
 /// `Configuration.getLocales()` returns one and the engine immediately asks it
 /// for `size()`. A null there is not survivable.
-class LocaleList : public Object {
+class LocaleList final : public Object {
 public:
     jint size(ENV*) { return 1; }
     jboolean isEmpty(ENV*) { return false; }
@@ -772,7 +772,7 @@ static std::shared_ptr<LocaleList> configuration_get_locales(ENV* env, Object*) 
 /// as a plain static function taking `(ENV*, Class*, jint)`, which `Class::Hook`
 /// installs as a *static* method — its derived signature is exactly
 /// `"(I)L<nativeprefix>;"`, matching libjnivm's rewritten lookup.
-class NativeFlagsInitResult : public Object {
+class NativeFlagsInitResult final : public Object {
 public:
     jint providerId = 0;
     std::shared_ptr<JavaMap> cached;
@@ -846,7 +846,7 @@ public:
 /// Just enough of it for `ClientLocalFlags.getAll()` to return something real
 /// instead of the unresolved-symbol default (null), which is not safe to hand
 /// back to engine code that might call methods on it.
-class JSONObject : public Object {
+class JSONObject final : public Object {
 public:
     std::shared_ptr<JavaMap> cached;
     std::shared_ptr<JavaMap>& map(ENV* env) {
@@ -891,7 +891,7 @@ public:
 /// `NativeFlagsInitResult` needed above — libjnivm rewrites every *instance*
 /// `<init>` lookup into a *static* one with the return type folded into the
 /// signature, so an instance-hooked constructor can never be found.
-class ClientLocalFlags : public Object {
+class ClientLocalFlags final : public Object {
 public:
     std::map<std::string, std::string> entries;
 
@@ -990,7 +990,7 @@ public:
 /// Why CachyOS loses this race and this machine does not is **INFERRED, not
 /// established** — a scheduler or thread-creation-latency difference is the
 /// leading candidate, untested.
-class NativeHelper : public Object {
+class NativeHelper final : public Object {
 public:
     static void onFlagsFailed(ENV*, Object*) {
         cordial_note_flags_failed();
@@ -1190,7 +1190,7 @@ public:
 /// trap `SharedPreferences` hit. The client runs with its working directory set
 /// to the profile, so this measures the filesystem the store would actually
 /// live on.
-class LocalStorageManager : public Object {
+class LocalStorageManager final : public Object {
 public:
     static jlong getAllocatableBytes(ENV*, Object*) {
         struct statvfs vfs {};
@@ -1224,7 +1224,7 @@ public:
 /// Android's path to the screen is `activity.getResources().getDisplayMetrics()`,
 /// not `activity.getDisplayMetrics()`. Hooking the Activity alone left
 /// getResources returning null and the engine calling getDisplayMetrics on it.
-class Resources : public Object {
+class Resources final : public Object {
 public:
     std::shared_ptr<DisplayMetrics> getDisplayMetrics(ENV* env) {
         return DisplayMetrics::Create(env, g_width, g_height);
@@ -1250,7 +1250,7 @@ std::shared_ptr<Object> make_resources(ENV* env) { return Resources::Create(env)
 /// Both parameter objects carry one, typed `Landroid/app/Activity;`, and it is
 /// the only Activity the engine gets from the app-bridge path. Left null it
 /// asks the null for its display metrics and stops.
-class AndroidActivity : public Object {
+class AndroidActivity final : public Object {
 public:
     std::shared_ptr<DisplayMetrics> getDisplayMetrics(ENV* env) {
         return DisplayMetrics::Create(env, g_width, g_height);
@@ -1304,7 +1304,7 @@ static void note_param_read(const char* klass, const char* field) {
 }
 
 /// `com.roblox.engine.jni.model.DeviceParams`
-class DeviceParams : public Object {
+class DeviceParams final : public Object {
 public:
     std::shared_ptr<String> appBuildVariant, appVersion, country, deviceName, deviceSku;
     std::shared_ptr<String> displayResolution, manufacturer, networkType, osVersion;
@@ -1391,7 +1391,7 @@ public:
 };
 
 /// `com.roblox.engine.jni.model.PlatformParams`
-class PlatformParams : public Object {
+class PlatformParams final : public Object {
 public:
     std::shared_ptr<String> assetFolderPath;
     jfloat dpiScale = 1.0f;
@@ -1472,7 +1472,7 @@ public:
 };
 
 /// `com.roblox.engine.jni.autovalue.InitParams`
-class InitParams : public Object {
+class InitParams final : public Object {
 public:
     std::shared_ptr<String> baseURL, buildVariant, userAgent;
     std::shared_ptr<DeviceParams> deviceParams;
@@ -1566,7 +1566,7 @@ public:
 /// takes one of these and its `surface` field is the window the engine renders
 /// into — a completely separate path from AGDK's `onSurfaceCreatedNative`
 /// lifecycle, which disassembly shows structurally cannot produce a frame here.
-class StartAppParams : public Object {
+class StartAppParams final : public Object {
 public:
     std::shared_ptr<String> appStarterPlace, appStarterScript, selectedTheme, username;
     std::shared_ptr<PlatformParams> platformParams;
@@ -1679,7 +1679,7 @@ struct StartGameFields {
 /// Every getter names itself on stderr when the engine calls it. The call is
 /// made once per join, and which of these the engine reads is the evidence
 /// for whether the defaults below matter.
-class StartGameParams : public Object {
+class StartGameParams final : public Object {
 public:
     std::shared_ptr<String> accessCode, callId, eventId, gameId, gameIdToExclude, gameJoinContext,
         isoContext, joinAttemptId, joinAttemptOrigin, launchData, linkCode, referralPage,

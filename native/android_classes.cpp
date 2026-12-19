@@ -609,7 +609,7 @@ public:
 ///
 /// Fields are added as Roblox is observed reading them. It stops at the first
 /// null, so the surface only becomes visible one answer at a time.
-class DeviceStaticParams : public Object {
+class DeviceStaticParams final : public Object {
 public:
     // Field names and types were not guessed. Returning a live object instead of
     // null made Roblox read them, and libjnivm named each one as it did.
@@ -659,7 +659,7 @@ public:
 /// `CordialTextBoxInfo` at the top of this file for what the fourteen values
 /// are, what is established about their order and what is not, and why an
 /// editor is needed on a machine with no on-screen keyboard.
-class NativeTextBoxInfo : public Object {
+class NativeTextBoxInfo final : public Object {
 public:
     /// The values this object was constructed with. Held per-object because
     /// `showKeyboard` is handed the object itself, so reading them back off it
@@ -911,7 +911,7 @@ const char* platform_name() {
 /// The engine's main line back into Java: device parameters, keyboard, screen
 /// orientation, purchase prompts, overlays, and the leave/exit notifications a
 /// plugin-visible `onLeave` would be built from, if one existed. None does.
-class NativeGLJavaInterface : public Object {
+class NativeGLJavaInterface final : public Object {
 public:
     /// The static half of the same game-loaded announcement `NativeHelper`
     /// carries as an instance method — the engine calls both, and until now
@@ -1291,7 +1291,7 @@ public:
 /// to, and the one the current experience is running in. Only the first is
 /// Cordial's to answer; the other two are account and session state it does not
 /// have, so they mirror the system locale until auth exists.
-class NativeLocaleJavaInterface : public Object {
+class NativeLocaleJavaInterface final : public Object {
 public:
     static std::shared_ptr<String> systemLocale() {
         // Android wants a BCP-47-ish tag. POSIX gives "en_AU.UTF-8"; take the
@@ -1338,7 +1338,7 @@ public:
 /// and analytics as if it were real, and would make the client claim an account
 /// it holds no cookie for. Nothing here invents a value; it reports what the
 /// engine's own `DID_LOG_IN` said, or that there is nobody.
-class NativeUserJavaInterface : public Object {
+class NativeUserJavaInterface final : public Object {
 public:
     static jlong getUserId(ENV*, Class*) {
         trace_identity("getUserId");
@@ -1401,7 +1401,7 @@ public:
 };
 
 /// `com.roblox.universalapp.logging.LoggingProtocol`
-class LoggingProtocol : public Object {
+class LoggingProtocol final : public Object {
 public:
     /// Milliseconds since the process started. Roblox timestamps its own log
     /// lines against this, so a constant would make every duration zero.
@@ -1495,7 +1495,7 @@ extern "C" void cordial_set_files_dir(const char* dir) {
 /// inert — Cordial is not going to forward a user's session data to an analytics
 /// endpoint on their behalf — but the getters have to answer, because the engine
 /// uses `getFilesDir` for real storage and not merely for reports.
-class SessionReporterJavaInterface : public Object {
+class SessionReporterJavaInterface final : public Object {
 public:
     static std::shared_ptr<String> getFilesDir(ENV*, Class*) { return str(files_dir()); }
     static std::shared_ptr<String> getAppVersion(ENV*, Class*) { return str(""); }
@@ -1526,7 +1526,7 @@ public:
 };
 
 /// `com.roblox.engine.jni.video.VideoCodecCapability`
-class VideoCodecCapability : public Object {
+class VideoCodecCapability final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<VideoCodecCapability>("com/roblox/engine/jni/video/VideoCodecCapability");
@@ -1539,7 +1539,7 @@ public:
 /// MediaCodec: `libmediandk` is entirely stubbed. Reporting none is correct
 /// rather than merely convenient — claiming a codec Cordial cannot decode would
 /// fail later, inside video playback, with no way back to this decision.
-class MediaCodecInfoUtils : public Object {
+class MediaCodecInfoUtils final : public Object {
 public:
     static std::shared_ptr<jnivm::Array<VideoCodecCapability>> getVideoCodecs(ENV*, Class*) {
         return std::make_shared<jnivm::Array<VideoCodecCapability>>(0);
@@ -1580,7 +1580,7 @@ public:
 /// Raise it when a future Roblox build wants a newer platform, and choose the
 /// new value from what the trace says the real client reports — not from
 /// whatever Android is current.
-class BuildVersion : public jnivm::Object {
+class BuildVersion final : public jnivm::Object {
 public:
     static jint SDK_INT;
 
@@ -1797,7 +1797,7 @@ namespace cordial {
 /// ```text
 /// S<TAB>key<TAB>value
 /// ```
-class SharedPreferences : public Object {
+class SharedPreferences final : public Object {
 public:
     static std::string escape(const std::string& v) {
         std::string out;
@@ -1894,7 +1894,7 @@ public:
 /// Returned by `SharedPreferences.edit()`. Android's editor stages changes and
 /// applies them on `apply`/`commit`; this does the same rather than writing
 /// through, because the engine batches and a write-through would fsync per key.
-class SharedPreferencesEditor : public Object {
+class SharedPreferencesEditor final : public Object {
 public:
     std::shared_ptr<SharedPreferences> owner;
     std::map<std::string, std::string> staged;

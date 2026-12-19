@@ -164,7 +164,7 @@ bool trace() {
 /// `HookInstanceFunction` binds `self` to the receiver for a static method
 /// whose second parameter (after `ENV*`) is `Object*` — `MessageBusConnection`
 /// relies on the same binding for its own `<init>`.
-class MessageBusRawCallback : public Object {
+class MessageBusRawCallback final : public Object {
 public:
     void (*sink)(const char*) = nullptr;
     std::string message_id;
@@ -205,7 +205,7 @@ public:
 /// unresolved stub and the `long` is dropped on the floor; and with one, that
 /// `long` is exactly what `Connection.isConnected(J)` wants, which turns "the
 /// subscribe call did not throw" into "the bus says this subscription is live".
-class MessageBusConnection : public Object {
+class MessageBusConnection final : public Object {
 public:
     jlong ptr = 0;
 
@@ -239,7 +239,7 @@ public:
 /// The payload is measured and forwarded, never parsed and never printed. A
 /// link can carry credentials in its query string, and this path has printed
 /// one before -- see docs/analysis/deep-links.md section 6.3.
-class MessageBusRequestHandlerRaw : public Object {
+class MessageBusRequestHandlerRaw final : public Object {
 public:
     /// Fills `out` with the JSON response. Returns non-zero if it wrote one.
     int (*sink)(const char* request, char* out, size_t out_len) = nullptr;
@@ -300,7 +300,7 @@ public:
 /// `AUTHORIZED` answer produced no `PermissionsProtocolCore: Invalid response
 /// received.`, and the swapped order ended the run at the first answer (see
 /// the delivery block below).
-class MessageBusRequestHandlerAsyncRaw : public Object {
+class MessageBusRequestHandlerAsyncRaw final : public Object {
 public:
     int (*sink)(const char* request, char* out, size_t out_len) = nullptr;
     permissions::PublishProtocolMethodResponseRaw publish = nullptr;

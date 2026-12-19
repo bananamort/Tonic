@@ -98,7 +98,7 @@ std::shared_ptr<String> S(const char* v) {
 /// is parity rather than new exposure, and answering falsely is not an option
 /// this project takes -- but anyone uncomfortable with it should know the call
 /// exists rather than discover it later.
-class NetworkUtils : public Object {
+class NetworkUtils final : public Object {
 public:
     static std::shared_ptr<String> getPublicIPv4Addresseses(ENV*, Class*) {
         struct ifaddrs* list = nullptr;
@@ -183,7 +183,7 @@ public:
 /// `SPEAKER_PHONE`, the name Android's own log gives as the default device in
 /// `docs/traces/waydroid-roblox-startup.log.gz`; that it is ordinal 0 is
 /// recalled from the public AppRTC device enum and is `INFERRED`.
-class AppRtcDeviceWrapper : public Object {
+class AppRtcDeviceWrapper final : public Object {
 public:
     jboolean isValid(ENV*) {
         static std::atomic<bool> said{false};
@@ -255,7 +255,7 @@ public:
 /// **In-memory, despite the shape of the name.** This is not the `rbx-storage`
 /// disk cache and should not be confused with it while that investigation is
 /// live -- see `docs/analysis/flag-init.md` §41.
-class MemStorageConnection : public Object {
+class MemStorageConnection final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<MemStorageConnection>("com/roblox/engine/jni/memstorage/Connection");
@@ -274,7 +274,7 @@ public:
 /// Nothing has been observed calling these yet (the engine resolves the class
 /// and stops); they are hooked so a future call cannot invent a second device
 /// identity.
-class WebRtcBuildInfo : public Object {
+class WebRtcBuildInfo final : public Object {
 public:
 #define BUILDINFO_GETTER(name, field)                                          \
     static std::shared_ptr<String> name(ENV*, Class*) {                        \
@@ -325,7 +325,7 @@ public:
 /// exists to warn about. If voice chat ever reaches this class the unresolved
 /// methods will say so by name, which is a better starting point for whoever
 /// picks it up than a silent sink.
-class WebRtcAudioTrack : public Object {
+class WebRtcAudioTrack final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<WebRtcAudioTrack>("org/webrtc/voiceengine/WebRtcAudioTrack");

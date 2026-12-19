@@ -109,7 +109,7 @@ std::shared_ptr<String> jstr(const char* v) {
 /// Roblox resolves classes by name at runtime rather than only through
 /// `FindClass`, so it asks the current `Class` for its loader and calls
 /// `loadClass`. Both resolve to the same place: whatever libjnivm has registered.
-class ClassLoader : public Object {
+class ClassLoader final : public Object {
 public:
     static std::shared_ptr<jnivm::Class> loadClass(ENV* env, Object*, std::shared_ptr<String> name) {
         if (!name) {
@@ -140,7 +140,7 @@ public:
 /// `AAssetManager_fromJava`, which Cordial answers with its single process-wide
 /// manager (see `android::asset`), so this object carries no state — it exists
 /// to satisfy `initializeNativeCode`'s signature.
-class AssetManager : public Object {
+class AssetManager final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<AssetManager>("android/content/res/AssetManager");
@@ -151,7 +151,7 @@ public:
 ///
 /// Likewise empty: the native side reads configuration through
 /// `AConfiguration_*` rather than this object's fields.
-class Configuration : public Object {
+class Configuration final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<Configuration>("android/content/res/Configuration");
@@ -159,7 +159,7 @@ public:
 };
 
 /// `com.google.androidgamesdk.GameActivity`, as an object to pass as `thiz`.
-class GameActivity : public Object {
+class GameActivity final : public Object {
 public:
     // Both genuine no-ops rather than missing hooks: the engine calls these
     // as part of the same IME bring-up as `InputConnection` below
@@ -325,7 +325,7 @@ struct MotionPointer {
 /// AGDK unconditionally resolves the method IDs at `initializeNativeCode` time
 /// — but never actually invoked. The Waydroid capture agrees that this costs
 /// nothing: `AndroidProcessHistoricalTouchEvents = false` on the real client.
-class MotionEvent : public Object {
+class MotionEvent final : public Object {
 public:
     jint deviceId = 1;
     // A mouse unless the factory that built this event says otherwise, and set
@@ -530,7 +530,7 @@ public:
 ///
 /// Fields rather than getters, matching the real class, which libjnivm binds by
 /// name and descriptor.
-class TextInputState : public Object {
+class TextInputState final : public Object {
 public:
     std::shared_ptr<String> text = std::make_shared<String>(std::string());
     jint selectionStart = 0;
@@ -652,7 +652,7 @@ extern "C" void cordial_ime_state_selection(int* start, int* end) {
 /// constructs one directly and drives `setInputConnectionNative` itself,
 /// simulating what the platform would have done. One instance for the
 /// process's life, the same reasoning as `shared_activity`/`shared_surface`.
-class InputConnection : public Object {
+class InputConnection final : public Object {
 public:
     void setState(ENV*, std::shared_ptr<TextInputState> state) {
         if (!state) return;
@@ -674,7 +674,7 @@ public:
     }
 };
 
-class KeyEvent : public Object {
+class KeyEvent final : public Object {
 public:
     jint deviceId = 1;
     // InputDevice.SOURCE_KEYBOARD = SOURCE_CLASS_BUTTON(0x1) | 0x100.
