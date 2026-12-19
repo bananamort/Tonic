@@ -117,7 +117,7 @@ pub fn activate(profile: &'static DeviceProfile) -> Result<(), String> {
     let canonical = &PROFILES[index];
     validate(canonical).map_err(|e| format!("invalid device profile {}: {e}", canonical.id))?;
     install_native(canonical)?;
-    ACTIVE.store(index, Ordering::AcqRel);
+    ACTIVE.store(index, Ordering::Release);
     Ok(())
 }
 
