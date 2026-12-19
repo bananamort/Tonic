@@ -10,6 +10,8 @@
 use crate::secret_file;
 use std::ffi::{c_char, c_int, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
 use std::sync::Mutex;
 pub use tonic_core::device_profile::{
     android_property, app_version_from_engine_version, default_profile, get, id_list, user_agent,
@@ -18,7 +20,10 @@ pub use tonic_core::device_profile::{
 
 const FILE: &str = "device-profile";
 
-static ACTIVE: Mutex<Option<&'static DeviceProfile>> = Mutex::new(None);
+// Index into PROFILES. The table's first row is the default pixel-8 profile,
+// so zero is both the pre-activation value and DEFAULT_ID without any lock on
+// the property_get / API-level hot paths.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -44,16 +49,15 @@ struct RawDeviceProfile {
 
 extern "C" {
     fn tonic_set_device_profile(profile: *const RawDeviceProfile) -> c_int;
+    fn tonic_set_engine_version(version: *const c_char) -> c_int;
     fn cordial_build_user_agent(buf: *mut c_char, n: usize) -> usize;
 }
 
 /// The active profile. Before [`activate`] runs, this is the default
 /// `pixel-8`, matching the native fallback.
 pub fn active() -> &'static DeviceProfile {
-    let guard = ACTIVE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    (*guard).unwrap_or_else(default_profile)
+    let index = ACTIVE.load(Ordering::Acquire);
+    PROFILES.get(index).unwrap_or_else(|| default_profile())
 }
 
 /// Resolve the profile for `profile_dir`, persisting it owner-only, then make
@@ -100,12 +104,36 @@ pub fn resolve_and_activate(
 
 /// Make `profile` active in Rust and native code.
 pub fn activate(profile: &'static DeviceProfile) -> Result<(), String> {
-    validate(profile).map_err(|e| format!("invalid device profile {}: {e}", profile.id))?;
-    install_native(profile)?;
-    *ACTIVE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(profile);
+    let index = PROFILES
+        .iter()
+        .position(|candidate| candidate.id == profile.id)
+        .ok_or_else(|| {
+            format!(
+                "unknown device profile {:?}; known device profiles: {}",
+                profile.id,
+                id_list()
+            )
+        })?;
+    let canonical = &PROFILES[index];
+    validate(canonical).map_err(|e| format!("invalid device profile {}: {e}", canonical.id))?;
+    install_native(canonical)?;
+    ACTIVE.store(index, Ordering::AcqRel);
     Ok(())
+}
+
+/// Set the engine version used to derive the app version in the native
+/// User-Agent builder, before any background threads are started.
+pub fn set_engine_version(version: &str) -> Result<(), String> {
+    let version =
+        CString::new(version).map_err(|_| "engine version contains an embedded NUL".to_string())?;
+    // SAFETY: `version` is a valid NUL-terminated string that outlives the
+    // call, and the native setter copies its bytes.
+    let rc = unsafe { tonic_set_engine_version(version.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err("native engine version setter rejected the version".into())
+    }
 }
 
 fn install_native(profile: &DeviceProfile) -> Result<(), String> {
@@ -273,10 +301,9 @@ mod tests {
     fn every_profile_reaches_native_and_matches_the_core_user_agent() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         tonic_linker_sys::game_activity::set_display_size(1280, 720);
-        let app = std::env::var("CORDIAL_ENGINE_VERSION")
-            .ok()
-            .and_then(|v| app_version_from_engine_version(&v))
-            .unwrap_or_else(|| "0.0.0".to_string());
+        let engine_version = "2.734.0.917";
+        set_engine_version(engine_version).unwrap();
+        let app = app_version_from_engine_version(engine_version).unwrap();
         for profile in PROFILES {
             activate(profile).unwrap();
             // SAFETY: the native getter returns a static view valid until the

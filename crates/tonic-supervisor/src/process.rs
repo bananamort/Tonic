@@ -1075,13 +1075,20 @@ fn effective_device_profile(config: &InstanceConfig, dir: &Path) -> String {
     if let Some(id) = &config.device_profile {
         return id.clone();
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("device-profile")) {
-        let id = text.trim();
-        if tonic_core::device_profile::get(id).is_some() {
-            return id.to_string();
+    match std::fs::read_to_string(dir.join("device-profile")) {
+        Ok(text) => {
+            let id = text.trim();
+            if tonic_core::device_profile::get(id).is_some() {
+                id.to_string()
+            } else {
+                "invalid: stored device-profile is unknown".to_string()
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tonic_core::device_profile::DEFAULT_ID.to_string()
+        }
+        Err(_) => "invalid: stored device-profile is unreadable".to_string(),
     }
-    tonic_core::device_profile::DEFAULT_ID.to_string()
 }
 
 fn unknown_instance(name: &str) -> AdminResponse {
@@ -1250,6 +1257,36 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|arg| arg == "--device-profile"));
+    }
+
+    #[test]
+    fn effective_device_profile_surfaces_invalid_stored_files() {
+        let dir =
+            std::env::temp_dir().join(format!("tc-sup-device-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = instance("alpha", None);
+        assert_eq!(effective_device_profile(&config, &dir), "pixel-8");
+
+        std::fs::write(dir.join("device-profile"), "windows-11\n").unwrap();
+        assert_eq!(
+            effective_device_profile(&config, &dir),
+            "invalid: stored device-profile is unknown"
+        );
+
+        std::fs::write(dir.join("device-profile"), "oneplus-11\n").unwrap();
+        assert_eq!(effective_device_profile(&config, &dir), "oneplus-11");
+
+        std::fs::write(dir.join("device-profile"), [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            effective_device_profile(&config, &dir),
+            "invalid: stored device-profile is unreadable"
+        );
+
+        let mut configured = config;
+        configured.device_profile = Some("galaxy-s23".into());
+        assert_eq!(effective_device_profile(&configured, &dir), "galaxy-s23");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

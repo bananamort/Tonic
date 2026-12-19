@@ -8,6 +8,7 @@
 
 #include "device_profile.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -37,6 +38,8 @@ struct OwnedProfile {
 struct State {
     OwnedProfile owned;
     TonicDeviceProfile view;
+    bool engine_version_set = false;
+    std::string engine_version;
 
     State()
         : owned{
@@ -120,11 +123,14 @@ extern "C" int tonic_set_device_profile(const TonicDeviceProfile* profile) {
             return -1;
         }
     }
-    if (profile->sdk_int < 33 || (profile->form_factor != 0 && profile->form_factor != 1) ||
+    const int expected_sdk =
+        std::strcmp(profile->android_release, "13") == 0
+            ? 33
+            : (std::strcmp(profile->android_release, "14") == 0 ? 34 : -1);
+    if (expected_sdk < 0 || profile->sdk_int != expected_sdk ||
+        (profile->form_factor != 0 && profile->form_factor != 1) ||
         profile->default_ram_mb <= 0 || profile->default_dpi <= 0 ||
-        std::strcmp(profile->build_type, "user") != 0 ||
-        (std::strcmp(profile->android_release, "13") != 0 &&
-         std::strcmp(profile->android_release, "14") != 0)) {
+        std::strcmp(profile->build_type, "user") != 0) {
         return -1;
     }
 
@@ -160,6 +166,16 @@ extern "C" const TonicDeviceProfile* tonic_get_device_profile(void) {
     return &state().view;
 }
 
+extern "C" int tonic_set_engine_version(const char* version) {
+    if (!version) {
+        return -1;
+    }
+    State& current = state();
+    current.engine_version = version;
+    current.engine_version_set = true;
+    return 0;
+}
+
 namespace tonic {
 
 const TonicDeviceProfile& device_profile() {
@@ -172,6 +188,17 @@ const char* device_profile_form_factor() {
 
 std::string device_sdk_version() {
     return std::to_string(device_profile().sdk_int);
+}
+
+std::string engine_version() {
+    const State& current = state();
+    if (current.engine_version_set) {
+        return current.engine_version;
+    }
+    if (const char* v = std::getenv("CORDIAL_ENGINE_VERSION")) {
+        return v;
+    }
+    return {};
 }
 
 } // namespace tonic

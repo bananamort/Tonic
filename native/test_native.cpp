@@ -43,6 +43,7 @@ int cordial_set_init_params(void* fn, const char* assets, int width, int height,
                             size_t err_len);
 size_t cordial_build_user_agent(char* buf, size_t n);
 void cordial_set_display_size(int width, int height);
+int tonic_set_engine_version(const char* version);
 }
 
 namespace {
@@ -227,6 +228,13 @@ struct InitCapture {
     bool is_touch = false;
     int viewport_width_mm = 0;
     int viewport_height_mm = 0;
+    float density = 0.0f;
+    float scaled_density = 0.0f;
+    float xdpi = 0.0f;
+    float ydpi = 0.0f;
+    int density_dpi = 0;
+    int width_pixels = 0;
+    int height_pixels = 0;
     bool captured = false;
 };
 
@@ -289,6 +297,45 @@ void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
         env->GetIntField(platform, field_id(platform_cls, "viewportWidthMm", "I"));
     g_capture.viewport_height_mm =
         env->GetIntField(platform, field_id(platform_cls, "viewportHeightMm", "I"));
+
+    auto read_display_metrics = [&](jobject metrics) {
+        assert(metrics != nullptr);
+        jclass metrics_cls = env->GetObjectClass(metrics);
+        g_capture.density =
+            env->GetFloatField(metrics, field_id(metrics_cls, "density", "F"));
+        g_capture.scaled_density =
+            env->GetFloatField(metrics, field_id(metrics_cls, "scaledDensity", "F"));
+        g_capture.xdpi =
+            env->GetFloatField(metrics, field_id(metrics_cls, "xdpi", "F"));
+        g_capture.ydpi =
+            env->GetFloatField(metrics, field_id(metrics_cls, "ydpi", "F"));
+        g_capture.density_dpi =
+            env->GetIntField(metrics, field_id(metrics_cls, "densityDpi", "I"));
+        g_capture.width_pixels =
+            env->GetIntField(metrics, field_id(metrics_cls, "widthPixels", "I"));
+        g_capture.height_pixels =
+            env->GetIntField(metrics, field_id(metrics_cls, "heightPixels", "I"));
+    };
+
+    jobject activity = env->GetObjectField(
+        params, field_id(init_cls, "vrContext", "Landroid/app/Activity;"));
+    assert(activity != nullptr);
+    jclass activity_cls = env->GetObjectClass(activity);
+    jmethodID get_display_metrics = env->GetMethodID(
+        activity_cls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+    assert(get_display_metrics != nullptr);
+    read_display_metrics(env->CallObjectMethod(activity, get_display_metrics));
+
+    jmethodID get_resources = env->GetMethodID(
+        activity_cls, "getResources", "()Landroid/content/res/Resources;");
+    assert(get_resources != nullptr);
+    jobject resources = env->CallObjectMethod(activity, get_resources);
+    assert(resources != nullptr);
+    jclass resources_cls = env->GetObjectClass(resources);
+    jmethodID resources_display_metrics = env->GetMethodID(
+        resources_cls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+    assert(resources_display_metrics != nullptr);
+    read_display_metrics(env->CallObjectMethod(resources, resources_display_metrics));
     g_capture.captured = true;
 }
 
@@ -340,15 +387,43 @@ int main() {
         assert(initial->form_factor == 0);
         const std::string initial_ua = current_ua();
         assert(initial_ua.find("Google Pixel 8; 14") != std::string::npos);
+        assert(initial_ua.find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
+               std::string::npos);
         assert(initial_ua.find("Cordial") == std::string::npos);
         assert(initial_ua.find("Windows 11 PC") == std::string::npos);
 
+        // Standalone native code still honors CORDIAL_ENGINE_VERSION until the
+        // runtime pushes the version explicitly through the FFI setter.
+        assert(setenv("CORDIAL_ENGINE_VERSION", "2.734.0.917", 1) == 0);
+        const std::string env_ua = current_ua();
+        assert(env_ua.find("ROBLOX Android App 2.734.917 Phone Hybrid()") !=
+               std::string::npos);
+        assert(tonic_set_engine_version("2.735.0.1000") == 0);
+        const std::string ffi_ua = current_ua();
+        assert(ffi_ua.find("ROBLOX Android App 2.735.1000 Phone Hybrid()") !=
+               std::string::npos);
+        assert(tonic_set_engine_version("") == 0);
+        assert(current_ua().find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
+               std::string::npos);
+        (void)unsetenv("CORDIAL_ENGINE_VERSION");
+
         TonicDeviceProfile bad = fixture_to_c(kProfiles[0]);
+        bad.android_release = "13";
+        bad.sdk_int = 34;
+        assert(tonic_set_device_profile(&bad) == -1);
+        bad.android_release = "14";
+        bad.sdk_int = 33;
+        assert(tonic_set_device_profile(&bad) == -1);
+        assert(std::strcmp(tonic_get_device_profile()->id, "pixel-8") == 0);
+
+        bad = fixture_to_c(kProfiles[0]);
         bad.sdk_int = 15;
         assert(tonic_set_device_profile(&bad) == -1);
         assert(std::strcmp(tonic_get_device_profile()->id, "pixel-8") == 0);
     }
 
+    const int desktop_width_mm = static_cast<int>(1280 * 25.4 / 96.0);
+    const int desktop_height_mm = static_cast<int>(720 * 25.4 / 96.0);
     for (const ProfileFixture& fixture : kProfiles) {
         const TonicDeviceProfile profile = fixture_to_c(fixture);
         assert(tonic_set_device_profile(&profile) == 0);
@@ -373,6 +448,10 @@ int main() {
                        "(GlobalDist; GooglePlayStore)") != std::string::npos);
         assert(ua.find("Cordial") == std::string::npos);
         assert(ua.find("Windows 11 PC") == std::string::npos);
+        const std::string resolution =
+            "1280x720; " + std::to_string(fixture.default_dpi) + "x" +
+            std::to_string(fixture.default_dpi) + "; 1280x720";
+        assert(ua.find(resolution) != std::string::npos);
         assert(g_capture.is_tablet == (fixture.form_factor == 1));
 
         // DeviceParams.
@@ -383,12 +462,23 @@ int main() {
         assert(g_capture.soc_model == fixture.soc_model);
         assert(g_capture.total_memory_mb == fixture.default_ram_mb);
 
-        // PlatformParams (Android).
-        assert(std::fabs(g_capture.dpi_scale -
-                         static_cast<float>(fixture.default_dpi) / 160.0f) < 0.001f);
+        // PlatformParams (Android): desktop 1.0 density / 160 dpi; the
+        // profile's default_dpi stays UA metadata and must not scale the UI.
+        assert(std::fabs(g_capture.dpi_scale - 1.0f) < 0.001f);
         assert(g_capture.is_keyboard);
         assert(g_capture.is_mouse);
-        assert(g_capture.viewport_width_mm > 0 && g_capture.viewport_height_mm > 0);
+        assert(g_capture.viewport_width_mm == desktop_width_mm);
+        assert(g_capture.viewport_height_mm == desktop_height_mm);
+
+        // DisplayMetrics agrees with PlatformParams and AConfiguration:
+        // 1.0 density / 160 dpiDpi, 96 dpi physical, 1280x720 pixels == dp.
+        assert(std::fabs(g_capture.density - 1.0f) < 0.001f);
+        assert(std::fabs(g_capture.scaled_density - 1.0f) < 0.001f);
+        assert(std::fabs(g_capture.xdpi - 96.0f) < 0.001f);
+        assert(std::fabs(g_capture.ydpi - 96.0f) < 0.001f);
+        assert(g_capture.density_dpi == 160);
+        assert(g_capture.width_pixels == 1280);
+        assert(g_capture.height_pixels == 720);
 
         // DeviceStaticParams via NativeGLJavaInterface.
         jclass gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
@@ -447,6 +537,24 @@ int main() {
     }
     const TonicDeviceProfile reset_profile = fixture_to_c(kProfiles[0]);
     assert(tonic_set_device_profile(&reset_profile) == 0);
+
+    {
+        // CORDIAL_DPI_SCALE remains an explicit PlatformParams.dpiScale
+        // override without changing the desktop DisplayMetrics density.
+        assert(setenv("CORDIAL_DPI_SCALE", "1.5", 1) == 0);
+        g_capture = InitCapture{};
+        char err[256] = {};
+        assert(cordial_set_init_params(reinterpret_cast<void*>(&capture_init_params),
+                                       "/tmp/tonic-assets", 1280, 720, err,
+                                       sizeof(err)) == 0);
+        assert(g_capture.captured);
+        assert(std::fabs(g_capture.dpi_scale - 1.5f) < 0.001f);
+        assert(std::fabs(g_capture.density - 1.0f) < 0.001f);
+        assert(g_capture.density_dpi == 160);
+        assert(g_capture.viewport_width_mm == desktop_width_mm);
+        assert(g_capture.viewport_height_mm == desktop_height_mm);
+        (void)unsetenv("CORDIAL_DPI_SCALE");
+    }
 
     // The adapted Cordial framework layer registers org.fmod.FMOD; its
     // supportsAAudio() predicate is backed by Tonic's silent-null AAudio sink.

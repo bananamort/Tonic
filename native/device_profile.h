@@ -37,6 +37,13 @@ int tonic_set_device_profile(const TonicDeviceProfile* profile);
 // valid until the next successful setter call.
 const TonicDeviceProfile* tonic_get_device_profile(void);
 
+// Copy the Roblox engine version string (for example "2.734.0.917") used to
+// derive the app version in the User-Agent. Returns 0 on success and -1 on a
+// null input. An empty string explicitly selects the fallback 0.0.0 app
+// version; if this setter was never called, native code falls back to reading
+// CORDIAL_ENGINE_VERSION for standalone tests.
+int tonic_set_engine_version(const char* version);
+
 #ifdef __cplusplus
 } // extern "C"
 
@@ -44,6 +51,7 @@ namespace tonic {
 const TonicDeviceProfile& device_profile();
 const char* device_profile_form_factor();
 std::string device_sdk_version();
+std::string engine_version();
 } // namespace tonic
 #endif
 

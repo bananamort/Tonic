@@ -224,16 +224,20 @@ pub fn validate(profile: &DeviceProfile) -> Result<(), String> {
             profile.id, profile.build_type
         ));
     }
-    if !matches!(profile.android_release, "13" | "14") {
+    let expected_sdk = match profile.android_release {
+        "13" => 33,
+        "14" => 34,
+        other => {
+            return Err(format!(
+                "{} android_release must be \"13\" or \"14\", got {other:?}",
+                profile.id
+            ));
+        }
+    };
+    if profile.sdk_int != expected_sdk {
         return Err(format!(
-            "{} android_release must be \"13\" or \"14\", got {:?}",
-            profile.id, profile.android_release
-        ));
-    }
-    if profile.sdk_int < 33 {
-        return Err(format!(
-            "{} sdk_int must be >= 33, got {}",
-            profile.id, profile.sdk_int
+            "{} android_release {:?} requires sdk_int {}, got {}",
+            profile.id, profile.android_release, expected_sdk, profile.sdk_int
         ));
     }
     if profile.default_ram_mb == 0 {
@@ -333,9 +337,33 @@ mod tests {
         assert!(PROFILES.iter().any(|p| p.android_release == "13"));
         assert!(PROFILES.iter().any(|p| p.android_release == "14"));
         for profile in PROFILES {
-            assert!(profile.sdk_int >= 33);
+            let expected_sdk = match profile.android_release {
+                "13" => 33,
+                "14" => 34,
+                other => panic!("unexpected release {other}"),
+            };
+            assert_eq!(profile.sdk_int, expected_sdk);
             assert_eq!(profile.build_type, "user");
         }
+    }
+
+    #[test]
+    fn android_release_and_sdk_int_must_be_paired() {
+        for (release, sdk) in [("13", 34), ("14", 33), ("12", 32), ("15", 35)] {
+            let mut bad = *default_profile();
+            bad.android_release = release;
+            bad.sdk_int = sdk;
+            let err = validate(&bad).unwrap_err();
+            assert!(
+                err.contains("android_release") || err.contains("sdk_int"),
+                "{release}/{sdk}: {err}"
+            );
+        }
+
+        let mut marshmallow = *default_profile();
+        marshmallow.android_release = "13";
+        marshmallow.sdk_int = 33;
+        validate(&marshmallow).unwrap();
     }
 
     #[test]

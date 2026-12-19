@@ -153,9 +153,11 @@ static constexpr const char kBaseUrl[] = "https://www.roblox.com/";
 
 /// The `User-Agent` the engine puts on every HTTP request it makes.
 ///
-/// Built from the active Android device profile pushed over FFI before engine
-/// init, with the same shape as the captured real client. The app version is
-/// derived from `CORDIAL_ENGINE_VERSION` (`2.734.0.917` -> `2.734.917`).
+/// Built from the active Android device profile and engine version pushed over
+/// FFI before engine init, with the same shape as the captured real client.
+/// The app version is derived from the four-part engine version
+/// (`2.734.0.917` -> `2.734.917`); `tonic::engine_version()` retains a
+/// `CORDIAL_ENGINE_VERSION` fallback for standalone native tests.
 static std::string build_user_agent() {
     const TonicDeviceProfile& profile = tonic::device_profile();
 
@@ -164,8 +166,8 @@ static std::string build_user_agent() {
     // 2.732.0.1043), dropping the third. Derived rather than hardcoded, so it
     // cannot go stale across an APK update.
     std::string app = "0.0.0";
-    if (const char* v = getenv("CORDIAL_ENGINE_VERSION")) {
-        std::string ver(v);
+    const std::string ver = tonic::engine_version();
+    if (!ver.empty()) {
         std::vector<std::string> parts;
         size_t start = 0;
         for (size_t i = 0; i <= ver.size(); ++i) {
@@ -255,20 +257,30 @@ extern "C" size_t cordial_base_url(char* buf, size_t n) {
 
 namespace cordial {
 
+// The headless desktop viewport uses Android's mdpi logical density: 1.0 at
+// 160 dpi, so one density-independent pixel is one real pixel. Physical
+// millimetres and DisplayMetrics.xdpi/ydpi use 96 dpi consistently, matching
+// PlatformParams' default viewport size. The device profile's default_dpi is
+// metadata for the User-Agent and must not scale the window laid out by
+// Roblox's UI.
+static constexpr jfloat kDesktopDensity = 1.0f;
+static constexpr jint kDesktopDensityDpi = 160;
+static constexpr jfloat kDesktopPhysicalDpi = 96.0f;
+
 /// `android.util.DisplayMetrics`
 ///
 /// The engine asks the Activity for these and reads `density` off the result.
-/// Android's density is the scale factor against 160 dpi — a desktop display at
-/// roughly 96 dpi is therefore *below* 1.0, not above it, and reporting a
-/// phone's 2.5-3.0 here would make the client lay itself out for a screen held
-/// at arm's length.
+/// Keeping density at 1.0 / densityDpi at 160 makes a 1280x720 window lay out
+/// as 1280x720 dp, matching `AConfiguration` and `PlatformParams.dpiScale`.
+/// Reporting a phone profile's 2.5-3.5 scale here would crush the logical UI
+/// to ~365x205 dp on the 1280x720 headless surface.
 class DisplayMetrics final : public Object {
 public:
-    jfloat density = 1.0f;
-    jfloat scaledDensity = 1.0f;
-    jfloat xdpi = 96.0f;
-    jfloat ydpi = 96.0f;
-    jint densityDpi = 160;
+    jfloat density = kDesktopDensity;
+    jfloat scaledDensity = kDesktopDensity;
+    jfloat xdpi = kDesktopPhysicalDpi;
+    jfloat ydpi = kDesktopPhysicalDpi;
+    jint densityDpi = kDesktopDensityDpi;
     jint widthPixels = 1280;
     jint heightPixels = 720;
 
@@ -276,11 +288,14 @@ public:
         auto p = std::make_shared<DisplayMetrics>();
         p->widthPixels = width;
         p->heightPixels = height;
-        // 1.0 means "one density-independent pixel is one real pixel", which is
-        // what a desktop window wants: no scaling, no phone-sized controls.
-        p->density = 1.0f;
-        p->scaledDensity = 1.0f;
-        p->densityDpi = 160;
+        // 1.0 at 160 dpi means "one density-independent pixel is one real
+        // pixel", which is what a desktop window wants: no scaling, no
+        // phone-sized controls.
+        p->density = kDesktopDensity;
+        p->scaledDensity = kDesktopDensity;
+        p->xdpi = kDesktopPhysicalDpi;
+        p->ydpi = kDesktopPhysicalDpi;
+        p->densityDpi = kDesktopDensityDpi;
         to_jni(env, p);
         return p;
     }
@@ -359,7 +374,7 @@ public:
     static constexpr jint kColorModeWideCgNo     = 0x01;
 
     jfloat fontScale = 1.0f;
-    jint densityDpi = 160;
+    jint densityDpi = kDesktopDensityDpi;
     jint screenWidthDp = 1280;
     jint screenHeightDp = 720;
     jint smallestScreenWidthDp = 720;
@@ -1394,7 +1409,7 @@ public:
 class PlatformParams final : public Object {
 public:
     std::shared_ptr<String> assetFolderPath;
-    jfloat dpiScale = 1.0f;
+    jfloat dpiScale = kDesktopDensity;
     jboolean isKeyboardDevice = true;
     jboolean isMouseDevice = true;
     jboolean isTouchDevice = false;
@@ -1402,7 +1417,6 @@ public:
     jint viewportHeightMm = 190;
 
     static std::shared_ptr<PlatformParams> Create(ENV* env, const char* assets, int width, int height) {
-        const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<PlatformParams>();
         p->assetFolderPath = S(assets);
         p->isKeyboardDevice = true;
@@ -1411,9 +1425,11 @@ public:
         // `CORDIAL_INPUT_TOUCH` overriding it either way.
         p->isTouchDevice = cordial::host_has_touchscreen() ? JNI_TRUE : JNI_FALSE;
         // Roblox lays its UI out in dp and picks image-asset resolutions from
-        // this. Default to the profile's density against Android's 160 dpi
-        // baseline; `CORDIAL_DPI_SCALE` remains an explicit override.
-        float scale = static_cast<float>(profile.default_dpi) / 160.0f;
+        // this. Match DisplayMetrics and AConfiguration's 1.0 density / 160
+        // dpi desktop scale; the selected profile's default_dpi remains UA
+        // metadata and must not shrink the logical viewport. CORDIAL_DPI_SCALE
+        // is an explicit local override for diagnostics.
+        float scale = kDesktopDensity;
         if (const char* v = getenv("CORDIAL_DPI_SCALE"); v && *v) {
             float parsed = strtof(v, nullptr);
             if (parsed > 0.0f && parsed <= 8.0f) {
@@ -1421,14 +1437,14 @@ public:
             } else {
                 fprintf(stderr,
                         "[android] CORDIAL_DPI_SCALE=%s is not a scale between 0 and 8;"
-                        " using profile density\n", v);
+                        " using desktop density %.1f\n", v, kDesktopDensity);
             }
         }
         p->dpiScale = scale;
-        // Physical size derived from the profile's density.
-        const double dpi = static_cast<double>(profile.default_dpi);
-        p->viewportWidthMm = static_cast<jint>(width * 25.4 / dpi);
-        p->viewportHeightMm = static_cast<jint>(height * 25.4 / dpi);
+        // Physical size uses the same 96 dpi that DisplayMetrics reports in
+        // xdpi/ydpi, so all three layers agree on the 1280x720 window.
+        p->viewportWidthMm = static_cast<jint>(width * 25.4 / kDesktopPhysicalDpi);
+        p->viewportHeightMm = static_cast<jint>(height * 25.4 / kDesktopPhysicalDpi);
         to_jni(env, p);
         return p;
     }

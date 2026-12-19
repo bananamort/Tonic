@@ -36,11 +36,12 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            // Android's density-independent pixel is 1/160 inch. A 1280x720
-            // window on a typical desktop is roughly its own size in dp, because
-            // desktop density is close to mdpi — unlike a phone, where the two
-            // differ by 2-4x. Reporting the window size directly is therefore
-            // both simplest and closest to correct.
+            // Native DisplayMetrics and PlatformParams both use density 1.0 at
+            // 160 dpi (one dp is one pixel) with 96 dpi physical dimensions.
+            // Reporting the window's pixel size directly as dp therefore keeps
+            // AConfiguration, DisplayMetrics and PlatformParams aligned while
+            // the device profile's default_dpi stays User-Agent metadata.
+            // Unlike a phone at 2.5-3.5x density, this does not crush the UI.
             screen_width_dp: 1280,
             screen_height_dp: 720,
             // Anything above 720dp wide is XLARGE to Android. A desktop window is
@@ -262,7 +263,17 @@ mod tests {
     }
 
     #[test]
-    fn screen_is_reported_as_a_large_screen() {
+    fn desktop_configuration_agrees_with_display_metrics_and_platform_params() {
+        let default = Config::default();
+        assert_eq!(
+            (default.screen_width_dp, default.screen_height_dp),
+            (1280, 720)
+        );
+        assert_eq!(default.screen_size, SCREENSIZE_XLARGE);
+
+        // Native DisplayMetrics reports density 1.0 / densityDpi 160 and
+        // PlatformParams defaults dpiScale to 1.0, so the 1280x720 window is
+        // 1280x720 dp in AConfiguration as well.
         set_screen(1280, 720);
         let config = config_new();
         assert_eq!(config_get_screen_width_dp(config), 1280);
