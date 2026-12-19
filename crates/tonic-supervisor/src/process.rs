@@ -426,26 +426,18 @@ impl Supervisor {
         }
     }
 
-    fn running_index(&self, name: &str) -> Result<usize, AdminResponse> {
-        let Some(idx) = self.find_instance(name) else {
-            return Err(unknown_instance(name));
+    fn forward_to_worker(&mut self, mut stream: UnixStream, name: String, request: ControlRequest) {
+        let Some(idx) = self.find_instance(&name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(&name));
+            return;
         };
         if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-            return Err(AdminResponse::Error {
+            let response = AdminResponse::Error {
                 message: format!("instance {name:?} is not running"),
-            });
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
         }
-        Ok(idx)
-    }
-
-    fn forward_to_worker(&mut self, mut stream: UnixStream, name: String, request: ControlRequest) {
-        let idx = match self.running_index(&name) {
-            Ok(idx) => idx,
-            Err(response) => {
-                let _ = write_frame(&mut stream, &response);
-                return;
-            }
-        };
         let socket = self.instances[idx].paths.control_socket.clone();
         self.spawn_ipc_reply(stream, move || {
             match send_control_timeout(&socket, &request, ADMIN_IPC_TIMEOUT) {
