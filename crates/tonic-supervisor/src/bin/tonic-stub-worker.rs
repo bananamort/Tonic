@@ -36,6 +36,7 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
 const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Debug)]
 struct Args {
     profile: String,
     control_socket: Option<PathBuf>,
