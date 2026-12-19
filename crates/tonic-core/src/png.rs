@@ -2,24 +2,11 @@
 //!
 //! Screenshots come out of GL in bottom-up rows; [`flip_vertical_rgba`] turns
 //! them into ordinary top-down RGBA, and [`encode_rgba_png`] writes a standard
-//! 8-bit RGBA PNG using the system zlib (already required by the container)
-//! for IDAT compression. No image crate is pulled in for this one format.
-
-use std::ffi::{c_int, c_ulong};
+//! 8-bit RGBA PNG using the pure-Rust deflate implementation already in the
+//! dependency tree (`miniz_oxide`, via `zip`/`flate2`) for IDAT compression.
+//! No image crate or FFI is pulled into the safe control-plane crate.
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-#[allow(unsafe_code)]
-extern "C" {
-    fn compressBound(source_len: c_ulong) -> c_ulong;
-    fn compress2(
-        dest: *mut u8,
-        dest_len: *mut c_ulong,
-        source: *const u8,
-        source_len: c_ulong,
-        level: c_int,
-    ) -> c_int;
-}
 
 fn pixel_len(width: usize, height: usize) -> Result<usize, String> {
     if width == 0 || height == 0 {
@@ -61,37 +48,8 @@ pub fn flip_vertical_rgba(
     Ok(out)
 }
 
-#[allow(unsafe_code)]
-fn zlib_compress(input: &[u8]) -> Result<Vec<u8>, String> {
-    let source_len = c_ulong::try_from(input.len())
-        .map_err(|_| "PNG scanline data is too large for zlib".to_string())?;
-    // SAFETY: `compressBound` is a pure calculation over the length value.
-    let bound = unsafe { compressBound(source_len) };
-    let capacity = usize::try_from(bound)
-        .map_err(|_| "zlib compressBound does not fit in memory".to_string())?;
-    let mut out = vec![0u8; capacity];
-    let mut out_len = bound;
-    // SAFETY: `input` and `out` are live slices for the lengths passed, and
-    // `out` is at least `compressBound(input.len())` bytes per zlib's contract.
-    let rc = unsafe {
-        compress2(
-            out.as_mut_ptr(),
-            &mut out_len,
-            input.as_ptr(),
-            source_len,
-            6,
-        )
-    };
-    if rc != 0 {
-        return Err(format!("zlib compress2 failed with status {rc}"));
-    }
-    let out_len = usize::try_from(out_len)
-        .map_err(|_| "zlib compressed length does not fit in memory".to_string())?;
-    if out_len > out.len() {
-        return Err("zlib reported a compressed length past the output buffer".into());
-    }
-    out.truncate(out_len);
-    Ok(out)
+fn zlib_compress(input: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(input, 6)
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -142,7 +100,7 @@ pub fn encode_rgba_png(
         let start = y * row_bytes;
         scanlines.extend_from_slice(&top_down_rgba[start..start + row_bytes]);
     }
-    let compressed = zlib_compress(&scanlines)?;
+    let compressed = zlib_compress(&scanlines);
 
     let mut out = Vec::with_capacity(8 + 25 + 12 + compressed.len() + 12);
     out.extend_from_slice(&PNG_SIGNATURE);
@@ -174,32 +132,10 @@ pub fn encode_bottom_up_rgba_png(
 mod tests {
     use super::*;
 
-    #[allow(unsafe_code)]
-    extern "C" {
-        fn uncompress(
-            dest: *mut u8,
-            dest_len: *mut c_ulong,
-            source: *const u8,
-            source_len: c_ulong,
-        ) -> c_int;
-    }
-
-    #[allow(unsafe_code)]
     fn zlib_uncompress(input: &[u8], expected_len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; expected_len];
-        let mut out_len = c_ulong::try_from(expected_len).unwrap();
-        // SAFETY: all buffers are live for the lengths passed; zlib writes at
-        // most `out_len` bytes and updates `out_len`.
-        let rc = unsafe {
-            uncompress(
-                out.as_mut_ptr(),
-                &mut out_len,
-                input.as_ptr(),
-                c_ulong::try_from(input.len()).unwrap(),
-            )
-        };
-        assert_eq!(rc, 0, "zlib uncompress failed");
-        assert_eq!(out_len as usize, expected_len);
+        let out = miniz_oxide::inflate::decompress_to_vec_zlib(input)
+            .expect("miniz_oxide decompress_to_vec_zlib failed");
+        assert_eq!(out.len(), expected_len);
         out
     }
 
