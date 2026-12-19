@@ -14,6 +14,7 @@ pub const USAGE: &str = "\
 usage:
   tonic-runtime [--smoke]
   tonic-runtime fetch-apk [--apk-url <https-url>] [--sha256 <sha256:hex>] [--dest <dir>]
+  tonic-runtime verify-screenshot --socket <path>
   tonic-runtime --lib-dir <dir> [engine options]
 
 engine options:
@@ -47,6 +48,9 @@ control socket operations:
   the current EGL display allows; an active OS window refuses minimal and asks
   for a restart), Screenshot (cpu-render only; PNG saved owner-only under
   <profile>/screenshots/), Shutdown.
+  verify-screenshot --socket <path> sends ControlRequest::Screenshot, checks
+  the PNG signature, IHDR dimensions, byte count and that its pixels are not
+  all identical or zero, prints sanitized stats, and deletes the file.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +80,7 @@ pub struct EngineOptions {
 pub enum Command {
     Smoke,
     FetchApk(FetchApkOptions),
+    VerifyScreenshot { socket: std::path::PathBuf },
     Engine(EngineOptions),
     Help,
 }
@@ -100,8 +105,28 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "-h" | "--help" => Ok(Command::Help),
         "fetch-apk" => parse_fetch(&mut iter),
+        "verify-screenshot" => parse_verify_screenshot(&mut iter),
         _ => parse_engine(first, &mut iter),
     }
+}
+
+fn parse_verify_screenshot(iter: &mut ArgIter<'_>) -> Result<Command, String> {
+    let mut socket = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--socket" => {
+                let raw = value(iter, "--socket")?;
+                if raw.is_empty() {
+                    return Err("--socket needs a path".into());
+                }
+                socket = Some(std::path::PathBuf::from(raw));
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => return Err(format!("unrecognised verify-screenshot argument: {other}")),
+        }
+    }
+    let socket = socket.ok_or("--socket is required")?;
+    Ok(Command::VerifyScreenshot { socket })
 }
 
 fn parse_fetch(iter: &mut ArgIter<'_>) -> Result<Command, String> {
@@ -335,6 +360,26 @@ pub fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        Ok(Command::VerifyScreenshot { socket }) => {
+            match crate::control::verify_screenshot_socket(&socket) {
+                Ok(stats) => {
+                    println!(
+                        "[live] screenshot verified: width={} height={} bytes={} pixels={} distinct_colors={} non_zero_pixels={}",
+                        stats.width,
+                        stats.height,
+                        stats.bytes,
+                        stats.pixels,
+                        stats.distinct_colors,
+                        stats.non_zero_pixels
+                    );
+                    0
+                }
+                Err(err) => {
+                    eprintln!("[live] screenshot verification failed: {err}");
+                    1
+                }
+            }
+        }
         Ok(Command::Engine(opt)) => crate::engine::run(opt),
         Err(err) => {
             eprintln!("error: {err}\n");
@@ -574,6 +619,19 @@ mod tests {
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn verify_screenshot_flags_parse() {
+        assert_eq!(
+            parse_args(&args(&["verify-screenshot", "--socket", "/tmp/live.sock"])).unwrap(),
+            Command::VerifyScreenshot {
+                socket: std::path::PathBuf::from("/tmp/live.sock")
+            }
+        );
+        assert!(parse_args(&args(&["verify-screenshot"])).is_err());
+        assert!(parse_args(&args(&["verify-screenshot", "--socket", ""])).is_err());
+        assert!(parse_args(&args(&["verify-screenshot", "--socket", "x", "extra"])).is_err());
     }
 
     #[test]

@@ -54,7 +54,13 @@ impl JoinUrl {
         )
     }
 
-    fn parameter_names(&self) -> Vec<&str> {
+    /// The parameter names in this link, in the order they appear, and nothing
+    /// else. Values (private-server codes, sign-in tickets) never leave this
+    /// method.
+    ///
+    /// Fails closed in both directions: a token with no separator is dropped,
+    /// and anything that does not look like an identifier is dropped too.
+    pub fn parameter_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = match self.desktop_payload() {
             Some(payload) => payload
                 .split('+')
@@ -420,6 +426,14 @@ mod tests {
         assert!(!d.contains("SECRETVALUE"), "{d}");
         assert!(!d.contains("1818"), "{d}");
         assert!(!format!("{u:?}").contains("SECRETVALUE"));
+    }
+
+    #[test]
+    fn parameter_names_are_visible_without_values() {
+        let u = validate("roblox://experiences/start?placeId=1&ticket=SECRETVALUE").unwrap();
+        assert_eq!(u.parameter_names(), vec!["placeId", "ticket"]);
+        let u = validate(SAMPLE).unwrap();
+        assert_eq!(u.parameter_names(), vec!["placeId", "launchData"]);
     }
 
     #[test]

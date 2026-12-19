@@ -43,7 +43,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 - **Phase 2 — Cheap-VPS CPU Tuning (done):** Expose all tuning levers as user-configurable CLI/profile settings with sensible defaults: selectable/overridable low-detail FastFlags preset (`--flags-preset` + `flags.json` / `TONIC_FLAGS`), configurable frame pacing (`--fps` driving scheduler + native pacing), configurable render target size / internal downscaling, virtual viewport, and draw/swap skipping, plus configurable/reported per-instance vCPU % and RSS telemetry.
 - **Phase 3 — Multi-Instance Orchestrator (done):** Add Rust supervisor, isolated per-instance dirs, Unix control sockets, restart policies, and per-instance proxy support; verify `N` concurrent instances without collisions.
 - **Phase 4 — Windowed CPU Display Mode (done):** Implement windowed CPU rendering (`cpu-render` presenting onto a standard X11/Wayland display with input forwarding when `DISPLAY`/`WAYLAND_DISPLAY` is set, plus CLI PNG screenshot readback) alongside headless `minimal` mode — no browser UI or built-in VNC.
-- **Phase 5 — `arm64` Parity:** Complete/verify Bionic TLS (`TPIDR_EL0`) and `R_AARCH64_*` relocations + `arm64-v8a` APK pipeline on `ubuntu-24.04-arm` (4 KB-page ARM64 Linux).
+- **Phase 5 — `arm64` Parity (done):** Complete/verify Bionic TLS (`TPIDR_EL0`) and `R_AARCH64_*` relocations + `arm64-v8a` APK pipeline on `ubuntu-24.04-arm` (4 KB-page ARM64 Linux).
 
 ## First Steps in New Workspace
 
