@@ -54,8 +54,6 @@ constexpr EGLint kEglWindowBit = 0x0004;
 constexpr EGLint kEglPbufferBit = 0x0001;
 constexpr EGLint kEglWidth = 0x3057;
 constexpr EGLint kEglHeight = 0x3056;
-constexpr EGLenum kEglPlatformX11Ext = 0x31D5;
-constexpr EGLenum kEglPlatformWaylandKhr = 0x31D8;
 constexpr EGLenum kEglPlatformSurfacelessMesa = 0x31DD;
 
 constexpr uint32_t kGlRgba = 0x1908;

@@ -16,8 +16,26 @@ if(NOT TONIC_LINKER_DIR)
   set(TONIC_LINKER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mcpelauncher-linker)
 endif()
 
+# Keep -Werror on Tonic's own targets without letting warnings from third_party
+# headers fail Tonic compilation.
+function(tonic_mark_imported_includes_system target)
+  get_target_property(_tonic_dirs ${target} INTERFACE_INCLUDE_DIRECTORIES)
+  if(_tonic_dirs)
+    set_target_properties(${target} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "")
+    foreach(_tonic_dir IN LISTS _tonic_dirs)
+      if(_tonic_dir MATCHES "^\\$<")
+        target_include_directories(${target} SYSTEM INTERFACE "${_tonic_dir}")
+      else()
+        target_include_directories(${target} SYSTEM INTERFACE
+          "$<BUILD_INTERFACE:${_tonic_dir}>")
+      endif()
+    endforeach()
+  endif()
+endfunction()
+
 add_subdirectory(${TONIC_LINKER_DIR}
                  ${CMAKE_CURRENT_BINARY_DIR}/mcpelauncher-linker)
+tonic_mark_imported_includes_system(linker)
 
 # Override upstream PATH_MAX=256 so fortified glibc realpath/readlink calls on
 # host paths do not abort on stack buffer checks.
@@ -45,6 +63,7 @@ target_compile_options(logger PRIVATE -Wall -Wextra -Werror)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
                  ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
+tonic_mark_imported_includes_system(jnivm)
 
 add_library(tonic_egl_headless STATIC egl_headless.cpp egl_window.cpp)
 target_link_libraries(tonic_egl_headless PUBLIC ${CMAKE_DL_LIBS} pthread)
