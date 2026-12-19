@@ -54,16 +54,24 @@ commands:
       and respawn it without affecting siblings.
   add --config <instance.json> [--root <dir>] [--socket <path>] [--json]
       Validate one instance JSON, prepare its isolated paths and start it.
+      A failed spawn rolls back only a directory it created; pre-existing
+      profile data is preserved.
   remove <name> [--root <dir>] [--socket <path>] [--json]
-      Cleanly stop one instance and remove its state directory without
-      affecting siblings.
+      Cleanly stop one instance, drop it from the supervisor, and remove only
+      transient runtime files (stale control.sock, .lock, supervisor-state.json)
+      without affecting siblings or deleting profile data (cookies,
+      device-profile, session data, logs, screenshots).
   send-key <name> --evdev-code <n> --down|--up [--modifiers <mask>]
            [--root <dir>] [--socket <path>] [--json]
       Queue a headless key event (drained on the worker pump thread).
+      --modifiers is the Android KeyEvent META_* bitmask
+      (1=shift, 2=alt, 0x1000=ctrl, 0x100000=caps).
   send-mouse <name> --action move|button-down|button-up|wheel --x <f> --y <f>
              [--dx <f>] [--dy <f>] [--button <mask>] [--wheel <f>]
              [--root <dir>] [--socket <path>] [--json]
-      Queue a headless mouse event.
+      Queue a headless mouse event. --button is the Android
+      MotionEvent.BUTTON_* bitmask
+      (1=primary, 2=secondary, 4=tertiary, 8=back, 16=forward).
   send-text <name> --text <string> [--submit] [--root <dir>] [--socket <path>] [--json]
       Type UTF-8 text into the focused worker text box and optionally submit;
       text is bounded, must not contain NUL, and is never logged.
@@ -237,9 +245,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--job-id" => {
                 let value = take_value(args, &mut i, "--job-id")?;
-                if value.is_empty() {
-                    return Err("--job-id needs a value".into());
-                }
+                validate_launch_field("job_id", &value).map_err(|e| format!("--job-id: {e}"))?;
                 parsed.job_id = Some(value);
                 i += 1;
             }
@@ -986,11 +992,23 @@ mod tests {
                 "--y",
                 "2",
             ],
+            vec!["launch", "a", "--place-id", "1", "--job-id", ""],
+            vec!["launch", "a", "--place-id", "1", "--job-id", "bad\nid"],
             vec!["launch", "a", "--place-id", "1", "--access-code", ""],
             vec!["launch", "a", "--place-id", "1", "--link-code", "bad\ncode"],
         ] {
             assert!(parse(&args(&bad)).is_err(), "{bad:?}");
         }
+        let long_job = "x".repeat(257);
+        assert!(parse(&args(&[
+            "launch",
+            "a",
+            "--place-id",
+            "1",
+            "--job-id",
+            long_job.as_str()
+        ]))
+        .is_err());
         assert!(dispatch(&args(&["status"])).is_err());
         assert!(dispatch(&args(&["list"])).is_err());
         assert!(dispatch(&args(&["launch", "a"])).is_err());
@@ -1026,6 +1044,11 @@ mod tests {
             "--access-code",
             "--link-code",
             "never logged",
+            "META_*",
+            "1=shift, 2=alt, 0x1000=ctrl, 0x100000=caps",
+            "MotionEvent.BUTTON_*",
+            "1=primary, 2=secondary, 4=tertiary, 8=back, 16=forward",
+            "profile data is preserved",
         ] {
             assert!(USAGE.contains(needle), "usage missing {needle:?}");
         }

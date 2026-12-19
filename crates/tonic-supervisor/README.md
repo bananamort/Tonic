@@ -64,8 +64,12 @@ tonic-supervisor --root /srv/tonic/instances stop
 Those codes, `send-text` contents, proxy URLs and cookie values are never
 logged. `add --config <instance.json>` accepts one instance object with the
 same schema as a manifest entry, validates it with the manifest rules, prepares
-its isolated directory and starts it; `remove <name>` stops that worker cleanly
-and deletes its directory without touching siblings.
+its isolated directory and starts it; `remove <name>` stops that worker cleanly,
+drops it from the supervisor, and removes only transient runtime files (stale
+`control.sock`, `.lock`, `supervisor-state.json`) without touching siblings. The
+profile directory is preserved: cookies, `device-profile`, session data, logs,
+and screenshots remain on disk for inspection or re-adding. A failed `add`
+rolls back only a directory it created, never a pre-existing profile.
 
 `screenshot <name>` forwards to a running cpu-render worker and returns the
 owner-only (`0600`) PNG path, dimensions and byte count saved under

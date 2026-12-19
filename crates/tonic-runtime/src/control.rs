@@ -986,6 +986,21 @@ mod tests {
             ),
             ControlResponse::Error { message } if message.contains("button")
         ));
+        assert!(matches!(
+            request(
+                &path,
+                &ControlRequest::SendMouse {
+                    action: MouseAction::ButtonDown,
+                    x: 10.0,
+                    y: 20.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    button: 0,
+                    wheel: 0.0,
+                }
+            ),
+            ControlResponse::Error { message } if message.contains("button")
+        ));
         assert_eq!(
             request(
                 &path,

@@ -88,7 +88,7 @@ pub fn validate_send_key(evdev_code: i32, modifiers: i32) -> Result<(), String> 
 /// Check finite coordinates and button bounds for a [`ControlRequest::SendMouse`]
 /// payload.
 pub fn validate_send_mouse(
-    _action: MouseAction,
+    action: MouseAction,
     x: f32,
     y: f32,
     dx: f32,
@@ -103,6 +103,9 @@ pub fn validate_send_mouse(
     }
     if !(0..=0x1f).contains(&button) {
         return Err(format!("button {button} is out of range 0..=31"));
+    }
+    if matches!(action, MouseAction::ButtonDown | MouseAction::ButtonUp) && button == 0 {
+        return Err("button must be non-zero for button-down/button-up".into());
     }
     Ok(())
 }
@@ -460,10 +463,12 @@ mod tests {
             assert!(validate_send_mouse(MouseAction::Move, 0.0, 0.0, 0.0, bad, 0, 0.0).is_err());
             assert!(validate_send_mouse(MouseAction::Wheel, 0.0, 0.0, 0.0, 0.0, 0, bad).is_err());
         }
-        assert!(validate_send_mouse(MouseAction::ButtonDown, 1.0, 2.0, 0.0, 0.0, 0, 0.0).is_ok());
+        assert!(validate_send_mouse(MouseAction::ButtonDown, 1.0, 2.0, 0.0, 0.0, 0, 0.0).is_err());
+        assert!(validate_send_mouse(MouseAction::ButtonUp, 1.0, 2.0, 0.0, 0.0, 0, 0.0).is_err());
         assert!(validate_send_mouse(MouseAction::ButtonUp, 1.0, 2.0, 0.0, 0.0, 32, 0.0).is_err());
         assert!(validate_send_mouse(MouseAction::Move, 1.0, 2.0, 3.0, 4.0, 0, 0.0).is_ok());
         assert!(validate_send_mouse(MouseAction::ButtonDown, 1.0, 2.0, 0.0, 0.0, 1, 0.0).is_ok());
+        assert!(validate_send_mouse(MouseAction::ButtonUp, 1.0, 2.0, 0.0, 0.0, 2, 0.0).is_ok());
         assert!(validate_send_mouse(MouseAction::Wheel, 1.0, 2.0, 0.0, 0.0, 0, 1.0).is_ok());
 
         let ok_text = "é".repeat(MAX_SEND_TEXT_BYTES / 2);

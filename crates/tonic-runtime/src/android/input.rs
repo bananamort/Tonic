@@ -91,6 +91,30 @@ pub fn keysym_to_android(keysym: c_ulong) -> Option<i32> {
         0x30..=0x39 => 7 + (k - 0x30) as i32,  // 0..9 -> AKEYCODE_0..9
         0x61..=0x7a => 29 + (k - 0x61) as i32, // a..z -> AKEYCODE_A..Z
         0x41..=0x5a => 29 + (k - 0x41) as i32, // A..Z (shifted) -> the same keycodes
+        // Shifted ASCII punctuation -> the same base keycodes as the unshifted
+        // keys, mirroring A..Z above so SendKey and windowed shifted keys reach
+        // deliver_key instead of being dropped by this table.
+        0x0021 => 8,  // ! -> 1
+        0x0040 => 9,  // @ -> 2
+        0x0023 => 10, // # -> 3
+        0x0024 => 11, // $ -> 4
+        0x0025 => 12, // % -> 5
+        0x005e => 13, // ^ -> 6
+        0x0026 => 14, // & -> 7
+        0x002a => 15, // * -> 8
+        0x0028 => 16, // ( -> 9
+        0x0029 => 7,  // ) -> 0
+        0x005f => 69, // _ -> minus
+        0x002b => 70, // + -> equal
+        0x007b => 71, // { -> bracketleft
+        0x007d => 72, // } -> bracketright
+        0x007c => 73, // | -> backslash
+        0x003a => 74, // : -> semicolon
+        0x0022 => 75, // " -> apostrophe
+        0x003c => 55, // < -> comma
+        0x003e => 56, // > -> period
+        0x003f => 76, // ? -> slash
+        0x007e => 68, // ~ -> grave
         // F1..F12. `XK_F1` is 0xffbe and `AKEYCODE_F1` is 131, both
         // contiguous, so one range covers the row. Absent until now, and their
         // absence dropped the whole function row before it reached the engine
@@ -2570,10 +2594,11 @@ fn enter_belongs_to_editor(
 /// had a press for, and a press forwarded before focus must still be released.
 static WITHHELD_ENTERS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// Decide, for one Enter transition arriving at the Wayland keyboard, whether
+/// Decide, for one Enter transition arriving at the shared key path, whether
 /// the editor consumes it; `true` means it must not reach the engine by any
-/// path. Only the Wayland path asks: on X11 the editor is its own GTK window
-/// (ADR-062), which takes Enter itself and calls `return_pressed`.
+/// path. The shared key path asks before checking focus so a release still
+/// clears the withheld entry after a blur; on X11 the editor is its own GTK
+/// window (ADR-062), which takes Enter itself and calls `return_pressed`.
 pub fn editor_consumes_enter(down: bool, evdev: i32) -> bool {
     if !evdev_is_enter(evdev) || keys_to_game_while_typing() {
         return false;
@@ -2764,10 +2789,13 @@ pub fn text_edit_key(
 /// Push the whole field contents to both the AGDK text-input event and the
 /// native `syncTextbox`/`nativePassText` path. Never logs the text.
 pub fn push_editor_text(handle: i64, which: i64, text: &str, caret: i32) {
-    if let Err(e) = tonic_linker_sys::game_activity::text_input(handle, text, caret, caret) {
-        if trace_text() {
-            eprintln!("[cordial] text_input failed: {e}");
+    if handle != 0 {
+        if let Err(e) = tonic_linker_sys::game_activity::text_input(handle, text, caret, caret) {
+            if trace_text() {
+                eprintln!("[cordial] text_input failed: {e}");
+            }
         }
+        deliver_surface_redraw(handle);
     }
     pass_text(which, text, caret);
 }
@@ -2827,20 +2855,22 @@ fn handle_editor_key(
     meta: i32,
 ) -> bool {
     let ks = keysym as u32;
-    if evdev_is_enter(evdev) {
-        if editor_consumes_enter(down, evdev) {
-            if down {
-                let multiline = tonic_linker_sys::game_activity::focused_textbox_info()
-                    .is_some_and(|info| info.multiline != 0);
-                if multiline {
-                    apply_editor_edit(handle, which, Edit::InsertLines("\n"));
-                } else {
-                    submit_focused_textbox(handle, which);
-                }
-            }
-            return true;
+    let caret = if evdev == 105 || ks == 0xff51 {
+        Some(Caret::Left)
+    } else if evdev == 106 || ks == 0xff53 {
+        Some(Caret::Right)
+    } else if evdev == 102 || ks == 0xff50 {
+        Some(Caret::Home)
+    } else if evdev == 107 || ks == 0xff57 {
+        Some(Caret::End)
+    } else {
+        None
+    };
+    if let Some(to) = caret {
+        if down {
+            apply_editor_edit(handle, which, Edit::Move(to));
         }
-        return false;
+        return true;
     }
     if evdev == 14 || ks == 0xff08 {
         if down {
@@ -2872,6 +2902,20 @@ pub fn handle_key_event(
     meta: i32,
     now_ms: i64,
 ) {
+    if evdev_is_enter(evdev) && editor_consumes_enter(down, evdev) {
+        if down {
+            if let Some(which) = tonic_linker_sys::game_activity::focused_textbox() {
+                let multiline = tonic_linker_sys::game_activity::focused_textbox_info()
+                    .is_some_and(|info| info.multiline != 0);
+                if multiline {
+                    apply_editor_edit(handle, which, Edit::InsertLines("\n"));
+                } else {
+                    submit_focused_textbox(handle, which);
+                }
+            }
+        }
+        return;
+    }
     if let Some(which) = tonic_linker_sys::game_activity::focused_textbox() {
         if handle_editor_key(handle, which, down, keysym, evdev, unicode, meta) {
             return;
@@ -4413,6 +4457,184 @@ mod tests {
         handle_key_event(0, false, 0xff0d, 28, '\r' as i32, 0, 9);
         assert_eq!(text_buffer_peek(), ("ab\n".to_string(), 3));
         tonic_linker_sys::game_activity::test_blur_textbox();
+    }
+
+    #[test]
+    fn enter_key_up_stays_withheld_across_blur_and_clears_state() {
+        let _focus_lock = FOCUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue_lock = crate::android::display::QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let handle = 4245;
+        let multiline = tonic_linker_sys::game_activity::RawTextBoxInfo {
+            multiline: 1,
+            ..Default::default()
+        };
+        {
+            let mut withheld = WITHHELD_ENTERS.lock().unwrap_or_else(|e| e.into_inner());
+            withheld.retain(|&code| code != 28 && code != 96);
+        }
+        tonic_linker_sys::game_activity::test_focus_textbox(handle, "", multiline);
+
+        // Enter-down is consumed by the editor and remembered as withheld.
+        handle_key_event(0, true, 0xff0d, 28, '\r' as i32, 0, 1);
+        assert_eq!(text_buffer_peek(), ("\n".to_string(), 1));
+        assert!(WITHHELD_ENTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&28));
+
+        // The box loses focus before the release, as hideKeyboard may do.
+        tonic_linker_sys::game_activity::test_blur_textbox();
+        assert_eq!(tonic_linker_sys::game_activity::focused_textbox(), None);
+
+        // Enter-up must still be consumed so the withheld entry pops and the
+        // release never leaks to the game path.
+        handle_key_event(0, false, 0xff0d, 28, '\r' as i32, 0, 2);
+        assert!(
+            !WITHHELD_ENTERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&28),
+            "withheld Enter leaked after blur"
+        );
+        assert!(!KEYS_HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&28));
+
+        // Same for the keypad Enter evdev code.
+        tonic_linker_sys::game_activity::test_focus_textbox(handle, "", multiline);
+        handle_key_event(0, true, 0xff8d, 96, '\r' as i32, 0, 4);
+        assert!(WITHHELD_ENTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&96));
+        tonic_linker_sys::game_activity::test_blur_textbox();
+        handle_key_event(0, false, 0xff8d, 96, '\r' as i32, 0, 5);
+        assert!(!WITHHELD_ENTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&96));
+        assert!(!KEYS_HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&96));
+    }
+
+    #[test]
+    fn focused_box_caret_moves_support_mid_string_edits() {
+        let _focus_lock = FOCUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue_lock = crate::android::display::QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let handle = 4246;
+        let info = tonic_linker_sys::game_activity::RawTextBoxInfo::default();
+        tonic_linker_sys::game_activity::test_focus_textbox(handle, "", info);
+        assert!(type_text_into_focused(0, "abcd", false));
+
+        let key = |down: bool, keysym: c_ulong, evdev: i32, unicode: i32, meta: i32, t: i64| {
+            handle_key_event(0, down, keysym, evdev, unicode, meta, t);
+        };
+
+        // Left then insert at the caret (mid-string).
+        key(true, 0xff51, 105, 0, 0, 1);
+        key(false, 0xff51, 105, 0, 0, 2);
+        assert_eq!(text_buffer_peek(), ("abcd".to_string(), 3));
+        key(true, 'X' as c_ulong, 45, 'X' as i32, META_SHIFT_ON, 3);
+        key(false, 'X' as c_ulong, 45, 'X' as i32, META_SHIFT_ON, 4);
+        assert_eq!(text_buffer_peek(), ("abcXd".to_string(), 4));
+
+        // Home then insert at the start.
+        key(true, 0xff50, 102, 0, 0, 5);
+        key(false, 0xff50, 102, 0, 0, 6);
+        assert_eq!(text_buffer_peek(), ("abcXd".to_string(), 0));
+        key(true, 'Y' as c_ulong, 21, 'Y' as i32, META_SHIFT_ON, 7);
+        key(false, 'Y' as c_ulong, 21, 'Y' as i32, META_SHIFT_ON, 8);
+        assert_eq!(text_buffer_peek(), ("YabcXd".to_string(), 1));
+
+        // Right, Backspace and Delete edit around the moved caret.
+        key(true, 0xff53, 106, 0, 0, 9);
+        key(false, 0xff53, 106, 0, 0, 10);
+        assert_eq!(text_buffer_peek(), ("YabcXd".to_string(), 2));
+        key(true, 0xff08, 14, 0, 0, 11);
+        key(false, 0xff08, 14, 0, 0, 12);
+        assert_eq!(text_buffer_peek(), ("YbcXd".to_string(), 1));
+        key(true, 0xffff, 111, 0, 0, 13);
+        key(false, 0xffff, 111, 0, 0, 14);
+        assert_eq!(text_buffer_peek(), ("YcXd".to_string(), 1));
+
+        // End and append at the end.
+        key(true, 0xff57, 107, 0, 0, 15);
+        key(false, 0xff57, 107, 0, 0, 16);
+        assert_eq!(text_buffer_peek(), ("YcXd".to_string(), 4));
+        key(true, 'Z' as c_ulong, 44, 'Z' as i32, META_SHIFT_ON, 17);
+        key(false, 'Z' as c_ulong, 44, 'Z' as i32, META_SHIFT_ON, 18);
+        assert_eq!(text_buffer_peek(), ("YcXdZ".to_string(), 5));
+
+        // Evdev-only transitions (keysym 0, as from SendKey) reach the same
+        // caret actions.
+        key(true, 0, 105, 0, 0, 19);
+        key(false, 0, 105, 0, 0, 20);
+        assert_eq!(text_buffer_peek(), ("YcXdZ".to_string(), 4));
+        key(true, 0, 106, 0, 0, 21);
+        assert_eq!(text_buffer_peek(), ("YcXdZ".to_string(), 5));
+        key(true, 0, 102, 0, 0, 22);
+        assert_eq!(text_buffer_peek(), ("YcXdZ".to_string(), 0));
+        key(true, 0, 107, 0, 0, 23);
+        assert_eq!(text_buffer_peek(), ("YcXdZ".to_string(), 5));
+        for code in [105, 106, 102, 107] {
+            assert!(!KEYS_HELD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&code));
+        }
+        tonic_linker_sys::game_activity::test_blur_textbox();
+    }
+
+    #[test]
+    fn shifted_symbols_map_to_base_android_keycodes() {
+        let pairs = [
+            ('!', '1'),
+            ('@', '2'),
+            ('#', '3'),
+            ('$', '4'),
+            ('%', '5'),
+            ('^', '6'),
+            ('&', '7'),
+            ('*', '8'),
+            ('(', '9'),
+            (')', '0'),
+            ('_', '-'),
+            ('+', '='),
+            ('{', '['),
+            ('}', ']'),
+            ('|', '\\'),
+            (':', ';'),
+            ('"', '\''),
+            ('<', ','),
+            ('>', '.'),
+            ('?', '/'),
+            ('~', '`'),
+        ];
+        for (shifted, base) in pairs {
+            assert_eq!(
+                keysym_with_modifiers(base as c_ulong, META_SHIFT_ON),
+                shifted as c_ulong,
+                "modifier mapping for {base:?}"
+            );
+            let base_code = keysym_to_android(base as c_ulong);
+            assert!(base_code.is_some(), "base {base:?} dropped");
+            assert_eq!(
+                keysym_to_android(shifted as c_ulong),
+                base_code,
+                "shifted {shifted:?} should map to the base keycode"
+            );
+        }
+        assert_eq!(keysym_to_android('!' as c_ulong), Some(8));
+        assert_eq!(keysym_to_android(')' as c_ulong), Some(7));
+        assert_eq!(keysym_to_android('?' as c_ulong), Some(76));
+        assert_eq!(keysym_to_android('~' as c_ulong), Some(68));
     }
 
     #[test]

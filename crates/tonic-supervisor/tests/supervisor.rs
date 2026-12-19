@@ -1347,13 +1347,39 @@ fn lifecycle_mode_hot_add_remove_input_and_redaction() {
     assert_eq!(gamma_summary.pid, Some(gamma_pid));
     assert_eq!(gamma_summary.state, "running");
 
-    // Hot remove: beta stops cleanly and its directory disappears; siblings
-    // keep their pids.
+    // Hot remove: beta stops cleanly and is dropped from the supervisor, but
+    // its persistent profile files survive.
+    let beta_dir = root.join("beta");
+    std::fs::create_dir_all(beta_dir.join("screenshots")).unwrap();
+    std::fs::write(beta_dir.join("device-profile"), "pixel-7a\n").unwrap();
+    std::fs::write(beta_dir.join("cookies.db"), "cookie-jar").unwrap();
+    std::fs::write(beta_dir.join("data/session.dat"), "session-state").unwrap();
+    std::fs::write(beta_dir.join("screenshots/shot.png"), "png").unwrap();
     let remove_out = cli_json(&["--root", &root_s, "remove", "beta"]);
     assert_eq!(remove_out["status"], "ok");
-    assert!(wait_until(Duration::from_secs(5), || {
-        pid_gone(beta_pid) && !root.join("beta").exists()
-    }));
+    assert!(wait_until(Duration::from_secs(5), || pid_gone(beta_pid)));
+    assert!(
+        beta_dir.is_dir(),
+        "remove must preserve the profile directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(beta_dir.join("device-profile")).unwrap(),
+        "pixel-7a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(beta_dir.join("cookies.db")).unwrap(),
+        "cookie-jar"
+    );
+    assert_eq!(
+        std::fs::read_to_string(beta_dir.join("data/session.dat")).unwrap(),
+        "session-state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(beta_dir.join("screenshots/shot.png")).unwrap(),
+        "png"
+    );
+    assert!(beta_dir.join("worker.log").exists());
+    assert!(!beta_dir.join("control.sock").exists());
     let names: Vec<String> = list_instances(&run)
         .into_iter()
         .map(|inst| inst.name)
@@ -1386,6 +1412,371 @@ fn lifecycle_mode_hot_add_remove_input_and_redaction() {
             "supervisor stderr leaked {secret}"
         );
     }
+
+    let status = run.stop_all();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn slow_restart_and_remove_keep_sibling_admin_responsive() {
+    let dir = TestDir::new("slow-stop");
+    let root = dir.path.join("root");
+    let manifest_path = dir.path.join("manifest.json");
+    write_manifest(
+        &manifest_path,
+        &json!({
+            "worker": { "program": stub_bin().to_string_lossy() },
+            "instances": [
+                {
+                    "name": "slow_restart",
+                    "args": ["--stop-delay-ms", "1500"],
+                    "restart": "never"
+                },
+                {
+                    "name": "slow_remove",
+                    "args": ["--stop-delay-ms", "1500"],
+                    "restart": "never"
+                },
+                { "name": "sibling", "restart": "never" }
+            ]
+        }),
+    );
+    let run = SupervisorRun::start(&dir, &root, &manifest_path, &[], 5000);
+    let instances = run.wait_for_running(
+        &["slow_restart", "slow_remove", "sibling"],
+        Duration::from_secs(8),
+    );
+    let pid_of = |name: &str| {
+        instances
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap()
+            .pid
+            .unwrap()
+    };
+    let slow_restart_pid = pid_of("slow_restart");
+    let slow_remove_pid = pid_of("slow_remove");
+    let sibling_pid = pid_of("sibling");
+
+    // A slow restart must not stall sibling admin traffic.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let admin_socket = run.admin_socket.clone();
+    let restart_thread = std::thread::spawn(move || {
+        let response = send_admin(
+            &admin_socket,
+            &AdminRequest::Restart {
+                name: "slow_restart".into(),
+            },
+        );
+        let _ = tx.send(response);
+    });
+    let restart_log = root.join("slow_restart/worker.log");
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            std::fs::read_to_string(&restart_log)
+                .map(|text| text.contains("shutdown requested via control socket"))
+                .unwrap_or(false)
+        }),
+        "restart never reached worker shutdown; stderr:\n{}",
+        run.stderr()
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let concurrent_restart = run
+        .admin(&AdminRequest::Restart {
+            name: "slow_restart".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(concurrent_restart, AdminResponse::Error { ref message } if message.contains("pending")),
+        "{concurrent_restart:?}"
+    );
+    let concurrent_start = run
+        .admin(&AdminRequest::Start {
+            name: "slow_restart".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(concurrent_start, AdminResponse::Error { ref message } if message.contains("pending")),
+        "{concurrent_start:?}"
+    );
+    let concurrent_remove = run
+        .admin(&AdminRequest::Remove {
+            name: "slow_restart".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(concurrent_remove, AdminResponse::Error { ref message } if message.contains("pending")),
+        "{concurrent_remove:?}"
+    );
+    let started = Instant::now();
+    let list = run.admin(&AdminRequest::List).unwrap();
+    let status = run
+        .admin(&AdminRequest::Status {
+            name: "sibling".into(),
+        })
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(list, AdminResponse::List { .. }), "{list:?}");
+    assert!(
+        matches!(
+            status,
+            AdminResponse::Status {
+                worker: Some(ControlResponse::Status { .. }),
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "sibling admin blocked for {elapsed:?} during slow restart"
+    );
+    let restart_response = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("restart reply")
+        .unwrap();
+    restart_thread.join().unwrap();
+    assert!(
+        matches!(restart_response, AdminResponse::Ok { ref message, .. } if message.contains("restarted")),
+        "{restart_response:?}"
+    );
+    assert!(wait_until(Duration::from_secs(8), || {
+        let (summary, _) = instance_status(&run, "slow_restart");
+        summary.state == "running"
+            && summary.pid.is_some_and(|pid| pid != slow_restart_pid)
+            && pid_gone(slow_restart_pid)
+    }));
+    let (sibling_after, _) = instance_status(&run, "sibling");
+    assert_eq!(sibling_after.pid, Some(sibling_pid));
+    assert_eq!(sibling_after.state, "running");
+
+    // A slow remove must not stall sibling admin traffic either.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let admin_socket = run.admin_socket.clone();
+    let remove_thread = std::thread::spawn(move || {
+        let response = send_admin(
+            &admin_socket,
+            &AdminRequest::Remove {
+                name: "slow_remove".into(),
+            },
+        );
+        let _ = tx.send(response);
+    });
+    let remove_log = root.join("slow_remove/worker.log");
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            std::fs::read_to_string(&remove_log)
+                .map(|text| text.contains("shutdown requested via control socket"))
+                .unwrap_or(false)
+        }),
+        "remove never reached worker shutdown; stderr:\n{}",
+        run.stderr()
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let concurrent_remove = run
+        .admin(&AdminRequest::Remove {
+            name: "slow_remove".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(concurrent_remove, AdminResponse::Error { ref message } if message.contains("pending")),
+        "{concurrent_remove:?}"
+    );
+    let started = Instant::now();
+    let list = run.admin(&AdminRequest::List).unwrap();
+    let status = run
+        .admin(&AdminRequest::Status {
+            name: "sibling".into(),
+        })
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(list, AdminResponse::List { .. }), "{list:?}");
+    assert!(
+        matches!(
+            status,
+            AdminResponse::Status {
+                worker: Some(ControlResponse::Status { .. }),
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "sibling admin blocked for {elapsed:?} during slow remove"
+    );
+    let remove_response = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("remove reply")
+        .unwrap();
+    remove_thread.join().unwrap();
+    assert!(
+        matches!(remove_response, AdminResponse::Ok { ref message, .. } if message.contains("removed")),
+        "{remove_response:?}"
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        pid_gone(slow_remove_pid)
+    }));
+    let names: Vec<String> = list_instances(&run)
+        .into_iter()
+        .map(|inst| inst.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["slow_restart".to_string(), "sibling".to_string()]
+    );
+    assert!(root.join("slow_remove").is_dir());
+    let (sibling_after, _) = instance_status(&run, "sibling");
+    assert_eq!(sibling_after.pid, Some(sibling_pid));
+    let status = run.stop_all();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn remove_preserves_profile_data_and_failed_add_rolls_back_safely() {
+    let dir = TestDir::new("remove-add");
+    let root = dir.path.join("root");
+    let root_s = root.to_str().unwrap().to_string();
+    let worker_link = dir.path.join("worker-bin");
+    std::os::unix::fs::symlink(stub_bin(), &worker_link).unwrap();
+    let manifest_path = dir.path.join("manifest.json");
+    write_manifest(
+        &manifest_path,
+        &json!({
+            "worker": { "program": worker_link.to_string_lossy() },
+            "instances": [
+                { "name": "keep", "restart": "never" },
+                { "name": "gone", "args": ["--no-control"], "restart": "never" }
+            ]
+        }),
+    );
+    let run = SupervisorRun::start(&dir, &root, &manifest_path, &[], 1000);
+    let keep_instances = run.wait_for_running(&["keep"], Duration::from_secs(8));
+    let keep_pid = keep_instances
+        .iter()
+        .find(|i| i.name == "keep")
+        .unwrap()
+        .pid
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        list_instances(&run)
+            .iter()
+            .find(|i| i.name == "gone")
+            .is_some_and(|i| i.state == "running" && i.pid.is_some())
+    }));
+    let gone_pid = list_instances(&run)
+        .iter()
+        .find(|i| i.name == "gone")
+        .unwrap()
+        .pid
+        .unwrap();
+
+    let gone_dir = root.join("gone");
+    std::fs::create_dir_all(gone_dir.join("screenshots")).unwrap();
+    std::fs::create_dir_all(gone_dir.join("data")).unwrap();
+    std::fs::write(gone_dir.join("device-profile"), "pixel-7a\n").unwrap();
+    std::fs::write(gone_dir.join("cookies.db"), "cookie-jar").unwrap();
+    std::fs::write(gone_dir.join("data/session.dat"), "session-state").unwrap();
+    std::fs::write(gone_dir.join("screenshots/shot.png"), "png").unwrap();
+    // Stale socket-like file left behind by a worker that never bound it.
+    std::fs::write(gone_dir.join("control.sock"), "stale").unwrap();
+
+    let remove_out = cli_json(&["--root", &root_s, "remove", "gone"]);
+    assert_eq!(remove_out["status"], "ok");
+    assert!(wait_until(Duration::from_secs(5), || pid_gone(gone_pid)));
+    assert!(
+        gone_dir.is_dir(),
+        "remove must preserve the profile directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gone_dir.join("device-profile")).unwrap(),
+        "pixel-7a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gone_dir.join("cookies.db")).unwrap(),
+        "cookie-jar"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gone_dir.join("data/session.dat")).unwrap(),
+        "session-state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gone_dir.join("screenshots/shot.png")).unwrap(),
+        "png"
+    );
+    assert!(gone_dir.join("worker.log").exists());
+    assert!(
+        !gone_dir.join("control.sock").exists(),
+        "stale control.sock should be cleaned up"
+    );
+    let (keep_summary, keep_worker) = instance_status(&run, "keep");
+    assert_eq!(keep_summary.pid, Some(keep_pid));
+    assert_eq!(keep_summary.state, "running");
+    assert!(matches!(keep_worker, Some(ControlResponse::Status { .. })));
+
+    // A pre-existing profile directory must survive a failed hot add.
+    let delta_dir = root.join("delta");
+    std::fs::create_dir_all(delta_dir.join("data")).unwrap();
+    std::fs::write(delta_dir.join("device-profile"), "galaxy-s23\n").unwrap();
+    std::fs::write(delta_dir.join("data/cookies.db"), "keep-me").unwrap();
+    let delta_cfg = dir.path.join("delta.json");
+    write_manifest(&delta_cfg, &json!({ "name": "delta", "restart": "never" }));
+    // Break future spawns without disturbing already-running workers.
+    std::fs::remove_file(&worker_link).unwrap();
+    let add_existing = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "add",
+        "--config",
+        delta_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(add_existing.status.code(), Some(1));
+    let add_existing_json: Value = serde_json::from_slice(&add_existing.stdout).unwrap();
+    assert_eq!(add_existing_json["status"], "error");
+    assert!(
+        add_existing_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to start"),
+        "{add_existing_json}"
+    );
+    assert!(delta_dir.is_dir(), "failed add deleted pre-existing dir");
+    assert_eq!(
+        std::fs::read_to_string(delta_dir.join("device-profile")).unwrap(),
+        "galaxy-s23\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(delta_dir.join("data/cookies.db")).unwrap(),
+        "keep-me"
+    );
+    assert!(
+        !list_instances(&run).iter().any(|i| i.name == "delta"),
+        "failed add stayed in instance list"
+    );
+
+    // A failed add for a brand-new name still rolls back the directory it made.
+    let epsilon_cfg = dir.path.join("epsilon.json");
+    write_manifest(
+        &epsilon_cfg,
+        &json!({ "name": "epsilon", "restart": "never" }),
+    );
+    let add_new = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "add",
+        "--config",
+        epsilon_cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(add_new.status.code(), Some(1));
+    assert!(!root.join("epsilon").exists());
 
     let status = run.stop_all();
     assert_eq!(status.code(), Some(0));

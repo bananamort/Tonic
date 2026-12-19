@@ -48,6 +48,7 @@ struct Args {
     report: Option<PathBuf>,
     exit_after_ms: Option<u64>,
     exit_code: i32,
+    stop_delay_ms: u64,
     mode: GraphicsMode,
     fps: u16,
     no_control: bool,
@@ -62,6 +63,7 @@ impl Default for Args {
             report: None,
             exit_after_ms: None,
             exit_code: 0,
+            stop_delay_ms: 0,
             mode: GraphicsMode::Minimal,
             fps: 5,
             no_control: false,
@@ -116,6 +118,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.exit_code = raw
                     .parse()
                     .map_err(|_| "--exit-code wants a whole number".to_string())?;
+                i += 1;
+            }
+            "--stop-delay-ms" => {
+                let raw = take(&mut i, "--stop-delay-ms")?;
+                parsed.stop_delay_ms = raw
+                    .parse()
+                    .map_err(|_| "--stop-delay-ms wants a whole number".to_string())?;
                 i += 1;
             }
             "--mode" => {
@@ -821,6 +830,9 @@ fn run() -> Result<i32, String> {
     let started = Instant::now();
     loop {
         if shared.stop.load(Ordering::Acquire) {
+            if args.stop_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(args.stop_delay_ms));
+            }
             break;
         }
         if let Some(ms) = args.exit_after_ms {

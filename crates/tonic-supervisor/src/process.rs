@@ -86,6 +86,11 @@ struct StopTarget {
     redactor: Redactor,
 }
 
+enum PendingAction {
+    Restart(UnixStream),
+    Remove(UnixStream),
+}
+
 struct Instance {
     config: InstanceConfig,
     paths: InstancePaths,
@@ -93,6 +98,7 @@ struct Instance {
     desired_running: bool,
     state: InstanceState,
     child: Option<RunningChild>,
+    pending_action: Option<PendingAction>,
     restarts: u32,
     next_start: Option<Instant>,
     last_exit_code: Option<i32>,
@@ -161,6 +167,7 @@ impl Supervisor {
                 desired_running: true,
                 state: InstanceState::Stopped,
                 child: None,
+                pending_action: None,
                 restarts: 0,
                 next_start: None,
                 last_exit_code: None,
@@ -214,6 +221,7 @@ impl Supervisor {
                 self.begin_stopping();
             }
             self.poll_children();
+            self.process_pending_actions();
             self.prune_finished_threads();
             if self.stopping && !self.shutdown_initiated {
                 self.shutdown_initiated = true;
@@ -223,7 +231,12 @@ impl Supervisor {
                 self.start_due();
             }
             self.enforce_stop_deadlines();
-            if self.stopping && self.instances.iter().all(|inst| inst.child.is_none()) {
+            if self.stopping
+                && self
+                    .instances
+                    .iter()
+                    .all(|inst| inst.child.is_none() && inst.pending_action.is_none())
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -380,20 +393,34 @@ impl Supervisor {
                 self.forward_to_worker(stream, name, ControlRequest::SendText { text, submit });
             }
             AdminRequest::Start { name } => {
-                let response = self.handle_start(&name);
+                let response = if self.stopping {
+                    stopping_response()
+                } else {
+                    self.handle_start(&name)
+                };
                 let _ = write_frame(&mut stream, &response);
             }
             AdminRequest::Restart { name } => {
-                let response = self.handle_restart(&name);
-                let _ = write_frame(&mut stream, &response);
+                if self.stopping {
+                    let _ = write_frame(&mut stream, &stopping_response());
+                } else {
+                    self.handle_restart(&name, stream);
+                }
             }
             AdminRequest::Add { config } => {
-                let response = self.handle_add(*config);
+                let response = if self.stopping {
+                    stopping_response()
+                } else {
+                    self.handle_add(*config)
+                };
                 let _ = write_frame(&mut stream, &response);
             }
             AdminRequest::Remove { name } => {
-                let response = self.handle_remove(&name);
-                let _ = write_frame(&mut stream, &response);
+                if self.stopping {
+                    let _ = write_frame(&mut stream, &stopping_response());
+                } else {
+                    self.handle_remove(&name, stream);
+                }
             }
             AdminRequest::Shutdown { name } => {
                 let Some(idx) = self.find_instance(&name) else {
@@ -451,6 +478,11 @@ impl Supervisor {
         let Some(idx) = self.find_instance(name) else {
             return unknown_instance(name);
         };
+        if self.instances[idx].pending_action.is_some() {
+            return AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+        }
         if self.instances[idx].child.is_some()
             || matches!(
                 self.instances[idx].state,
@@ -485,13 +517,36 @@ impl Supervisor {
         }
     }
 
-    fn handle_restart(&mut self, name: &str) -> AdminResponse {
+    fn handle_restart(&mut self, name: &str, mut stream: UnixStream) {
+        let Some(idx) = self.find_instance(name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(name));
+            return;
+        };
+        if self.instances[idx].pending_action.is_some() {
+            let response = AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if self.instances[idx].child.is_none() {
+            let response = self.finish_restart(name);
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if let Some(target) = self.prepare_instance_stop(idx) {
+            self.spawn_stop_task(target);
+        }
+        self.instances[idx].pending_action = Some(PendingAction::Restart(stream));
+    }
+
+    fn finish_restart(&mut self, name: &str) -> AdminResponse {
+        if self.stopping {
+            return stopping_response();
+        }
         let Some(idx) = self.find_instance(name) else {
             return unknown_instance(name);
         };
-        if let Err(message) = self.stop_instance_sync(idx) {
-            return AdminResponse::Error { message };
-        }
         {
             let inst = &mut self.instances[idx];
             inst.desired_running = true;
@@ -535,6 +590,7 @@ impl Supervisor {
             Ok(paths) => paths,
             Err(message) => return AdminResponse::Error { message },
         };
+        let existed = paths.dir.exists();
         if let Err(message) = paths.prepare(&config.flags) {
             return AdminResponse::Error { message };
         }
@@ -561,6 +617,7 @@ impl Supervisor {
             desired_running: true,
             state: InstanceState::Stopped,
             child: None,
+            pending_action: None,
             restarts: 0,
             next_start: None,
             last_exit_code: None,
@@ -576,7 +633,9 @@ impl Supervisor {
             }
         } else {
             let removed = self.instances.remove(idx);
-            let _ = std::fs::remove_dir_all(&removed.paths.dir);
+            if !existed {
+                let _ = std::fs::remove_dir_all(&removed.paths.dir);
+            }
             self.refresh_redactor();
             AdminResponse::Error {
                 message: format!("instance {name:?} was added but failed to start"),
@@ -584,29 +643,69 @@ impl Supervisor {
         }
     }
 
-    fn handle_remove(&mut self, name: &str) -> AdminResponse {
+    fn handle_remove(&mut self, name: &str, mut stream: UnixStream) {
+        let Some(idx) = self.find_instance(name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(name));
+            return;
+        };
+        if self.instances[idx].pending_action.is_some() {
+            let response = AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if self.instances[idx].child.is_none() {
+            let response = self.finish_remove(name);
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if let Some(target) = self.prepare_instance_stop(idx) {
+            self.spawn_stop_task(target);
+        }
+        self.instances[idx].pending_action = Some(PendingAction::Remove(stream));
+    }
+
+    fn finish_remove(&mut self, name: &str) -> AdminResponse {
         let Some(idx) = self.find_instance(name) else {
             return unknown_instance(name);
         };
-        if let Err(message) = self.stop_instance_sync(idx) {
-            return AdminResponse::Error { message };
-        }
-        let dir = self.instances[idx].paths.dir.clone();
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return AdminResponse::Error {
-                    message: format!(
-                        "instance {name:?} stopped but state directory {} could not be removed: {e}",
-                        dir.display()
-                    ),
-                };
-            }
-        }
-        let _ = self.instances.remove(idx);
+        let removed = self.instances.remove(idx);
+        cleanup_transient_runtime_files(&removed.paths);
         self.refresh_redactor();
         AdminResponse::Ok {
             message: format!("removed instance {name:?}"),
             worker: None,
+        }
+    }
+
+    fn process_pending_actions(&mut self) {
+        let names: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|inst| inst.pending_action.is_some())
+            .map(|inst| inst.config.name.clone())
+            .collect();
+        for name in names {
+            let Some(idx) = self.find_instance(&name) else {
+                continue;
+            };
+            if self.instances[idx].child.is_some() {
+                continue;
+            }
+            let Some(action) = self.instances[idx].pending_action.take() else {
+                continue;
+            };
+            match action {
+                PendingAction::Restart(mut stream) => {
+                    let response = self.finish_restart(&name);
+                    let _ = write_frame(&mut stream, &response);
+                }
+                PendingAction::Remove(mut stream) => {
+                    let response = self.finish_remove(&name);
+                    let _ = write_frame(&mut stream, &response);
+                }
+            }
         }
     }
 
@@ -621,122 +720,6 @@ impl Supervisor {
             worker: self.worker.clone(),
             instances,
         });
-    }
-
-    /// Cleanly stop one instance and reap it before returning, leaving other
-    /// instances untouched. Sends IPC `Shutdown`, falls back to SIGTERM inside
-    /// `finish_instance_stop`, and escalates to SIGKILL after the configured
-    /// stop timeout.
-    fn stop_instance_sync(&mut self, idx: usize) -> Result<Option<ControlResponse>, String> {
-        let name = self.instances[idx].config.name.clone();
-        let socket = self.instances[idx].paths.control_socket.clone();
-        let log = Arc::clone(&self.instances[idx].log);
-        let redactor = self.redactor.clone();
-        let pid_slot = self.instances[idx]
-            .child
-            .as_ref()
-            .map(|child| Arc::clone(&child.pid));
-        self.instances[idx].desired_running = false;
-        self.instances[idx].next_start = None;
-        let Some(pid_slot) = pid_slot else {
-            {
-                let inst = &mut self.instances[idx];
-                inst.state = InstanceState::Stopped;
-                inst.shutdown_deadline = None;
-                inst.kill_sent = false;
-            }
-            self.write_state(idx);
-            return Ok(None);
-        };
-        let deadline = *self.instances[idx]
-            .shutdown_deadline
-            .get_or_insert_with(|| Instant::now() + self.options.stop_timeout);
-        let target = StopTarget {
-            name: name.clone(),
-            socket,
-            pid: pid_slot,
-            log: Arc::clone(&log),
-            redactor: redactor.clone(),
-        };
-        let response = finish_instance_stop(&target, SHUTDOWN_IPC_TIMEOUT);
-        let mut kill_deadline: Option<Instant> = None;
-        loop {
-            if self.instances[idx].child.is_none() {
-                return Ok(response);
-            }
-            let status = {
-                let Some(running) = self.instances[idx].child.as_mut() else {
-                    return Ok(response);
-                };
-                running.child.try_wait()
-            };
-            match status {
-                Ok(Some(status)) => {
-                    let (code, signal) = (status.code(), status.signal());
-                    if let Some(running) = self.instances[idx].child.take() {
-                        let mut guard = running
-                            .pid
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        *guard = None;
-                    }
-                    {
-                        let inst = &mut self.instances[idx];
-                        inst.last_exit_code = code;
-                        inst.last_exit_signal = signal;
-                        inst.state = InstanceState::Stopped;
-                        inst.shutdown_deadline = None;
-                        inst.kill_sent = false;
-                        inst.next_start = None;
-                        inst.desired_running = false;
-                    }
-                    append_log(
-                        &log,
-                        &redactor,
-                        &format!(
-                            "[supervisor] instance={name} exited code={} signal={}",
-                            code.map_or_else(|| "none".into(), |c| c.to_string()),
-                            signal.map_or_else(|| "none".into(), |s| s.to_string())
-                        ),
-                    );
-                    append_log(
-                        &log,
-                        &redactor,
-                        &format!("[supervisor] instance={name} state=stopped (stop requested)"),
-                    );
-                    self.write_state(idx);
-                    return Ok(response);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(format!("wait failed for instance {name:?}: {e}"));
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline && !self.instances[idx].kill_sent {
-                self.instances[idx].kill_sent = true;
-                let pid_slot = self.instances[idx]
-                    .child
-                    .as_ref()
-                    .map(|child| Arc::clone(&child.pid));
-                if let Some(slot) = pid_slot {
-                    if signal_shared_pid(&slot, Signal::SIGKILL) {
-                        append_log(
-                            &log,
-                            &redactor,
-                            &format!(
-                                "[supervisor] instance={name} stop timeout elapsed; sent SIGKILL"
-                            ),
-                        );
-                    }
-                }
-                kill_deadline = Some(now + Duration::from_secs(2));
-            }
-            if kill_deadline.is_some_and(|kd| now >= kd) {
-                return Err(format!("instance {name:?} did not exit after SIGKILL"));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     fn spawn_ipc_reply<F>(&mut self, mut stream: UnixStream, task: F)
@@ -1424,6 +1407,21 @@ fn unknown_instance(name: &str) -> AdminResponse {
     }
 }
 
+fn stopping_response() -> AdminResponse {
+    AdminResponse::Error {
+        message: "supervisor is stopping".into(),
+    }
+}
+
+/// Remove only supervisor/runtime transients when an instance is dropped.
+/// Profile data (cookies, device-profile, session files, logs, screenshots)
+/// stays on disk so a mistaken `remove` is not data loss.
+fn cleanup_transient_runtime_files(paths: &InstancePaths) {
+    let _ = std::fs::remove_file(&paths.control_socket);
+    let _ = std::fs::remove_file(&paths.lock_path);
+    let _ = std::fs::remove_file(&paths.state_path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,5 +1685,55 @@ mod tests {
         assert!(!line.contains("super-secret"), "{line}");
         assert!(!line.contains("alice"), "{line}");
         assert!(line.contains("[REDACTED]"));
+    }
+
+    fn admin_roundtrip(sup: &mut Supervisor, request: AdminRequest) -> AdminResponse {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        write_frame(&mut client, &request).unwrap();
+        sup.handle_admin_connection(server);
+        read_frame::<_, AdminResponse>(&mut client)
+            .unwrap()
+            .expect("admin response")
+    }
+
+    #[test]
+    fn stopping_supervisor_rejects_lifecycle_requests() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("tc-sup-stopping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let m = manifest(vec![instance("alpha", None)]);
+        let mut sup = Supervisor::new(&m, &root, SupervisorOptions::default()).unwrap();
+        sup.stopping = true;
+        for request in [
+            AdminRequest::Start {
+                name: "alpha".into(),
+            },
+            AdminRequest::Restart {
+                name: "alpha".into(),
+            },
+            AdminRequest::Add {
+                config: Box::new(instance("gamma", None)),
+            },
+            AdminRequest::Remove {
+                name: "alpha".into(),
+            },
+        ] {
+            let response = admin_roundtrip(&mut sup, request);
+            assert_eq!(
+                response,
+                AdminResponse::Error {
+                    message: "supervisor is stopping".into()
+                }
+            );
+        }
+        assert_eq!(sup.instances.len(), 1);
+        assert!(sup.instances[0].child.is_none());
+        assert!(!root.join("gamma").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
