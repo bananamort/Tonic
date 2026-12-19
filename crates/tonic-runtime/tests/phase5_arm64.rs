@@ -308,8 +308,8 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     );
     let tls_gnu_so = dir.join("libtonic_tls_gnu.so");
     // Clang on aarch64 always emits TLSDESC and rejects `-mtls-dialect`; GCC's
-    // `-mtls-dialect=traditional` is what produces the classic DTPMOD/DTPREL
-    // GOT pair and `__tls_get_addr` call sequence.
+    // `-mtls-dialect=trad` is what produces the classic DTPMOD/DTPREL GOT pair
+    // and `__tls_get_addr` call sequence.
     let mut cmd = Command::new("gcc");
     cmd.current_dir(dir)
         .arg("-shared")
@@ -317,7 +317,7 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
         .arg("-nostdlib")
         .arg("-fno-stack-protector")
         .arg("-ftls-model=global-dynamic")
-        .arg("-mtls-dialect=traditional")
+        .arg("-mtls-dialect=trad")
         .arg("-Wl,-soname,libtonic_tls_gnu.so")
         .arg("-o")
         .arg(&tls_gnu_so)
