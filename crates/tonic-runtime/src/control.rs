@@ -300,6 +300,65 @@ fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlRe
     }
 }
 
+/// Send `ControlRequest::Screenshot` to a running cpu-render worker over its
+/// control socket, validate the PNG it wrote, and delete it before returning.
+/// Only sanitized metadata (dimensions, byte count and pixel/colour counts) is
+/// ever returned to the caller.
+pub fn verify_screenshot_socket(socket: &Path) -> Result<tonic_core::png::PngStats, String> {
+    let mut stream = tonic_core::socket::connect(socket)?;
+    let timeout = Duration::from_secs(10);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("could not set control read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("could not set control write timeout: {e}"))?;
+    write_frame(&mut stream, &ControlRequest::Screenshot)
+        .map_err(|e| format!("write ControlRequest::Screenshot: {e}"))?;
+    let response = read_frame::<_, ControlResponse>(&mut stream)
+        .map_err(|e| format!("read ControlResponse: {e}"))?
+        .ok_or_else(|| "control socket closed without a response".to_string())?;
+    let (path, width, height, bytes) = match response {
+        ControlResponse::Screenshot {
+            path,
+            width,
+            height,
+            bytes,
+        } => (path, width, height, bytes),
+        ControlResponse::Error { message } => return Err(format!("worker error: {message}")),
+        other => return Err(format!("unexpected control response: {other:?}")),
+    };
+    let name = Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<screenshot>".to_string());
+    let read = std::fs::read(&path);
+    let removed = std::fs::remove_file(&path);
+    match removed {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not delete screenshot {name}: {e}")),
+    }
+    let png = read.map_err(|e| format!("could not read screenshot {name}: {e}"))?;
+    if bytes == 0 || png.is_empty() {
+        return Err("screenshot is empty".into());
+    }
+    if png.len() as u64 != bytes {
+        return Err(format!(
+            "reported {bytes} byte(s) but file is {} byte(s)",
+            png.len()
+        ));
+    }
+    let stats = tonic_core::png::validate_rgba_png(&png)?;
+    if stats.width != width || stats.height != height {
+        return Err(format!(
+            "reported {width}x{height} but PNG IHDR is {}x{}",
+            stats.width, stats.height
+        ));
+    }
+    Ok(stats)
+}
+
 /// A running per-instance control socket and its background thread.
 pub struct ControlServer {
     path: PathBuf,

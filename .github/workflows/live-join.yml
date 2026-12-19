@@ -33,6 +33,11 @@ on:
         options:
           - minimal
           - cpu-render
+      verify_screenshot:
+        description: "With graphics_mode cpu-render, request and validate a join screenshot over the control socket, then delete it"
+        required: false
+        type: boolean
+        default: false
       arch:
         description: "Runner architecture(s) for live-join (x86_64, arm64, or both)"
         required: false
@@ -84,6 +89,7 @@ jobs:
       JOIN_URL_INPUT: ${{ github.event.inputs.join_url }}
       RUN_SECONDS: ${{ github.event.inputs.run_seconds || vars.LIVE_JOIN_RUN_SECONDS || '120' }}
       GRAPHICS_MODE: ${{ github.event.inputs.graphics_mode || 'minimal' }}
+      VERIFY_SCREENSHOT: ${{ github.event.inputs.verify_screenshot || 'false' }}
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
@@ -167,6 +173,7 @@ jobs:
             -e JOIN_URL_INPUT \
             -e RUN_SECONDS \
             -e GRAPHICS_MODE \
+            -e VERIFY_SCREENSHOT \
             -e APK_URL \
             -e HOST_LIBC \
             -e LIVE_JOIN_ARCH \
@@ -188,6 +195,12 @@ jobs:
                   exit 0
                 fi
                 echo "[live] ROBLOX_COOKIE repository secret is required" >&2
+                exit 2
+              fi
+
+              VERIFY_SHOT=$(printf "%s" "${VERIFY_SCREENSHOT:-false}" | tr "A-Z" "a-z")
+              if [ "$VERIFY_SHOT" = "true" ] && [ "${GRAPHICS_MODE:-minimal}" != "cpu-render" ]; then
+                echo "[live] verify_screenshot requires graphics_mode=cpu-render" >&2
                 exit 2
               fi
 
@@ -503,9 +516,14 @@ jobs:
               fi
               STATUS=0
               TIMEOUT_SECONDS=$((RUN_SECONDS + 45))
-              timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \
-                cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
-                > /tmp/tonic-engine.log 2>&1 || STATUS=$?
+              if [ "$VERIFY_SHOT" = "true" ]; then
+                bash .github/scripts/live-join-screenshot.sh "${TIMEOUT_SECONDS}" \
+                  cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" || STATUS=$?
+              else
+                timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \
+                  cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" \
+                  > /tmp/tonic-engine.log 2>&1 || STATUS=$?
+              fi
 
               sanitize_line() {
                 local line="$1"

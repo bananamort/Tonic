@@ -34,9 +34,42 @@ void* tonic_jni_env();
 void* tonic_jni_thread_env();
 void* tonic_jni_process_env();
 int tonic_jni_call_onload(void* fn, char* err, size_t err_len);
+int cordial_textbox_info(void* out);
+void cordial_textbox_focused(long long handle, const char* text, const void* info);
 }
 
 namespace {
+
+struct TextBoxInfoMirror {
+    float x, y, width, height, font_size;
+    int multiline, x_alignment, y_alignment, text_color, font, text_input_type,
+        return_key_type, manual_focus_release, text_wrapped, z14;
+};
+
+jobject construct_textbox(::JNIEnv* env, jclass box, const char* descriptor,
+                          const jvalue* args, float x, float y, float width,
+                          float height, float font_size, jint text_color,
+                          jint return_key_type, jboolean z14) {
+    jmethodID ctor = env->GetMethodID(box, "<init>", descriptor);
+    assert(ctor != nullptr);
+    jobject obj = env->NewObjectA(box, ctor, const_cast<jvalue*>(args));
+    assert(obj != nullptr);
+    assert(env->ExceptionCheck() == JNI_FALSE);
+    // The constructor hook records the last spec; publish it as focused with
+    // null info so the native side falls back to that last-built spec.
+    cordial_textbox_focused(1, "", nullptr);
+    TextBoxInfoMirror info{};
+    assert(cordial_textbox_info(&info) == 1);
+    assert(info.x == x);
+    assert(info.y == y);
+    assert(info.width == width);
+    assert(info.height == height);
+    assert(info.font_size == font_size);
+    assert(info.text_color == text_color);
+    assert(info.return_key_type == return_key_type);
+    assert(info.z14 == z14);
+    return obj;
+}
 
 std::vector<uint8_t> build_synthetic_elf(bool with_relr) {
     constexpr uint16_t kPhNum = 2;
@@ -134,6 +167,41 @@ int main() {
         env->GetStaticMethodID(fmod, "supportsAAudio", "()Z");
     assert(supports_aaudio != nullptr);
     assert(env->CallStaticBooleanMethod(fmod, supports_aaudio) == JNI_TRUE);
+
+    // All three NativeTextBoxInfo constructor arities hook and populate the
+    // spec: the current fifteen arguments, the padded nineteen newer builds
+    // ask for (padding ignored), and the legacy fourteen.
+    jclass textbox =
+        env->FindClass("com/roblox/engine/jni/model/NativeTextBoxInfo");
+    assert(textbox != nullptr);
+    {
+        jvalue args[19] = {};
+        for (int i = 0; i < 5; ++i) args[i].f = 10.0f + static_cast<float>(i);
+        args[5].z = JNI_TRUE;  // multiline
+        args[6].i = 1;         // x_alignment
+        args[7].i = 2;         // y_alignment
+        args[8].i = 0x123456;  // text_color
+        args[9].i = 3;         // font
+        args[10].i = 4;        // text_input_type
+        args[11].i = 5;        // return_key_type
+        args[12].z = JNI_TRUE; // manual_focus_release
+        args[13].z = JNI_FALSE; // text_wrapped
+        args[14].z = JNI_TRUE; // z14
+        jobject current = construct_textbox(
+            env, textbox, "(FFFFFZIIIIIIZZZ)V", args, 10.0f, 11.0f, 12.0f,
+            13.0f, 14.0f, 0x123456, 5, JNI_TRUE);
+        env->DeleteLocalRef(current);
+        for (int i = 0; i < 4; ++i)
+            args[15 + i].f = 7.0f + static_cast<float>(i);
+        jobject padded = construct_textbox(
+            env, textbox, "(FFFFFZIIIIIIZZZFFFF)V", args, 10.0f, 11.0f, 12.0f,
+            13.0f, 14.0f, 0x123456, 5, JNI_TRUE);
+        env->DeleteLocalRef(padded);
+        jobject legacy = construct_textbox(
+            env, textbox, "(FFFFFZIIIIIIZZ)V", args, 10.0f, 11.0f, 12.0f,
+            13.0f, 14.0f, 0x123456, 5, JNI_FALSE);
+        env->DeleteLocalRef(legacy);
+    }
 
     bool worker_ok = false;
     std::thread worker([&] {

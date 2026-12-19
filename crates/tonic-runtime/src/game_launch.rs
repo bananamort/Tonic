@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tonic_linker_sys::game_activity::StartGame;
 
 const GAME_LAUNCH: &str = "Game.launch";
+const BUS: &str = "com/roblox/universalapp/messagebus/MessageBus";
 
 extern "C" {
     fn cordial_messagebus_subscribe(
@@ -329,19 +330,35 @@ pub fn arm_live(lib: tonic_linker_sys::Library) {
     *LIVE_LIB.lock().unwrap_or_else(|e| e.into_inner()) = Some(lib);
 }
 
-fn publish_raw(lib: tonic_linker_sys::Library, payload: &str) -> Result<(), String> {
+fn publish_message(
+    lib: tonic_linker_sys::Library,
+    message_id: &str,
+    payload: &str,
+) -> Result<(), String> {
     let Some(publish) = lib.symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
     else {
         return Err("MessageBus.publishRaw is not exported".into());
     };
     // SAFETY: resolved publishRaw export; strings outlive the call.
     unsafe {
-        tonic_linker_sys::game_activity::call_static_strings(
-            publish,
-            "com/roblox/universalapp/messagebus/MessageBus",
-            &["Linking.detectURL", payload],
-        )
+        tonic_linker_sys::game_activity::call_static_strings(publish, BUS, &[message_id, payload])
     }
+}
+
+fn publish_raw(lib: tonic_linker_sys::Library, payload: &str) -> Result<(), String> {
+    publish_message(lib, "Linking.detectURL", payload)
+}
+
+/// Publish a `Game.launch` payload for the cold-start deeplink path (#151).
+/// Returns whether the engine's message bus accepted the call, not whether a
+/// join followed; the engine's own log says that. Tonic's own subscriber
+/// receives it and dispatches `nativeAppBridgeV2StartGameWithParam` once sign-in
+/// and Home readiness allow.
+pub(crate) fn publish_game_launch(
+    lib: tonic_linker_sys::Library,
+    payload: &str,
+) -> Result<(), String> {
+    publish_message(lib, GAME_LAUNCH, payload)
 }
 
 fn left() {
@@ -475,7 +492,7 @@ const STRING_KEYS: [&str; 13] = [
 const LONG_KEYS: [&str; 3] = ["placeId", "conversationId", "referredByPlayerId"];
 const INT_KEYS: [&str; 1] = ["joinRequestType"];
 
-fn parse(json: &str) -> Result<(StartGame, Vec<String>, Vec<String>), String> {
+pub(crate) fn parse(json: &str) -> Result<(StartGame, Vec<String>, Vec<String>), String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
     let obj = v.as_object().ok_or("not a JSON object")?;
     let mut f = StartGame::default();

@@ -6,7 +6,21 @@
 //! dependency tree (`miniz_oxide`, via `zip`/`flate2`) for IDAT compression.
 //! No image crate or FFI is pulled into the safe control-plane crate.
 
+use std::collections::HashSet;
+
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const MAX_PNG_DIMENSION: u32 = 16384;
+
+/// Summary of a validated RGBA8 PNG screenshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PngStats {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub pixels: u64,
+    pub distinct_colors: u64,
+    pub non_zero_pixels: u64,
+}
 
 fn pixel_len(width: usize, height: usize) -> Result<usize, String> {
     if width == 0 || height == 0 {
@@ -118,6 +132,179 @@ pub fn encode_rgba_png(
     Ok(out)
 }
 
+/// Inspect an RGBA8 PNG: verify the signature, every chunk CRC, IHDR
+/// dimensions/format, zlib inflation and unfiltered scanline layout, and
+/// report pixel/colour statistics.
+///
+/// This is intended for Tonic's own local owner-only screenshots, not
+/// untrusted input. Inflated output is capped at the expected scanline size,
+/// but callers must not treat this parser as a hardened decoder for
+/// arbitrary files.
+pub fn inspect_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Err("not a PNG: signature mismatch".into());
+    }
+    let mut offset = PNG_SIGNATURE.len();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut have_ihdr = false;
+    let mut have_idat = false;
+    let mut have_iend = false;
+    let mut idat = Vec::new();
+    while offset < bytes.len() {
+        if bytes.len() - offset < 12 {
+            return Err("truncated PNG chunk header".into());
+        }
+        let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        if crc_end > bytes.len() {
+            return Err("truncated PNG chunk".into());
+        }
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes(bytes[data_end..crc_end].try_into().unwrap());
+        let actual_crc = crc32(&bytes[offset + 4..data_end]);
+        if stored_crc != actual_crc {
+            return Err(format!(
+                "PNG chunk {} CRC mismatch",
+                String::from_utf8_lossy(kind)
+            ));
+        }
+        match kind {
+            [b'I', b'H', b'D', b'R'] => {
+                if have_ihdr {
+                    return Err("duplicate PNG IHDR".into());
+                }
+                if len != 13 {
+                    return Err(format!("PNG IHDR is {len} bytes, expected 13"));
+                }
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                if width == 0 || height == 0 {
+                    return Err(format!(
+                        "PNG dimensions must be positive, got {width}x{height}"
+                    ));
+                }
+                if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+                    return Err(format!(
+                        "PNG dimensions {width}x{height} exceed {MAX_PNG_DIMENSION}"
+                    ));
+                }
+                if data[8] != 8 || data[9] != 6 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+                    return Err(format!(
+                        "unsupported PNG format: bit depth {}, color type {}, compression/filter/interlace {:?}",
+                        data[8],
+                        data[9],
+                        &data[10..13]
+                    ));
+                }
+                have_ihdr = true;
+            }
+            [b'I', b'D', b'A', b'T'] => {
+                if !have_ihdr {
+                    return Err("PNG IDAT before IHDR".into());
+                }
+                have_idat = true;
+                idat.extend_from_slice(data);
+            }
+            [b'I', b'E', b'N', b'D'] => {
+                if len != 0 {
+                    return Err("PNG IEND is not empty".into());
+                }
+                have_iend = true;
+                offset = crc_end;
+                break;
+            }
+            _ => {
+                if !have_ihdr {
+                    return Err("PNG chunk before IHDR".into());
+                }
+            }
+        }
+        offset = crc_end;
+    }
+    if offset != bytes.len() {
+        return Err("trailing data after PNG IEND".into());
+    }
+    if !have_ihdr || !have_idat || !have_iend {
+        return Err("PNG is missing IHDR, IDAT or IEND".into());
+    }
+    let pixels_u64 = u64::from(width) * u64::from(height);
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "PNG row size overflow".to_string())?;
+    let scanline_len = row_bytes
+        .checked_add(1)
+        .and_then(|row| (height as usize).checked_mul(row))
+        .ok_or_else(|| "PNG scanline buffer size overflow".to_string())?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, scanline_len)
+        .map_err(|err| {
+            if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+                "PNG IDAT zlib inflate exceeded scanline size".to_string()
+            } else {
+                "PNG IDAT zlib inflate failed".to_string()
+            }
+        })?;
+    if raw.len() != scanline_len {
+        return Err(format!(
+            "PNG scanline data is {} bytes, expected {scanline_len}",
+            raw.len()
+        ));
+    }
+    let mut distinct: HashSet<u32> = HashSet::new();
+    let mut non_zero = 0u64;
+    let mut row_start = 0usize;
+    for _ in 0..height {
+        if raw[row_start] != 0 {
+            return Err(format!(
+                "unsupported PNG scanline filter {}",
+                raw[row_start]
+            ));
+        }
+        let row = &raw[row_start + 1..row_start + 1 + row_bytes];
+        for px in row.chunks_exact(4) {
+            let rgba = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
+            distinct.insert(rgba);
+            if rgba != 0 {
+                non_zero += 1;
+            }
+        }
+        row_start += 1 + row_bytes;
+    }
+    Ok(PngStats {
+        width,
+        height,
+        bytes: bytes.len() as u64,
+        pixels: pixels_u64,
+        distinct_colors: distinct.len() as u64,
+        non_zero_pixels: non_zero,
+    })
+}
+
+/// Validate a Tonic RGBA8 PNG screenshot and reject blank or solid images.
+///
+/// Intended for Tonic's own local owner-only screenshots (not untrusted
+/// input); see [`inspect_rgba_png`] for the parser's limits.
+pub fn validate_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
+    let stats = inspect_rgba_png(bytes)?;
+    if stats.non_zero_pixels == 0 {
+        return Err("screenshot pixels are all zero".into());
+    }
+    if stats.distinct_colors <= 1 {
+        return Err(format!(
+            "screenshot pixels are all identical ({} color)",
+            stats.distinct_colors
+        ));
+    }
+    Ok(stats)
+}
+
 /// Flip bottom-up RGBA8 to top-down and encode it as PNG.
 pub fn encode_bottom_up_rgba_png(
     width: usize,
@@ -213,6 +400,64 @@ mod tests {
         assert!(flip_vertical_rgba(0, 1, &[]).is_err());
         assert!(flip_vertical_rgba(1, 1, &[0; 3]).is_err());
         assert!(encode_rgba_png(1, 1, &[0; 3]).is_err());
+        assert!(encode_rgba_png(0, 1, &[]).is_err());
         assert!(encode_bottom_up_rgba_png(1, 1, &[0; 5]).is_err());
+    }
+
+    #[test]
+    fn inspects_real_pngs_and_rejects_blank_or_solid_screenshots() {
+        let pixels = [
+            0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff, 0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0,
+            0xc0, 0xff,
+        ];
+        let png = encode_rgba_png(2, 2, &pixels).unwrap();
+        let stats = validate_rgba_png(&png).unwrap();
+        assert_eq!(stats.width, 2);
+        assert_eq!(stats.height, 2);
+        assert_eq!(stats.bytes, png.len() as u64);
+        assert_eq!(stats.pixels, 4);
+        assert_eq!(stats.distinct_colors, 4);
+        assert_eq!(stats.non_zero_pixels, 4);
+
+        let solid = encode_rgba_png(2, 2, &[0x7f; 16]).unwrap();
+        assert!(validate_rgba_png(&solid).unwrap_err().contains("identical"));
+        let blank = encode_rgba_png(2, 2, &[0; 16]).unwrap();
+        assert!(validate_rgba_png(&blank).unwrap_err().contains("all zero"));
+
+        assert!(inspect_rgba_png(&png[..8]).is_err());
+        let mut bad_signature = png.clone();
+        bad_signature[0] ^= 0xff;
+        assert!(inspect_rgba_png(&bad_signature).is_err());
+        let mut bad_crc = png.clone();
+        let len = bad_crc.len();
+        bad_crc[len - 1] ^= 0x01;
+        assert!(inspect_rgba_png(&bad_crc).is_err());
+        let mut trailing = png.clone();
+        trailing.push(0);
+        assert!(inspect_rgba_png(&trailing).is_err());
+    }
+
+    #[test]
+    fn inflate_limit_rejects_data_larger_than_scanlines() {
+        // A valid 2x2 PNG relabelled as 1x1: the IDAT stream inflates to more
+        // bytes than a 1x1 RGBA scanline needs, so the capped inflater rejects it.
+        let mut png = encode_rgba_png(
+            2,
+            2,
+            &[
+                0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff, 0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0,
+                0xc0, 0xff,
+            ],
+        )
+        .unwrap();
+        png[16..20].copy_from_slice(&1u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1u32.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        let err = inspect_rgba_png(&png).unwrap_err();
+        assert!(
+            err.contains("exceeded scanline size"),
+            "unexpected error: {err}"
+        );
     }
 }
