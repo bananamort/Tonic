@@ -69,6 +69,44 @@ fn readelf_relocs(path: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn readelf_program_headers(path: &Path) -> String {
+    let out = Command::new("readelf")
+        .args(["-lW"])
+        .arg(path)
+        .output()
+        .expect("spawn readelf");
+    assert!(
+        out.status.success(),
+        "readelf failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn pt_tls_alignment(path: &Path) -> u64 {
+    let text = readelf_program_headers(path);
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut collecting = false;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.first() == Some(&"TLS") {
+            collecting = true;
+        }
+        if collecting {
+            tokens.extend(fields);
+            if tokens.len() >= 8 {
+                break;
+            }
+        }
+    }
+    assert!(tokens.len() >= 8, "no PT_TLS in readelf -lW:\n{text}");
+    // Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align
+    let align = tokens[7];
+    u64::from_str_radix(align.trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("bad PT_TLS alignment {align:?}:\n{text}"))
+}
+
 fn compile_shared(dir: &Path, source: &Path, out: &Path, extra: &[&str]) {
     let mut cmd = Command::new("clang");
     cmd.current_dir(dir)
@@ -251,6 +289,30 @@ int tonic_tls_desc_bump(int delta) {
     return tonic_tls_desc_var;
 }
 int* tonic_tls_desc_addr(void) { return &tonic_tls_desc_var; }
+
+__attribute__((noinline)) int tonic_tls_desc_read_slow(void) {
+    return tonic_tls_desc_var;
+}
+
+// Set NZCV, enter the TLSDESC accessor through its slow path (this thread's
+// per-module flag is still zero), then read NZCV back before doing anything
+// that could alter flags. Also returns the loaded TLS value via value_out.
+unsigned long tonic_tls_desc_flags_probe(unsigned long wanted_nzcv, int* value_out) {
+    unsigned long flags;
+    unsigned long value;
+    __asm__ volatile(
+        "msr nzcv, %2\n"
+        "blr %3\n"
+        "mrs %0, nzcv\n"
+        "mov %1, x0\n"
+        : "=&r"(flags), "=&r"(value)
+        : "r"(wanted_nzcv), "r"(&tonic_tls_desc_read_slow)
+        : "cc", "memory",
+          "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+          "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x30");
+    *value_out = (int)value;
+    return flags;
+}
 "#,
     );
     let tls_desc_so = dir.join("libtonic_tls_desc.so");
@@ -450,6 +512,30 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     assert_eq!(read_tls_canary(), host_guard);
 
     // ---- TLS descriptors (global-dynamic, lazy per-thread init) ----
+    // Spawn the worker before loading the module: its per-module flag is still
+    // zero when it first runs the TLSDESC accessor, so that call must take the
+    // resolver's slow path (which saves/restores NZCV and x18).
+    let (desc_worker_tx, desc_worker_rx) =
+        std::sync::mpsc::channel::<(usize, usize, usize, usize)>();
+    let desc_worker = std::thread::spawn(move || {
+        let (probe_addr, bump_addr, addr_addr, main_addr) =
+            desc_worker_rx.recv().expect("worker job");
+        // SAFETY: transmuting the resolved guest function pointers, which
+        // remain live for the process lifetime.
+        let probe: extern "C" fn(u64, *mut i32) -> u64 = unsafe { std::mem::transmute(probe_addr) };
+        // SAFETY: as above.
+        let bump: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(bump_addr) };
+        // SAFETY: as above.
+        let addr: extern "C" fn() -> *mut i32 = unsafe { std::mem::transmute(addr_addr) };
+        let mut value = -1;
+        let flags = probe(0x9000_0000, &mut value);
+        assert_eq!(flags, 0x9000_0000, "TLSDESC slow path must preserve NZCV");
+        assert_eq!(value, 7, "lazy TLSDESC init copied the template per thread");
+        assert_eq!(bump(0), 7);
+        assert_eq!(bump(5), 12);
+        assert_ne!(addr() as usize, main_addr, "each thread gets its own block");
+    });
+
     let desc_lib = tonic_linker_sys::dlopen(
         &tls_desc_so.display().to_string(),
         tonic_linker_sys::RTLD_NOW,
@@ -461,6 +547,9 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     let desc_addr = desc_lib.symbol("tonic_tls_desc_addr").expect("desc_addr");
     // SAFETY: guest export returns int* into its TLS block.
     let desc_addr: extern "C" fn() -> *mut i32 = unsafe { std::mem::transmute(desc_addr) };
+    let desc_probe = desc_lib
+        .symbol("tonic_tls_desc_flags_probe")
+        .expect("flags_probe");
     assert_eq!(desc_bump(1), 8);
     let main_desc_addr = desc_addr() as usize;
     assert_ne!(main_desc_addr, 0);
@@ -469,28 +558,15 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
         .expect("dlsym TLS symbol returns current thread address");
     assert_eq!(sym_tls as usize, main_desc_addr);
 
-    let desc_bump_usize = desc_bump as *const () as usize;
-    let desc_addr_usize = desc_addr as *const () as usize;
-    std::thread::spawn(move || {
-        // SAFETY: transmuting back the resolved guest function pointers, which
-        // remain live for the process lifetime.
-        let bump: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(desc_bump_usize) };
-        // SAFETY: as above.
-        let addr: extern "C" fn() -> *mut i32 = unsafe { std::mem::transmute(desc_addr_usize) };
-        assert_eq!(
-            bump(0),
-            7,
-            "lazy TLSDESC init copied the template per thread"
-        );
-        assert_eq!(bump(5), 12);
-        assert_ne!(
-            addr() as usize,
+    desc_worker_tx
+        .send((
+            desc_probe as usize,
+            desc_bump as usize,
+            desc_addr as usize,
             main_desc_addr,
-            "each thread gets its own block"
-        );
-    })
-    .join()
-    .unwrap();
+        ))
+        .expect("send TLSDESC worker job");
+    desc_worker.join().unwrap();
     assert_eq!(
         desc_bump(0),
         8,
@@ -556,4 +632,34 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     .join()
     .unwrap();
     assert_eq!(gnu_bump(0), 20);
+
+    // ---- TLS alignment > 64-byte reserve alignment is refused cleanly ----
+    let big_tls_src = write_source(
+        dir,
+        "big_tls.c",
+        r#"
+__thread _Alignas(128) int tonic_big_tls_var = 3;
+"#,
+    );
+    let big_tls_so = dir.join("libtonic_big_tls.so");
+    compile_shared(
+        dir,
+        &big_tls_src,
+        &big_tls_so,
+        &["-Wl,-soname,libtonic_big_tls.so"],
+    );
+    let big_tls_align = pt_tls_alignment(&big_tls_so);
+    assert!(
+        big_tls_align >= 0x80,
+        "fixture PT_TLS alignment {big_tls_align:#x} must be >= 0x80"
+    );
+    let big_tls_err = tonic_linker_sys::dlopen(
+        &big_tls_so.display().to_string(),
+        tonic_linker_sys::RTLD_NOW,
+    )
+    .expect_err("TLS alignment > 64 must be refused by the host TLS reserve");
+    assert!(
+        big_tls_err.contains("alignment") && big_tls_err.contains("64"),
+        "refusal should name the 64-byte max alignment, got: {big_tls_err}"
+    );
 }
