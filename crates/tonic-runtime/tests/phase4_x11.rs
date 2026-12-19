@@ -6,7 +6,6 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tonic_core::ipc::GraphicsMode;
 use tonic_runtime::android::{display, looper};
 use tonic_runtime::control::{ControlBackend, RuntimeBackend};
