@@ -16,9 +16,10 @@ public:
     HostWindow(const HostWindow&) = delete;
     HostWindow& operator=(const HostWindow&) = delete;
 
-    // Connect to a display advertised by DISPLAY / WAYLAND_DISPLAY using
-    // dlopen'd host libraries. Returns false when no usable display exists.
-    bool connect_display();
+    // Connect to the saved WAYLAND_DISPLAY / DISPLAY names using dlopen'd host
+    // libraries, without re-reading mutable process environment. Returns false
+    // when no usable display exists.
+    bool connect_display(const char* wayland_name, const char* x11_name);
     void disconnect();
 
     bool create_window(int width, int height, const char* title);

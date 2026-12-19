@@ -27,6 +27,7 @@ namespace {
 
 constexpr uint32_t kEglPlatformX11Ext = 0x31D5;
 constexpr uint32_t kEglPlatformWaylandKhr = 0x31D8;
+constexpr uint32_t kWlMarshalFlagDestroy = 1;
 
 template <typename Fn>
 bool load_sym(void* lib, const char* name, Fn& out) {
@@ -553,14 +554,15 @@ struct HostWindow::Impl {
     }
 
     bool wayland_pump(int timeout_ms);
-    bool connect_x11();
-    bool connect_wayland();
+    bool connect_x11(const char* display_name);
+    bool connect_wayland(const char* display_name);
     bool create_x11_window(int w, int h, const char* title);
     bool create_wayland_window(int w, int h, const char* title);
     void disconnect_x11();
     void disconnect_wayland();
     void destroy_x11_window();
     void destroy_wayland_window();
+    void sync_wayland_seat_devices();
     void pump_x11_events();
     void handle_x11_event(const unsigned char* buf);
     void apply_wayland_resize(int32_t w, int32_t h);
@@ -606,6 +608,7 @@ const WlRegistryListener kRegistryListener = {
 void seat_capabilities_cb(void* data, void*, uint32_t caps) {
     auto* impl = static_cast<HostWindow::Impl*>(data);
     impl->seat_caps = caps;
+    impl->sync_wayland_seat_devices();
 }
 
 void seat_name_cb(void*, void*, const char*) {}
@@ -694,13 +697,16 @@ void keyboard_keymap_cb(void* data, void*, uint32_t format, int32_t fd,
     if (map == MAP_FAILED) {
         return;
     }
+    const size_t map_size = static_cast<size_t>(size);
+    const char* map_text = static_cast<const char*>(map);
+    const size_t map_len = ::strnlen(map_text, map_size);
+    std::string keymap_text(map_text, map_len);
+    ::munmap(map, map_size);
     void* context = xkb.context_new(0);
     void* keymap = nullptr;
     if (context != nullptr) {
-        keymap = xkb.keymap_new_from_string(
-            context, static_cast<const char*>(map), 1, 0);
+        keymap = xkb.keymap_new_from_string(context, keymap_text.c_str(), 1, 0);
     }
-    ::munmap(map, size);
     if (context == nullptr || keymap == nullptr) {
         if (keymap != nullptr) {
             xkb.keymap_unref(keymap);
@@ -1002,13 +1008,13 @@ bool HostWindow::Impl::wayland_pump(int timeout_ms) {
     return wl.display_dispatch_pending(wl_display) >= 0;
 }
 
-bool HostWindow::Impl::connect_x11() {
+bool HostWindow::Impl::connect_x11(const char* display_name) {
     const XlibApi& x = xlib_api();
     if (x.open_display == nullptr) {
         set_error("libX11.so.6 is not available");
         return false;
     }
-    x_display = x.open_display(nullptr);
+    x_display = x.open_display(display_name);
     if (x_display == nullptr) {
         set_error("XOpenDisplay failed (is DISPLAY reachable?)");
         return false;
@@ -1022,7 +1028,7 @@ bool HostWindow::Impl::connect_x11() {
     return true;
 }
 
-bool HostWindow::Impl::connect_wayland() {
+bool HostWindow::Impl::connect_wayland(const char* display_name) {
     const WaylandApi& wl = wayland_api();
     if (wl.display_connect == nullptr) {
         set_error("libwayland-client.so.0 is not available");
@@ -1033,7 +1039,7 @@ bool HostWindow::Impl::connect_wayland() {
     configured = false;
     pending_width = 0;
     pending_height = 0;
-    wl_display = wl.display_connect(nullptr);
+    wl_display = wl.display_connect(display_name);
     if (wl_display == nullptr) {
         set_error("wl_display_connect failed (is WAYLAND_DISPLAY reachable?)");
         return false;
@@ -1080,29 +1086,7 @@ bool HostWindow::Impl::connect_wayland() {
         disconnect_wayland();
         return false;
     }
-    if (wl_seat != nullptr) {
-        if ((seat_caps & 1u) != 0) {
-            wl_pointer = wl.marshal_flags(wl_seat, 0, wl.pointer_interface, 1,
-                                          0, static_cast<void*>(nullptr));
-            if (wl_pointer != nullptr) {
-                wl.proxy_add_listener(wl_pointer, &kPointerListener, this);
-            }
-        }
-        if ((seat_caps & 2u) != 0) {
-            wl_keyboard = wl.marshal_flags(wl_seat, 1, wl.keyboard_interface,
-                                           1, 0, static_cast<void*>(nullptr));
-            if (wl_keyboard != nullptr) {
-                wl.proxy_add_listener(wl_keyboard, &kKeyboardListener, this);
-            }
-        }
-        if ((seat_caps & 4u) != 0) {
-            wl_touch = wl.marshal_flags(wl_seat, 2, wl.touch_interface, 1, 0,
-                                        static_cast<void*>(nullptr));
-            if (wl_touch != nullptr) {
-                wl.proxy_add_listener(wl_touch, &kTouchListener, this);
-            }
-        }
-    }
+    sync_wayland_seat_devices();
     backend = Backend::Wayland;
     display_ok = true;
     return true;
@@ -1162,6 +1146,7 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
                                   static_cast<void*>(nullptr));
     if (wl_surface == nullptr) {
         set_error("wl_compositor.create_surface failed");
+        destroy_wayland_window();
         return false;
     }
     wl_xdg_surface = wl.marshal_flags(wl_xdg_wm_base, 2,
@@ -1169,6 +1154,7 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
                                       static_cast<void*>(nullptr), wl_surface);
     if (wl_xdg_surface == nullptr) {
         set_error("xdg_wm_base.get_xdg_surface failed");
+        destroy_wayland_window();
         return false;
     }
     wl.proxy_add_listener(wl_xdg_surface, &kXdgSurfaceListener, this);
@@ -1177,6 +1163,7 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
                                        static_cast<void*>(nullptr));
     if (wl_xdg_toplevel == nullptr) {
         set_error("xdg_surface.get_toplevel failed");
+        destroy_wayland_window();
         return false;
     }
     wl.proxy_add_listener(wl_xdg_toplevel, &kXdgToplevelListener, this);
@@ -1186,6 +1173,7 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
     wl.marshal_flags(wl_surface, 6, nullptr, 1, 0);
     if (wl.display_flush(wl_display) < 0) {
         set_error("Wayland flush failed while creating window");
+        destroy_wayland_window();
         return false;
     }
     width = w;
@@ -1201,10 +1189,16 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
         if (!wayland_pump(100)) {
             set_error("Wayland display error waiting for xdg_surface.configure");
             in_initial_create = false;
+            destroy_wayland_window();
             return false;
         }
     }
     in_initial_create = false;
+    if (!configured) {
+        set_error("timed out waiting for Wayland xdg_surface.configure");
+        destroy_wayland_window();
+        return false;
+    }
     if (pending_width > 0 && pending_height > 0) {
         width = pending_width;
         height = pending_height;
@@ -1212,6 +1206,7 @@ bool HostWindow::Impl::create_wayland_window(int w, int h, const char* title) {
     wl_egl_window = wl_egl.create(wl_surface, width, height);
     if (wl_egl_window == nullptr) {
         set_error("wl_egl_window_create failed");
+        destroy_wayland_window();
         return false;
     }
     window_ok = true;
@@ -1258,6 +1253,28 @@ void HostWindow::Impl::destroy_wayland_window() {
         wl_egl.destroy(wl_egl_window);
     }
     wl_egl_window = nullptr;
+    const WaylandApi& wl = wayland_api();
+    auto destroy_request = [&](void*& proxy) {
+        if (proxy == nullptr) {
+            return;
+        }
+        if (wl.marshal_flags != nullptr) {
+            wl.marshal_flags(proxy, 0, nullptr, 1, kWlMarshalFlagDestroy);
+        } else if (wl.proxy_destroy != nullptr) {
+            wl.proxy_destroy(proxy);
+        }
+        proxy = nullptr;
+    };
+    destroy_request(wl_xdg_toplevel);
+    destroy_request(wl_xdg_surface);
+    destroy_request(wl_surface);
+    if (wl_display != nullptr && wl.display_flush != nullptr) {
+        (void)wl.display_flush(wl_display);
+    }
+    configured = false;
+    in_initial_create = false;
+    pending_width = 0;
+    pending_height = 0;
     touch_pos.clear();
     window_ok = false;
 }
@@ -1293,26 +1310,78 @@ void HostWindow::Impl::disconnect_wayland() {
     xkb_keymap = nullptr;
     xkb_context = nullptr;
     const WaylandApi& wl = wayland_api();
+    auto destroy_proxy = [&](void*& proxy) {
+        if (proxy != nullptr && wl.proxy_destroy != nullptr) {
+            wl.proxy_destroy(proxy);
+        }
+        proxy = nullptr;
+    };
+    destroy_proxy(wl_pointer);
+    destroy_proxy(wl_keyboard);
+    destroy_proxy(wl_touch);
+    destroy_proxy(wl_seat);
+    if (wl_xdg_wm_base != nullptr) {
+        if (wl.marshal_flags != nullptr) {
+            wl.marshal_flags(wl_xdg_wm_base, 0, nullptr, 1,
+                             kWlMarshalFlagDestroy);
+        } else if (wl.proxy_destroy != nullptr) {
+            wl.proxy_destroy(wl_xdg_wm_base);
+        }
+        wl_xdg_wm_base = nullptr;
+    }
+    destroy_proxy(wl_compositor);
+    destroy_proxy(wl_registry);
     if (wl_display != nullptr && wl.display_disconnect != nullptr) {
         wl.display_disconnect(wl_display);
     }
     wl_display = nullptr;
-    wl_registry = nullptr;
-    wl_compositor = nullptr;
     wl_surface = nullptr;
-    wl_xdg_wm_base = nullptr;
     wl_xdg_surface = nullptr;
     wl_xdg_toplevel = nullptr;
-    wl_seat = nullptr;
-    wl_pointer = nullptr;
-    wl_keyboard = nullptr;
-    wl_touch = nullptr;
     touch_pos.clear();
     globals = WaylandGlobals{};
     seat_caps = 0;
     display_ok = false;
     if (backend == Backend::Wayland) {
         backend = Backend::None;
+    }
+}
+
+void HostWindow::Impl::sync_wayland_seat_devices() {
+    const WaylandApi& wl = wayland_api();
+    if (wl_seat == nullptr || wl.marshal_flags == nullptr) {
+        return;
+    }
+    auto destroy_proxy = [&](void*& proxy) {
+        if (proxy != nullptr && wl.proxy_destroy != nullptr) {
+            wl.proxy_destroy(proxy);
+        }
+        proxy = nullptr;
+    };
+    auto sync_device = [&](uint32_t cap, uint32_t opcode,
+                           const WlInterface* iface, const void* listener,
+                           void*& proxy) {
+        if ((seat_caps & cap) == 0) {
+            destroy_proxy(proxy);
+            return;
+        }
+        if (proxy != nullptr) {
+            return;
+        }
+        void* created = wl.marshal_flags(
+            wl_seat, opcode, iface, 1, 0, static_cast<void*>(nullptr));
+        if (created != nullptr) {
+            if (wl.proxy_add_listener != nullptr) {
+                wl.proxy_add_listener(created, listener, this);
+            }
+            proxy = created;
+        }
+    };
+    sync_device(1u, 0, wl.pointer_interface, &kPointerListener, wl_pointer);
+    sync_device(2u, 1, wl.keyboard_interface, &kKeyboardListener, wl_keyboard);
+    sync_device(4u, 2, wl.touch_interface, &kTouchListener, wl_touch);
+    if (wl_touch == nullptr) {
+        touch_pos.clear();
     }
 }
 
@@ -1376,7 +1445,11 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
             if ((ev->state & 0x8u) != 0) mods |= TONIC_MOD_ALT;
             const int32_t evdev =
                 ev->detail >= 8 ? static_cast<int32_t>(ev->detail) - 8 : 0;
-            const int32_t unicode = first_utf8_codepoint(text, n);
+            const int32_t unicode =
+                type == 2 && n == 1
+                    ? static_cast<int32_t>(
+                          static_cast<unsigned char>(text[0]))
+                    : 0;
             push_key(type == 2, keysym, evdev, unicode, mods);
             return;
         }
@@ -1429,7 +1502,8 @@ void HostWindow::Impl::pump_x11_events() {
         x.next_event == nullptr) {
         return;
     }
-    constexpr int kMaxEventsPerPump = 64;
+    // Render-thread-only: pump_events() is called from the swap path.
+    constexpr int kMaxEventsPerPump = 256;
     for (int i = 0; i < kMaxEventsPerPump; ++i) {
         if (x.pending(x_display) <= 0) {
             break;
@@ -1446,18 +1520,17 @@ HostWindow::~HostWindow() {
     delete impl_;
 }
 
-bool HostWindow::connect_display() {
+bool HostWindow::connect_display(const char* wayland_name,
+                                 const char* x11_name) {
     if (impl_->display_ok) {
         return true;
     }
-    const char* wayland_env = std::getenv("WAYLAND_DISPLAY");
-    const bool have_wayland = wayland_env != nullptr && wayland_env[0] != '\0';
-    const char* x11_env = std::getenv("DISPLAY");
-    const bool have_x11 = x11_env != nullptr && x11_env[0] != '\0';
-    if (have_wayland && impl_->connect_wayland()) {
+    const bool have_wayland = wayland_name != nullptr && wayland_name[0] != '\0';
+    const bool have_x11 = x11_name != nullptr && x11_name[0] != '\0';
+    if (have_wayland && impl_->connect_wayland(wayland_name)) {
         return true;
     }
-    if (have_x11 && impl_->connect_x11()) {
+    if (have_x11 && impl_->connect_x11(x11_name)) {
         return true;
     }
     if (impl_->error.empty()) {

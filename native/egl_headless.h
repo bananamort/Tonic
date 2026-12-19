@@ -80,10 +80,11 @@ typedef enum TonicDrawSkipMode {
 } TonicDrawSkipMode;
 
 // Configures the process-wide adapter before any EGL surface is created.
-// Enforces LIBGL_ALWAYS_SOFTWARE=1. Minimal mode keeps headless isolation
-// (clears DISPLAY/WAYLAND_DISPLAY and forces EGL_PLATFORM=surfaceless);
-// cpu-render preserves DISPLAY/WAYLAND_DISPLAY when either is set so it can
-// open an OS window, and falls back to offscreen when neither is available.
+// LIBGL_ALWAYS_SOFTWARE=1 is forced once at process init. Minimal mode keeps
+// strict surfaceless/offscreen isolation via EGL_PLATFORM_SURFACELESS_MESA
+// without mutating process environment; cpu-render uses the initial
+// DISPLAY/WAYLAND_DISPLAY snapshot to open an OS window, and falls back to
+// offscreen when neither is available.
 // `target_width`/`target_height` are the offscreen render target dimensions
 // (explicit rather than derived from the mode); `skip_swaps` selects whether
 // eglSwapBuffers is forwarded; draw skipping applies to glDrawArrays and

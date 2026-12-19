@@ -26,9 +26,10 @@ use tonic_linker_sys::game_activity;
 
 const MAX_CONTROL_CONNECTIONS: usize = 8;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
+const SCREENSHOT_CONNECTION_DEADLINE: Duration = Duration::from_millis(2500);
 const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
-const SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(700);
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Structured process state returned by [`ControlRequest::Status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +232,9 @@ impl ControlBackend for RuntimeBackend {
         next.target_height = target_height;
         next.skip_swaps = mode == GraphicsMode::Minimal;
         crate::graphics::apply_runtime_config(&next)?;
+        let (effective_width, effective_height) = crate::graphics::current_target_size();
+        next.target_width = effective_width;
+        next.target_height = effective_height;
         *guard = next;
         Ok(())
     }
@@ -442,6 +446,7 @@ fn handle_connection(
     stop: &AtomicBool,
     deadline: Instant,
 ) {
+    let mut deadline = deadline;
     loop {
         if Instant::now() >= deadline {
             break;
@@ -468,6 +473,12 @@ fn handle_connection(
                 break;
             }
         };
+        if matches!(&request, ControlRequest::Screenshot) {
+            let screenshot_deadline = Instant::now() + SCREENSHOT_CONNECTION_DEADLINE;
+            if screenshot_deadline > deadline {
+                deadline = screenshot_deadline;
+            }
+        }
         let (response, stop_after) = dispatch(backend, request);
         if stop_after {
             stop.store(true, Ordering::Release);
@@ -845,5 +856,29 @@ mod tests {
         let err = backend.screenshot().unwrap_err();
         assert!(err.contains("cpu-render"), "{err}");
         assert_eq!(backend.mode(), GraphicsMode::Minimal);
+    }
+
+    #[test]
+    fn set_mode_stores_native_clamped_target_dimensions() {
+        let _lock = crate::NATIVE_GRAPHICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("clamped-target");
+        let config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let graphics = crate::graphics::HeadlessGraphics::start_with_config(&config)
+            .expect("minimal offscreen context must start");
+        assert_eq!(crate::graphics::current_target_size(), (64, 64));
+        let backend = RuntimeBackend::with_profile_dir(&config, dir.clone());
+        backend.set_mode(GraphicsMode::CpuRender).unwrap();
+        assert_eq!(backend.mode(), GraphicsMode::CpuRender);
+        assert_eq!(crate::graphics::current_target_size(), (64, 64));
+        let stored = backend.current_config();
+        assert_eq!(
+            (stored.target_width, stored.target_height),
+            crate::graphics::current_target_size()
+        );
+        assert_eq!((stored.target_width, stored.target_height), (64, 64));
+        drop(graphics);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

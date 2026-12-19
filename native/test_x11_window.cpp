@@ -188,6 +188,11 @@ void load_gl(GlApi& gl) {
     load("glGetError", gl.get_error);
 }
 
+std::string read_env(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
+}
+
 void assert_pixel(const uint8_t* rgba, size_t count, uint8_t r, uint8_t g,
                   uint8_t b, uint8_t a) {
     for (size_t i = 0; i + 4 <= count; i += 4) {
@@ -225,6 +230,9 @@ int main() {
         return 0;
     }
     const XWindow root = x.default_root_window(probe_dpy);
+    const std::string original_display = read_env("DISPLAY");
+    const std::string original_wayland = read_env("WAYLAND_DISPLAY");
+    const std::string original_egl_platform = read_env("EGL_PLATFORM");
 
     // ---- Windowed cpu-render: create, swap, readback, resize, input, close ----
     assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_CPU_RENDER, 320, 240,
@@ -397,13 +405,11 @@ int main() {
                                         TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
                                         1, TONIC_DRAW_SKIP_OFF, 1, 120) == 0);
     assert(tonic_headless_egl_software_env_forced() == 1);
-    const char* minimal_display = std::getenv("DISPLAY");
-    assert(minimal_display == nullptr || minimal_display[0] == '\0');
-    const char* wayland = std::getenv("WAYLAND_DISPLAY");
-    assert(wayland == nullptr || wayland[0] == '\0');
-    const char* egl_platform = std::getenv("EGL_PLATFORM");
-    assert(egl_platform != nullptr &&
-           std::strcmp(egl_platform, "surfaceless") == 0);
+    // Minimal selects surfaceless in native state without rewriting the
+    // process environment that advertised DISPLAY for the windowed run.
+    assert(read_env("DISPLAY") == original_display);
+    assert(read_env("WAYLAND_DISPLAY") == original_wayland);
+    assert(read_env("EGL_PLATFORM") == original_egl_platform);
     EGLDisplay minimal_display_handle = eglGetDisplay(nullptr);
     assert(minimal_display_handle != nullptr);
     assert(eglInitialize(minimal_display_handle, &major, &minor) != 0);

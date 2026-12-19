@@ -151,12 +151,20 @@ fn save_screenshot(
             .open(&path)
         {
             Ok(mut file) => {
-                file.write_all(png_bytes)
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-                file.sync_all()
-                    .map_err(|e| format!("could not sync {}: {e}", path.display()))?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("could not restrict {}: {e}", path.display()))?;
+                let write_result = (|| -> Result<(), String> {
+                    file.write_all(png_bytes)
+                        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                    file.sync_all()
+                        .map_err(|e| format!("could not sync {}: {e}", path.display()))?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("could not restrict {}: {e}", path.display()))?;
+                    Ok(())
+                })();
+                if let Err(err) = write_result {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
                 return Ok(ScreenshotInfo {
                     path: path.display().to_string(),
                     width: u32::try_from(width).unwrap_or(0),

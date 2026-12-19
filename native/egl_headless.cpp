@@ -29,6 +29,12 @@
 
 namespace {
 
+__attribute__((constructor, used)) void tonic_headless_egl_early_init() {
+    // Set the software rendering environment once before main() starts any
+    // threads; display selection itself never mutates process environment.
+    ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+}
+
 using EGLBoolean = uint32_t;
 using EGLDisplay = void*;
 using EGLConfig = void*;
@@ -243,31 +249,9 @@ const OriginalEnvironment& original_environment() {
 
 void apply_environment(int mode) {
     const OriginalEnvironment& env = original_environment();
-    ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     const bool windowed_mode =
         mode == TONIC_GRAPHICS_MODE_CPU_RENDER && env.mode_has_display;
     g_windowed_allowed.store(windowed_mode, std::memory_order_release);
-    if (!windowed_mode) {
-        ::unsetenv("DISPLAY");
-        ::unsetenv("WAYLAND_DISPLAY");
-        ::setenv("EGL_PLATFORM", "surfaceless", 1);
-        return;
-    }
-    if (env.have_display) {
-        ::setenv("DISPLAY", env.display.c_str(), 1);
-    } else {
-        ::unsetenv("DISPLAY");
-    }
-    if (env.have_wayland) {
-        ::setenv("WAYLAND_DISPLAY", env.wayland.c_str(), 1);
-    } else {
-        ::unsetenv("WAYLAND_DISPLAY");
-    }
-    if (env.have_egl_platform) {
-        ::setenv("EGL_PLATFORM", env.egl_platform.c_str(), 1);
-    } else {
-        ::unsetenv("EGL_PLATFORM");
-    }
 }
 
 void ensure_environment() {
@@ -703,7 +687,15 @@ EGLDisplay choose_host_display() {
     void* native_display = nullptr;
     if (g_windowed_allowed.load(std::memory_order_acquire)) {
         if (!g_host_window.display_connected()) {
-            if (!g_host_window.connect_display()) {
+            const OriginalEnvironment& env = original_environment();
+            const char* wayland_name =
+                env.have_wayland && !env.wayland.empty()
+                    ? env.wayland.c_str()
+                    : nullptr;
+            const char* x11_name =
+                env.have_display && !env.display.empty() ? env.display.c_str()
+                                                         : nullptr;
+            if (!g_host_window.connect_display(wayland_name, x11_name)) {
                 std::fprintf(stderr,
                              "[graphics] cpu-render display unavailable (%s); "
                              "falling back to offscreen surfaceless rendering\n",
@@ -966,6 +958,8 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
                         set_error(
                             "windowed eglCreateWindowSurface failed; check "
                             "the display/EGL platform setup");
+                        g_host_window.destroy_window();
+                        have_window = false;
                         os_window = false;
                     }
                 }
@@ -1136,8 +1130,6 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     if (!ensure_host()) {
         return kEglFalse;
     }
-    invoke_frame_callback();
-    pace_frame();
 
     int window_width = 0;
     int window_height = 0;
@@ -1172,6 +1164,11 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
             }
         }
     }
+
+    // Pump host window events and apply any resize before servicing the
+    // frame callback so screenshots observe the latest window geometry.
+    invoke_frame_callback();
+    pace_frame();
 
     EGLSurface host_surface = surface;
     bool skip = false;
@@ -1690,16 +1687,22 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
         return -15;
     }
 
-    // Read the default framebuffer, restoring whatever framebuffer the guest
-    // had bound before returning.
+    // Read the default framebuffer, restoring whatever framebuffer and
+    // GL_PACK_ALIGNMENT the guest had bound before returning.
     int32_t previous_framebuffer = 0;
+    int32_t previous_pack_alignment = 4;
     g_host.gl_get_integer_v(kGlFramebufferBinding, &previous_framebuffer);
+    g_host.gl_get_integer_v(kGlPackAlignment, &previous_pack_alignment);
+    if (previous_pack_alignment <= 0) {
+        previous_pack_alignment = 4;
+    }
     g_host.gl_bind_framebuffer(kGlFramebuffer, 0);
     g_host.gl_pixel_store_i(kGlPackAlignment, 1);
     g_host.gl_finish();
     while (g_host.gl_get_error() != 0) {
     }
     g_host.gl_read_pixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, out);
+    g_host.gl_pixel_store_i(kGlPackAlignment, previous_pack_alignment);
     g_host.gl_finish();
     const uint32_t gl_error = g_host.gl_get_error();
     g_host.gl_bind_framebuffer(

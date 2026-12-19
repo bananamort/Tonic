@@ -217,6 +217,7 @@ fn dispatch_event(handle: i64, event: &TonicWindowEvent) {
             if event.width > 0 && event.height > 0 {
                 let format = tonic_linker_sys::game_activity::format().max(1);
                 super::config::set_screen(event.width, event.height);
+                tonic_linker_sys::game_activity::set_display_size(event.width, event.height);
                 let _ = tonic_linker_sys::game_activity::set_surface_size(
                     event.width,
                     event.height,
