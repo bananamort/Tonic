@@ -588,6 +588,20 @@ fn run() -> Result<i32, String> {
     Ok(0)
 }
 
+fn main() {
+    match run() {
+        Ok(code) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Err(e) => {
+            eprintln!("[stub] {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,19 +618,5 @@ mod tests {
         assert!(parse_args(&good_separate).is_ok());
         let good_equals = ["--cookie-env=ROBLOX_COOKIE".to_string()];
         assert!(parse_args(&good_equals).is_ok());
-    }
-}
-
-fn main() {
-    match run() {
-        Ok(code) => {
-            if code != 0 {
-                std::process::exit(code);
-            }
-        }
-        Err(e) => {
-            eprintln!("[stub] {e}");
-            std::process::exit(2);
-        }
     }
 }
