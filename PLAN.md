@@ -15,12 +15,12 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
    - Process supervisor: spawn/stop, healthchecks, crash restarts, per-instance FPS/CPU budgets.
    - APK manager: fetch/verify official APKs, check signature + ABI, extract into versioned `(arch, version)` cache.
    - Isolation: per-instance workspace, `fflags.json`, logs, Unix socket, and optional egress proxy supporting TCP + UDP (e.g., SOCKS5 UDP or WireGuard, for datacenter IP mitigation).
-   - CLI / Unix control socket: start/stop instances, inspect status, capture PNG screenshots, and switch/launch `minimal` vs `cpu-render` modes (no custom web UI or built-in VNC server).
+   - CLI / Unix control socket: start/stop instances, inspect status, capture PNG screenshots, inject headless input, and switch/launch `minimal` vs `cpu-render` modes (optional decoupled local `tonic-ui` web binary in Phase 10; zero UI dependencies in runtime/supervisor and no built-in VNC server).
 
 2. **Worker Runtime (C/C++)**
    - Ported AOSP Bionic linker + `glibc` shim (`cordial` / `host` / `stub` symbol routing).
    - Fake-JNI (`libjnivm`) + virtual `GameActivity` keeping window focus and lifecycle alive when headless.
-   - Null `AAudio` / `OpenSL ES` sink (no PipeWire/PulseAudio daemon required).
+   - Null `AAudio` / `OpenSL ES` sink by default (no PipeWire/PulseAudio daemon required; optional opt-in `--audio pipewire` for local desktop runs in Phase 10).
    - **CPU Graphics Adapter (`llvmpipe` GLES / offscreen or windowed, 2 runtime modes with user-configurable overrides):**
      1. `minimal` (default): valid offscreen context with configurable defaults (`64x64` render target, skipped `eglSwapBuffers`/draws, `5` FPS pacing, `1280x720` virtual `ViewportSize`) and zero display server dependency.
      2. `cpu-render`: full CPU rendering via Mesa `llvmpipe` (default `1280x720` target, configurable render size/downscale, virtual viewport, and frame pacing) — opens an X11/Wayland window with normal input when `DISPLAY` or `WAYLAND_DISPLAY` is available (physical screen or SSH/remote-desktop tunnel into the OS), or renders offscreen with RGBA readback for CLI screenshots when headless.
@@ -50,3 +50,27 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 1. Map the forked codebase: Bionic linker, `libjnivm`/pseudo-JVM, graphics init, audio init, and entrypoints.
 2. List every startup assumption requiring a display server, `/dev/dri`, or PipeWire/PulseAudio.
 3. Complete Phase 1 inside a GPU-less Linux container before working on scaling or UI.
+
+## Post-Phase-5 Roadmap (Strictly CPU-Only)
+
+- **Phase 6 — Realistic Android Device Profiles, Control Plane Completeness & Lint Hardening:**
+  - Replace hardcoded `"Cordial"` / `"Windows 11 PC"` client identity leaks (`native/init_params.cpp`, `native/android_classes.cpp`, `crates/tonic-runtime/src/bionic/mod.rs`, Roblox-facing `ureq` calls) with a single source of truth of selectable realistic Android device profiles (e.g., Pixel 8, Pixel 7a, Galaxy S23, Galaxy Tab S9, OnePlus 11 — selectable via `--device-profile` and per-instance supervisor config, persisted per profile across restarts).
+  - Complete the local control plane (worker + supervisor Unix sockets and `--json` CLI): expose `set-mode`, per-instance `start`/`restart`, and hot `add`/`remove` on `tonic-supervisor`; wire server-targeted & private-server `Launch` (`job_id`, `access_code`, `link_code`); add headless input RPCs (`SendKey`, `SendMouse`, `SendText`) and reliable direct text typing in windowed `cpu-render`.
+  - Tighten CI lints: run `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, add clippy coverage for `fuzz/`, enable stricter `[workspace.lints.clippy]` rules, and tighten Clang warnings on `native/`.
+- **Phase 7 — Profiling & VPS Density Optimization:**
+  - Port Mocktail's lazy `AAssetManager_open` pattern (~30 lines of Rust in `crates/tonic-runtime/src/android/asset.rs`: defer ZIP decompression until `AAsset_getBuffer` / `AAsset_openFileDescriptor` and return uncompressed ZIP length on `AAsset_getLength`).
+  - Add opt-in per-thread CPU & memory telemetry (`--perf-threads`, reading `/proc/self/task/*/stat`, `comm`, and `/proc/self/status` `VmRSS`/`VmHWM`) to pinpoint the real `minimal`-mode `52–80%` vCPU and `~1.1 GiB` RSS hotspots before tuning.
+  - Add and A/B-benchmark configurable headless resource levers on both `x86_64` and `arm64`: `LP_NUM_THREADS` (default `1` in `minimal`), `MALLOC_ARENA_MAX`, smaller `minimal` `FIntRenderForceVideoMemorySize` budget (currently `256–1536 MiB` desktop range), `low-detail` FastFlags vs baseline, and GLES3 texture/shader overhead; conditionally port Mocktail's `HttpClient` spin guard only if thread profiling confirms `HttpClient` spins.
+  - Run a longer soak/leak check (RSS drift, `malloc_trim`, FD leaks) and live-verify `tonic-supervisor` with `2+` concurrent isolated instances sharing one read-only APK.
+- **Phase 8 — Future Roblox Version Resilience:**
+  - Add an offline `tonic-runtime audit-apk` subcommand (zero cookies/accounts required) that inspects any `x86_64` or `arm64-v8a` APK's `libroblox.so` for new `unprovidable`/`stub` imports, changed/missing JNI `Java_*` hooks (`GameActivity`, `MessageBus`, `NativeTextBoxInfo`, etc.), ELF `p_align`/`DT_RELR`/TLS alignment (`<= 64` on `aarch64`), and FastFlag drift.
+  - Add an optional zero-cookie APK canary workflow (manual or scheduled) running `audit-apk` against latest APKPure `x86_64` and `arm64-v8a` builds to catch breaking Roblox updates early, and ensure loud, structured diagnostics on symbol/JNI mismatches.
+  - Trim static build-snapshot coupling (`undefined-symbols.tsv`, `native-flag-names.txt`) where dynamic ELF/runtime discovery already covers it.
+- **Phase 9 — Code Cleanup & Repo Restructuring:**
+  - Prune verified-dead Cordial desktop baggage (unused mod-overlay/watcher code in `asset.rs`, desktop IME/clipboard/VR/GTK/keyring/Flatpak/AppImage/gamepad leftovers) in small PRs gated by `ci` (`x86_64` + `arm64`), `fuzz`, and dual-arch `live-join` (`minimal` + `cpu-render`).
+  - Split oversized modules (`input.rs`, `game_activity.rs`, `init_params.cpp`, `asset.rs`, `game_activity.cpp`, `android_classes.cpp`) by responsibility while keeping safe parsing/ZIP/control logic in Rust and FFI/JNI/EGL/Bionic glue in C/C++.
+  - Unify internal naming (`cordial_*` -> `tonic_*` FFI/env/comments) once interfaces stabilize, and run a real-display X11/Wayland smoke check for windowed `cpu-render`.
+- **Phase 10 — Optional Decoupled Operator UI (`tonic-ui`) & Desktop Audio:**
+  - Add an optional, strictly decoupled `tonic-ui` Rust binary talking only over `tonic-supervisor`'s admin Unix socket (zero UI dependencies in `tonic-runtime`, `tonic-supervisor`, or headless containers; zero GTK4/WebKitGTK; strictly CPU-only with no GPU paths).
+  - Serve a token-protected local-only (`127.0.0.1`) web UI usable directly in a local desktop browser or remotely via `ssh -L`: fleet dashboard (`state`, PID, uptime, restarts, `place_id`, `vcpu%`, `rss`/`peak_rss`, `device_profile`, `netns`/proxy status — no secrets exposed), full instance/launch/mode controls, on-demand `cpu-render` PNG screenshot viewer + `SendKey`/`SendMouse`/`SendText` input controls, profile/FastFlag editor, redacted log tail, and offline `audit-apk` trigger.
+  - Add optional opt-in PipeWire audio (`--audio null|pipewire`, default `null` with zero daemon dependency) for local non-headless desktop runs alongside native X11/Wayland `cpu-render` windows.
