@@ -199,6 +199,13 @@ void assert_pixel(const uint8_t* rgba, size_t count, uint8_t r, uint8_t g,
 
 }  // namespace
 
+#define STAGE(...)                                  \
+    do {                                            \
+        std::fprintf(stderr, "stage: " __VA_ARGS__); \
+        std::fprintf(stderr, "\n");                  \
+        std::fflush(stderr);                         \
+    } while (0)
+
 int main() {
     const char* display_env = std::getenv("DISPLAY");
     if (display_env == nullptr || display_env[0] == '\0') {
@@ -233,12 +240,14 @@ int main() {
     const char* soft = std::getenv("LIBGL_ALWAYS_SOFTWARE");
     assert(soft != nullptr && std::strcmp(soft, "1") == 0);
 
+    STAGE("eglGetDisplay");
     EGLDisplay display = eglGetDisplay(nullptr);
     assert(display != nullptr);
     EGLint major = 0;
     EGLint minor = 0;
     assert(eglInitialize(display, &major, &minor) != 0);
     assert(eglBindAPI(kEglOpenGLESApi) != 0);
+    STAGE("eglChooseConfig");
     const EGLint config_attribs[] = {
         kEglSurfaceType, kEglWindowBit,
         kEglRenderableType, kEglOpenGLES2Bit,
@@ -253,29 +262,36 @@ int main() {
     assert(eglChooseConfig(display, config_attribs, &config, 1, &num_config) != 0);
     assert(num_config >= 1 && config != nullptr);
     // A non-null native window token requests the real X11 window path.
+    STAGE("before eglCreateWindowSurface");
     EGLSurface surface =
         eglCreateWindowSurface(display, config, reinterpret_cast<void*>(1), nullptr);
+    STAGE("after eglCreateWindowSurface surface=%p", surface);
     assert(surface != nullptr);
     const EGLint context_attribs[] = {kEglContextClientVersion, 3, kEglNone};
     EGLContext context =
         eglCreateContext(display, config, nullptr, context_attribs);
     assert(context != nullptr);
     assert(eglMakeCurrent(display, surface, surface, context) != 0);
+    STAGE("make current ok");
 
     assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_X11);
     const unsigned long window_id = tonic_headless_egl_window_x11_id();
     assert(window_id != 0);
     assert(tonic_headless_egl_window_width() == 320);
     assert(tonic_headless_egl_window_height() == 240);
+    STAGE("window checks ok id=%lu", window_id);
 
     GlApi gl;
     load_gl(gl);
+    STAGE("gl loaded");
     gl.viewport(0, 0, 320, 240);
     gl.clear_color(0x24 / 255.0f, 0x68 / 255.0f, 0xAC / 255.0f, 1.0f);
     gl.clear(kGlColorBufferBit);
     gl.finish();
     assert(gl.get_error() == 0);
+    STAGE("cleared");
     assert(eglSwapBuffers(display, surface) != 0);
+    STAGE("swap1 ok");
     assert(tonic_headless_egl_swaps_performed() >= 1);
 
     std::vector<uint8_t> frame(320 * 240 * 4, 0);
@@ -283,14 +299,18 @@ int main() {
     int frame_h = 0;
     assert(tonic_headless_egl_read_frame_rgba(frame.data(), frame.size(),
                                               &frame_w, &frame_h) == 0);
+    STAGE("read frame ok %dx%d", frame_w, frame_h);
     assert(frame_w == 320 && frame_h == 240);
     assert_pixel(frame.data(), frame.size(), 0x24, 0x68, 0xAC, 0xFF);
+    STAGE("pixel ok");
 
     // Resize through the real X server, pump via eglSwapBuffers, observe event
     // and updated target/readback.
+    STAGE("resize");
     x.resize_window(probe_dpy, window_id, 200, 150);
     x.sync(probe_dpy, 0);
     assert(eglSwapBuffers(display, surface) != 0);
+    STAGE("resize swap ok");
     TonicWindowEvent ev{};
     bool saw_resize = false;
     for (int i = 0; i < 64; ++i) {
@@ -321,8 +341,10 @@ int main() {
     constexpr long kButtonPressMask = 1L << 2;
     constexpr long kButtonReleaseMask = 1L << 3;
     constexpr long kPointerMotionMask = 1L << 6;
+    STAGE("after resize swap, sending input");
     send_input(x, probe_dpy, window_id, root, 6, 0, 50, 60, 0,
                kPointerMotionMask);
+    STAGE("sent motion");
     send_input(x, probe_dpy, window_id, root, 4, 1, 50, 60, 0,
                kButtonPressMask);
     send_input(x, probe_dpy, window_id, root, 5, 1, 50, 60, 0,
@@ -334,7 +356,9 @@ int main() {
     send_input(x, probe_dpy, window_id, root, 3, 38, 50, 60, 0,
                kKeyReleaseMask);
     x.sync(probe_dpy, 0);
+    STAGE("input sent; swap");
     assert(eglSwapBuffers(display, surface) != 0);
+    STAGE("input swap done; polling events");
 
     bool saw_motion = false;
     bool saw_press = false;
@@ -373,24 +397,32 @@ int main() {
     assert(saw_motion && saw_press && saw_release && saw_scroll &&
            saw_key_down && saw_key_up);
 
+    STAGE("events ok; send close");
     // Close request through WM_DELETE_WINDOW.
     const XAtom wm_protocols = x.intern_atom(probe_dpy, "WM_PROTOCOLS", 0);
     const XAtom wm_delete = x.intern_atom(probe_dpy, "WM_DELETE_WINDOW", 0);
     send_client_message(x, probe_dpy, window_id, wm_protocols, wm_delete);
     x.sync(probe_dpy, 0);
+    STAGE("close sent; swap");
     assert(eglSwapBuffers(display, surface) != 0);
+    STAGE("close swap done");
     TonicWindowEvent close_ev{};
     assert(poll_event(&close_ev, TONIC_WINDOW_EVENT_CLOSE));
     assert(close_ev.type == TONIC_WINDOW_EVENT_CLOSE);
+    STAGE("close event ok");
 
     // Clean teardown removes the window/display connection.
+    STAGE("teardown");
     assert(eglMakeCurrent(display, nullptr, nullptr, nullptr) != 0);
     assert(eglDestroyContext(display, context) != 0);
     assert(eglDestroySurface(display, surface) != 0);
+    STAGE("before terminate");
     assert(eglTerminate(display) != 0);
+    STAGE("terminated");
     assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_NONE);
 
     // ---- Minimal stays strictly surfaceless/offscreen even with DISPLAY set ----
+    STAGE("minimal configure");
     assert(tonic_headless_egl_configure(TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720,
                                         TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
                                         TONIC_HEADLESS_MINIMAL_TARGET_SIZE,
