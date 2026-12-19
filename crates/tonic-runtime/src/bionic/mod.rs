@@ -575,58 +575,22 @@ extern "C" fn bionic_system(command: *const c_char) -> c_int {
     unsafe { system(command) }
 }
 
-/// What Cordial reports for `ro.*` system properties.
+/// The active profile's `ro.*` Android system properties.
 ///
-/// These are the values §4.2's "Roblox thinks you're mobile" fix turns on. They
-/// are guesses until the client is observed reacting to them; the point for now
-/// is that the call succeeds and returns something desktop-shaped rather than an
-/// empty string.
-const PROPERTIES: &[(&str, &str)] = &[
-    // API 33 / Android 13, which is what the Waydroid capture reports the real
-    // client running as: `OS Ver. = 13, Lvl = 33`. Those are two different
-    // numbers and the engine wants both — the release string and the API level.
-    // Reporting a level the engine considers old costs real capability; at 15 it
-    // refused Vulkan outright ("Android version is too old to activate Vulkan").
-    ("ro.build.version.sdk", "33"),
-    ("ro.build.version.release", "13"),
-    ("ro.product.model", "Cordial"),
-    ("ro.product.manufacturer", "Cordial"),
-    ("ro.product.brand", "cordial"),
-    ("ro.product.device", "linux"),
-    ("ro.product.name", "cordial"),
-    ("ro.hardware", "cordial"),
-    // **`ro.soc.manufacturer` is deliberately not here, and this comment is the
-    // answer to issue #12 rather than a note that nobody got round to it.**
-    //
-    // The engine asks for it twice a run and gets `""`, which is what an unset
-    // Android property returns -- plenty of real devices leave it unset, since
-    // it only arrived in API 31. So the empty answer is not a gap in the table;
-    // it is a value Android itself produces.
-    //
-    // The issue asked to establish what the field is used for before filling
-    // it. That was checked the way this repository checks such things first:
-    // `docs/traces/waydroid-roblox-startup.log.gz`, a capture of the same APK
-    // on real Android, does not mention `ro.soc` anywhere -- so there is no
-    // evidence the engine does anything with the answer, and none that a
-    // different one would change behaviour.
-    //
-    // Filling it in would mean choosing a SoC vendor. Cordial is not running on
-    // one, every plausible string is a lie the engine may act on, and AGENTS.md
-    // is explicit that a stub which lies is worse than one which fails. `""`
-    // fails honestly, so `""` stays. If something is ever traced to it, this is
-    // the comment to come back to and the trace is the thing that would settle
-    // it -- not a guess at a vendor name.
-    ("ro.board.platform", "cordial"),
-    ("ro.debuggable", "0"),
-    ("ro.secure", "1"),
-];
+/// Values come from the single device profile Rust selected and pushed into
+/// native code before engine init, so bionic properties agree with
+/// `DeviceStaticParams`, `DeviceParams`, `PlatformParams` and the User-Agent.
+/// Unknown names still read as the empty string, exactly like unset Android
+/// properties.
+fn property_value_for(profile: &crate::device_profile::DeviceProfile, key: &str) -> String {
+    crate::device_profile::android_property(profile, key).unwrap_or_default()
+}
 
 /// bionic's `android_get_device_api_level()`.
 ///
-/// Must agree with `ro.build.version.sdk`: code that reads both and finds them
-/// inconsistent is code that will believe the smaller one.
+/// Must agree with `ro.build.version.sdk` and the active profile's `sdk_int`.
 extern "C" fn android_get_device_api_level() -> c_int {
-    33
+    crate::device_profile::active().sdk_int as c_int
 }
 
 /// bionic's `__system_property_get(name, value)`. `value` is a caller buffer of
@@ -652,9 +616,9 @@ extern "C" fn system_property_get(name: *const c_char, value: *mut c_char) -> c_
         eprintln!(
             "[props] {key} = {}",
             if found.is_empty() {
-                "<empty, not in table>"
+                "<empty, not set>"
             } else {
-                found
+                found.as_str()
             }
         );
     }
@@ -662,7 +626,7 @@ extern "C" fn system_property_get(name: *const c_char, value: *mut c_char) -> c_
     // The reply is at most PROP_VALUE_MAX bytes, NUL included, so the helper's
     // own length check is satisfied by the buffer the ABI promises. It writes
     // the reply and its NUL and nothing past them, as the hand-rolled copy did.
-    let reply = property_reply(found);
+    let reply = property_reply(&found);
     if !write_response(&reply, value, PROP_VALUE_MAX) {
         return 0;
     }
@@ -672,14 +636,10 @@ extern "C" fn system_property_get(name: *const c_char, value: *mut c_char) -> c_
 /// `PROP_VALUE_MAX`: the size of the buffer bionic's callers pass, NUL included.
 const PROP_VALUE_MAX: usize = 92;
 
-/// The value Cordial reports for `key`, or the empty string every unset
-/// Android property reads as.
-fn property_value(key: &str) -> &'static str {
-    PROPERTIES
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
-        .unwrap_or("")
+/// The value the active device profile reports for `key`, or the empty string
+/// every unset Android property reads as.
+fn property_value(key: &str) -> String {
+    property_value_for(crate::device_profile::active(), key)
 }
 
 /// `value` as `__system_property_get` leaves it in the caller's buffer:
@@ -881,20 +841,60 @@ mod inner_tests {
 
     #[test]
     fn every_reported_property_fits_a_prop_value_max_buffer_untruncated() {
-        for (key, value) in PROPERTIES {
-            assert!(value.len() < PROP_VALUE_MAX, "{key} would be cut short");
-            assert_eq!(property_value(key), *value);
+        let _guard = crate::device_profile::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for profile in crate::device_profile::PROFILES {
+            crate::device_profile::activate(profile).unwrap();
+            for key in [
+                "ro.build.version.sdk",
+                "ro.build.version.release",
+                "ro.build.id",
+                "ro.build.type",
+                "ro.product.model",
+                "ro.product.manufacturer",
+                "ro.product.brand",
+                "ro.product.device",
+                "ro.product.name",
+                "ro.product.board",
+                "ro.hardware",
+                "ro.board.platform",
+                "ro.soc.model",
+                "ro.debuggable",
+                "ro.secure",
+            ] {
+                let value = property_value(key);
+                assert!(!value.is_empty(), "{key} missing for {}", profile.id);
+                assert!(value.len() < PROP_VALUE_MAX, "{key} would be cut short");
+                assert_eq!(value, property_value_for(profile, key));
+                assert!(!value.contains("Cordial"), "{key}: {value}");
+                assert!(!value.contains("Windows 11 PC"), "{key}: {value}");
+            }
+            assert_eq!(
+                property_value("ro.build.version.sdk"),
+                profile.sdk_int.to_string()
+            );
+            assert_eq!(
+                property_value("ro.build.version.release"),
+                profile.android_release
+            );
+            assert_eq!(android_get_device_api_level(), profile.sdk_int as c_int);
         }
         assert_eq!(
             property_value("ro.soc.manufacturer"),
             "",
-            "deliberately absent, see the table"
+            "deliberately absent: unset properties read as empty"
         );
         assert_eq!(property_value("no.such.property"), "");
+        crate::device_profile::activate(crate::device_profile::default_profile()).unwrap();
     }
 
     #[test]
     fn property_get_writes_the_value_and_its_nul_and_not_a_byte_more() {
+        let _guard = crate::device_profile::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::device_profile::activate(crate::device_profile::default_profile()).unwrap();
         let mut buf = [0xAAu8; 100];
         let n = system_property_get(
             c"ro.build.version.sdk".as_ptr(),
@@ -903,7 +903,7 @@ mod inner_tests {
         assert_eq!(n, 2);
         assert_eq!(
             &buf[..4],
-            b"33\0\xAA",
+            b"34\0\xAA",
             "the byte after the NUL is the caller's"
         );
 

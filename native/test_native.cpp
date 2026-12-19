@@ -1,11 +1,14 @@
+#include "device_profile.h"
 #include "egl_headless.h"
 #include "elf_probe.h"
 #include "log.h"
 #include "utf8.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <elf.h>
 #include <jni.h>
@@ -36,6 +39,11 @@ void* tonic_jni_process_env();
 int tonic_jni_call_onload(void* fn, char* err, size_t err_len);
 int cordial_textbox_info(void* out);
 void cordial_textbox_focused(long long handle, const char* text, const void* info);
+int cordial_set_init_params(void* fn, const char* assets, int width, int height, char* err,
+                            size_t err_len);
+size_t cordial_build_user_agent(char* buf, size_t n);
+void cordial_set_display_size(int width, int height);
+int tonic_set_engine_version(const char* version);
 }
 
 namespace {
@@ -138,6 +146,215 @@ void unresolved_sink(unsigned int kind, const char* detail) {
                   std::strstr(detail, "Constructed Unresolved symbol") != nullptr;
 }
 
+struct ProfileFixture {
+    const char* id;
+    const char* manufacturer;
+    const char* brand;
+    const char* model;
+    const char* device;
+    const char* product;
+    const char* hardware;
+    const char* board_platform;
+    const char* device_sku;
+    const char* soc_model;
+    const char* build_id;
+    const char* build_type;
+    const char* android_release;
+    int sdk_int;
+    int form_factor;
+    int default_ram_mb;
+    int default_dpi;
+};
+
+const ProfileFixture kProfiles[] = {
+    {"pixel-8", "Google", "google", "Pixel 8", "shiba", "shiba", "shiba", "zuma",
+     "G9S9B", "Google Tensor G3", "AP2A.240805.005", "user", "14", 34, 0, 8192, 420},
+    {"pixel-7a", "Google", "google", "Pixel 7a", "lynx", "lynx", "lynx", "gs201",
+     "GHL1X", "Google Tensor G2", "AP2A.240605.024", "user", "14", 34, 0, 8192, 420},
+    {"galaxy-s23", "samsung", "samsung", "SM-S911B", "dm1q", "dm1qxxx", "qcom",
+     "kalama", "SM-S911B", "Snapdragon 8 Gen 2", "UP1A.231005.007", "user", "14", 34,
+     0, 8192, 450},
+    {"galaxy-tab-s9", "samsung", "samsung", "SM-X710", "gts9wifi", "gts9wifi",
+     "qcom", "kalama", "SM-X710", "Snapdragon 8 Gen 2", "UP1A.231005.007", "user",
+     "14", 34, 1, 12288, 240},
+    {"oneplus-11", "OnePlus", "OnePlus", "CPH2449", "salami", "salami", "qcom",
+     "kalama", "CPH2449", "Snapdragon 8 Gen 2", "TP1A.220905.001", "user", "13", 33,
+     0, 16384, 560},
+};
+
+TonicDeviceProfile fixture_to_c(const ProfileFixture& p) {
+    TonicDeviceProfile out{};
+    out.id = p.id;
+    out.manufacturer = p.manufacturer;
+    out.brand = p.brand;
+    out.model = p.model;
+    out.device = p.device;
+    out.product = p.product;
+    out.hardware = p.hardware;
+    out.board_platform = p.board_platform;
+    out.device_sku = p.device_sku;
+    out.soc_model = p.soc_model;
+    out.build_id = p.build_id;
+    out.build_type = p.build_type;
+    out.android_release = p.android_release;
+    out.sdk_int = p.sdk_int;
+    out.form_factor = p.form_factor;
+    out.default_ram_mb = p.default_ram_mb;
+    out.default_dpi = p.default_dpi;
+    return out;
+}
+
+std::string jni_string(JNIEnv* env, jobject value) {
+    assert(value != nullptr);
+    const char* utf = env->GetStringUTFChars(static_cast<jstring>(value), nullptr);
+    assert(utf != nullptr);
+    std::string out(utf);
+    env->ReleaseStringUTFChars(static_cast<jstring>(value), utf);
+    return out;
+}
+
+struct InitCapture {
+    std::string user_agent;
+    bool is_tablet = false;
+    std::string os_version;
+    std::string device_name;
+    std::string manufacturer;
+    std::string device_sku;
+    std::string soc_model;
+    int total_memory_mb = 0;
+    float dpi_scale = 0.0f;
+    bool is_keyboard = false;
+    bool is_mouse = false;
+    bool is_touch = false;
+    int viewport_width_mm = 0;
+    int viewport_height_mm = 0;
+    float density = 0.0f;
+    float scaled_density = 0.0f;
+    float xdpi = 0.0f;
+    float ydpi = 0.0f;
+    int density_dpi = 0;
+    int width_pixels = 0;
+    int height_pixels = 0;
+    bool captured = false;
+};
+
+InitCapture g_capture;
+
+void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
+    assert(env != nullptr && params != nullptr);
+    jclass init_cls = env->GetObjectClass(params);
+    auto field_id = [&](jclass cls, const char* name, const char* sig) {
+        jfieldID id = env->GetFieldID(cls, name, sig);
+        assert(id != nullptr);
+        return id;
+    };
+    jobject ua = env->GetObjectField(
+        params, field_id(init_cls, "userAgent", "Ljava/lang/String;"));
+    g_capture.user_agent = jni_string(env, ua);
+    g_capture.is_tablet =
+        env->GetBooleanField(params, field_id(init_cls, "isTablet", "Z")) != JNI_FALSE;
+
+    jobject dev = env->GetObjectField(
+        params, field_id(init_cls, "deviceParams",
+                         "Lcom/roblox/engine/jni/model/DeviceParams;"));
+    assert(dev != nullptr);
+    jclass dev_cls = env->GetObjectClass(dev);
+    g_capture.os_version =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "osVersion", "Ljava/lang/String;")));
+    g_capture.device_name =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "deviceName", "Ljava/lang/String;")));
+    g_capture.manufacturer =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "manufacturer", "Ljava/lang/String;")));
+    g_capture.device_sku =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "deviceSku", "Ljava/lang/String;")));
+    g_capture.soc_model =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "socModel", "Ljava/lang/String;")));
+    g_capture.total_memory_mb = env->GetIntField(
+        dev, field_id(dev_cls, "deviceTotalMemoryMB", "I"));
+
+    jobject platform = env->GetObjectField(
+        params, field_id(init_cls, "platformParams",
+                         "Lcom/roblox/engine/jni/model/PlatformParams;"));
+    assert(platform != nullptr);
+    jclass platform_cls = env->GetObjectClass(platform);
+    g_capture.dpi_scale =
+        env->GetFloatField(platform, field_id(platform_cls, "dpiScale", "F"));
+    g_capture.is_keyboard =
+        env->GetBooleanField(platform, field_id(platform_cls, "isKeyboardDevice", "Z")) !=
+        JNI_FALSE;
+    g_capture.is_mouse =
+        env->GetBooleanField(platform, field_id(platform_cls, "isMouseDevice", "Z")) !=
+        JNI_FALSE;
+    g_capture.is_touch =
+        env->GetBooleanField(platform, field_id(platform_cls, "isTouchDevice", "Z")) !=
+        JNI_FALSE;
+    g_capture.viewport_width_mm =
+        env->GetIntField(platform, field_id(platform_cls, "viewportWidthMm", "I"));
+    g_capture.viewport_height_mm =
+        env->GetIntField(platform, field_id(platform_cls, "viewportHeightMm", "I"));
+
+    auto read_display_metrics = [&](jobject metrics) {
+        assert(metrics != nullptr);
+        jclass metrics_cls = env->GetObjectClass(metrics);
+        g_capture.density =
+            env->GetFloatField(metrics, field_id(metrics_cls, "density", "F"));
+        g_capture.scaled_density =
+            env->GetFloatField(metrics, field_id(metrics_cls, "scaledDensity", "F"));
+        g_capture.xdpi =
+            env->GetFloatField(metrics, field_id(metrics_cls, "xdpi", "F"));
+        g_capture.ydpi =
+            env->GetFloatField(metrics, field_id(metrics_cls, "ydpi", "F"));
+        g_capture.density_dpi =
+            env->GetIntField(metrics, field_id(metrics_cls, "densityDpi", "I"));
+        g_capture.width_pixels =
+            env->GetIntField(metrics, field_id(metrics_cls, "widthPixels", "I"));
+        g_capture.height_pixels =
+            env->GetIntField(metrics, field_id(metrics_cls, "heightPixels", "I"));
+    };
+
+    jobject activity = env->GetObjectField(
+        params, field_id(init_cls, "vrContext", "Landroid/app/Activity;"));
+    assert(activity != nullptr);
+    jclass activity_cls = env->GetObjectClass(activity);
+    jmethodID get_display_metrics = env->GetMethodID(
+        activity_cls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+    assert(get_display_metrics != nullptr);
+    read_display_metrics(env->CallObjectMethod(activity, get_display_metrics));
+
+    jmethodID get_resources = env->GetMethodID(
+        activity_cls, "getResources", "()Landroid/content/res/Resources;");
+    assert(get_resources != nullptr);
+    jobject resources = env->CallObjectMethod(activity, get_resources);
+    assert(resources != nullptr);
+    jclass resources_cls = env->GetObjectClass(resources);
+    jmethodID resources_display_metrics = env->GetMethodID(
+        resources_cls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+    assert(resources_display_metrics != nullptr);
+    read_display_metrics(env->CallObjectMethod(resources, resources_display_metrics));
+    g_capture.captured = true;
+}
+
+std::string method_string(JNIEnv* env, jclass cls, const char* name) {
+    jmethodID method = env->GetStaticMethodID(cls, name, "()Ljava/lang/String;");
+    assert(method != nullptr);
+    jobject value = env->CallStaticObjectMethod(cls, method);
+    assert(env->ExceptionCheck() == JNI_FALSE);
+    return jni_string(env, value);
+}
+
+std::string current_ua() {
+    size_t needed = cordial_build_user_agent(nullptr, 0);
+    std::vector<char> buf(needed + 1, '\0');
+    size_t written = cordial_build_user_agent(buf.data(), buf.size());
+    assert(written == needed);
+    return std::string(buf.data(), written);
+}
+
 }  // namespace
 
 int main() {
@@ -154,6 +371,190 @@ int main() {
     assert(env->functions->reserved0 != nullptr);
     assert(tonic_jni_env() != nullptr);
     assert(tonic_jni_process_env() != nullptr);
+
+    // Device profiles: the C++ fallback matches Rust's default pixel-8, and
+    // every profile set through the pre-init FFI setter drives all native
+    // device surfaces consistently.
+    (void)unsetenv("CORDIAL_DPI_SCALE");
+    (void)unsetenv("CORDIAL_ENGINE_VERSION");
+    cordial_set_display_size(1280, 720);
+    {
+        const TonicDeviceProfile* initial = tonic_get_device_profile();
+        assert(initial != nullptr);
+        assert(std::strcmp(initial->id, "pixel-8") == 0);
+        assert(std::strcmp(initial->model, "Pixel 8") == 0);
+        assert(initial->sdk_int == 34);
+        assert(initial->form_factor == 0);
+        const std::string initial_ua = current_ua();
+        assert(initial_ua.find("Google Pixel 8; 14") != std::string::npos);
+        assert(initial_ua.find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
+               std::string::npos);
+        assert(initial_ua.find("Cordial") == std::string::npos);
+        assert(initial_ua.find("Windows 11 PC") == std::string::npos);
+
+        // Standalone native code still honors CORDIAL_ENGINE_VERSION until the
+        // runtime pushes the version explicitly through the FFI setter.
+        assert(setenv("CORDIAL_ENGINE_VERSION", "2.734.0.917", 1) == 0);
+        const std::string env_ua = current_ua();
+        assert(env_ua.find("ROBLOX Android App 2.734.917 Phone Hybrid()") !=
+               std::string::npos);
+        assert(tonic_set_engine_version("2.735.0.1000") == 0);
+        const std::string ffi_ua = current_ua();
+        assert(ffi_ua.find("ROBLOX Android App 2.735.1000 Phone Hybrid()") !=
+               std::string::npos);
+        assert(tonic_set_engine_version("") == 0);
+        assert(current_ua().find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
+               std::string::npos);
+        (void)unsetenv("CORDIAL_ENGINE_VERSION");
+
+        TonicDeviceProfile bad = fixture_to_c(kProfiles[0]);
+        bad.android_release = "13";
+        bad.sdk_int = 34;
+        assert(tonic_set_device_profile(&bad) == -1);
+        bad.android_release = "14";
+        bad.sdk_int = 33;
+        assert(tonic_set_device_profile(&bad) == -1);
+        assert(std::strcmp(tonic_get_device_profile()->id, "pixel-8") == 0);
+
+        bad = fixture_to_c(kProfiles[0]);
+        bad.sdk_int = 15;
+        assert(tonic_set_device_profile(&bad) == -1);
+        assert(std::strcmp(tonic_get_device_profile()->id, "pixel-8") == 0);
+    }
+
+    const int desktop_width_mm = static_cast<int>(1280 * 25.4 / 96.0);
+    const int desktop_height_mm = static_cast<int>(720 * 25.4 / 96.0);
+    for (const ProfileFixture& fixture : kProfiles) {
+        const TonicDeviceProfile profile = fixture_to_c(fixture);
+        assert(tonic_set_device_profile(&profile) == 0);
+        assert(std::strcmp(tonic_get_device_profile()->id, fixture.id) == 0);
+        assert(std::strcmp(tonic_get_device_profile()->model, fixture.model) == 0);
+
+        g_capture = InitCapture{};
+        char err[256] = {};
+        assert(cordial_set_init_params(reinterpret_cast<void*>(&capture_init_params),
+                                       "/tmp/tonic-assets", 1280, 720, err,
+                                       sizeof(err)) == 0);
+        assert(g_capture.captured);
+
+        const std::string sdk = std::to_string(fixture.sdk_int);
+        const std::string form = fixture.form_factor == 1 ? "Tablet" : "Phone";
+        const std::string ua = current_ua();
+        assert(ua == g_capture.user_agent);
+        assert(ua.find(std::string(fixture.manufacturer) + " " + fixture.model + "; " +
+                       fixture.android_release) != std::string::npos);
+        assert(ua.find("ROBLOX Android App 0.0.0 " + form +
+                       " Hybrid() GooglePlayStore RobloxApp/0.0.0 "
+                       "(GlobalDist; GooglePlayStore)") != std::string::npos);
+        assert(ua.find("Cordial") == std::string::npos);
+        assert(ua.find("Windows 11 PC") == std::string::npos);
+        const std::string resolution =
+            "1280x720; " + std::to_string(fixture.default_dpi) + "x" +
+            std::to_string(fixture.default_dpi) + "; 1280x720";
+        assert(ua.find(resolution) != std::string::npos);
+        assert(g_capture.is_tablet == (fixture.form_factor == 1));
+
+        // DeviceParams.
+        assert(g_capture.os_version == sdk);
+        assert(g_capture.device_name == fixture.model);
+        assert(g_capture.manufacturer == fixture.manufacturer);
+        assert(g_capture.device_sku == fixture.device_sku);
+        assert(g_capture.soc_model == fixture.soc_model);
+        assert(g_capture.total_memory_mb == fixture.default_ram_mb);
+
+        // PlatformParams (Android): desktop 1.0 density / 160 dpi; the
+        // profile's default_dpi stays UA metadata and must not scale the UI.
+        assert(std::fabs(g_capture.dpi_scale - 1.0f) < 0.001f);
+        assert(g_capture.is_keyboard);
+        assert(g_capture.is_mouse);
+        assert(g_capture.viewport_width_mm == desktop_width_mm);
+        assert(g_capture.viewport_height_mm == desktop_height_mm);
+
+        // DisplayMetrics agrees with PlatformParams and AConfiguration:
+        // 1.0 density / 160 dpiDpi, 96 dpi physical, 1280x720 pixels == dp.
+        assert(std::fabs(g_capture.density - 1.0f) < 0.001f);
+        assert(std::fabs(g_capture.scaled_density - 1.0f) < 0.001f);
+        assert(std::fabs(g_capture.xdpi - 96.0f) < 0.001f);
+        assert(std::fabs(g_capture.ydpi - 96.0f) < 0.001f);
+        assert(g_capture.density_dpi == 160);
+        assert(g_capture.width_pixels == 1280);
+        assert(g_capture.height_pixels == 720);
+
+        // DeviceStaticParams via NativeGLJavaInterface.
+        jclass gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
+        assert(gl != nullptr);
+        jmethodID get_static =
+            env->GetStaticMethodID(gl, "getDeviceStaticParams",
+                                   "()Lcom/roblox/engine/jni/model/DeviceStaticParams;");
+        assert(get_static != nullptr);
+        jobject dsp = env->CallStaticObjectMethod(gl, get_static);
+        assert(dsp != nullptr && env->ExceptionCheck() == JNI_FALSE);
+        jclass dsp_cls = env->GetObjectClass(dsp);
+        auto dsp_string = [&](const char* name) {
+            jfieldID id = env->GetFieldID(dsp_cls, name, "Ljava/lang/String;");
+            assert(id != nullptr);
+            return jni_string(env, env->GetObjectField(dsp, id));
+        };
+        assert(dsp_string("osVersion") == sdk);
+        assert(dsp_string("deviceName") == fixture.model);
+        assert(dsp_string("manufacturer") == fixture.manufacturer);
+        assert(dsp_string("deviceSku") == fixture.device_sku);
+        assert(dsp_string("socModel") == fixture.soc_model);
+
+        // Build.VERSION.SDK_INT.
+        jclass build_version = env->FindClass("android/os/Build$VERSION");
+        assert(build_version != nullptr);
+        jfieldID sdk_field = env->GetStaticFieldID(build_version, "SDK_INT", "I");
+        assert(sdk_field != nullptr);
+        assert(env->GetStaticIntField(build_version, sdk_field) == fixture.sdk_int);
+
+        // WebRTC BuildInfo (Build.*).
+        jclass build_info = env->FindClass("org/webrtc/voiceengine/BuildInfo");
+        assert(build_info != nullptr);
+        assert(method_string(env, build_info, "getBrand") == fixture.brand);
+        assert(method_string(env, build_info, "getDeviceManufacturer") ==
+               fixture.manufacturer);
+        assert(method_string(env, build_info, "getDeviceModel") == fixture.model);
+        assert(method_string(env, build_info, "getDevice") == fixture.device);
+        assert(method_string(env, build_info, "getDeviceProduct") == fixture.product);
+        assert(method_string(env, build_info, "getAndroidBuildId") == fixture.build_id);
+        assert(method_string(env, build_info, "getBuildType") == fixture.build_type);
+        assert(method_string(env, build_info, "getBuildRelease") ==
+               fixture.android_release);
+        assert(method_string(env, build_info, "getSdkVersion") == sdk);
+
+        // getPlatformName stays Android for every profile.
+        jclass user_iface =
+            env->FindClass("com/roblox/engine/jni/user/NativeUserJavaInterface");
+        assert(user_iface != nullptr);
+        assert(method_string(env, user_iface, "getPlatformName") == "Android");
+
+        env->DeleteLocalRef(dsp);
+        env->DeleteLocalRef(gl);
+        env->DeleteLocalRef(build_version);
+        env->DeleteLocalRef(build_info);
+        env->DeleteLocalRef(user_iface);
+    }
+    const TonicDeviceProfile reset_profile = fixture_to_c(kProfiles[0]);
+    assert(tonic_set_device_profile(&reset_profile) == 0);
+
+    {
+        // CORDIAL_DPI_SCALE remains an explicit PlatformParams.dpiScale
+        // override without changing the desktop DisplayMetrics density.
+        assert(setenv("CORDIAL_DPI_SCALE", "1.5", 1) == 0);
+        g_capture = InitCapture{};
+        char err[256] = {};
+        assert(cordial_set_init_params(reinterpret_cast<void*>(&capture_init_params),
+                                       "/tmp/tonic-assets", 1280, 720, err,
+                                       sizeof(err)) == 0);
+        assert(g_capture.captured);
+        assert(std::fabs(g_capture.dpi_scale - 1.5f) < 0.001f);
+        assert(std::fabs(g_capture.density - 1.0f) < 0.001f);
+        assert(g_capture.density_dpi == 160);
+        assert(g_capture.viewport_width_mm == desktop_width_mm);
+        assert(g_capture.viewport_height_mm == desktop_height_mm);
+        (void)unsetenv("CORDIAL_DPI_SCALE");
+    }
 
     // The adapted Cordial framework layer registers org.fmod.FMOD; its
     // supportsAAudio() predicate is backed by Tonic's silent-null AAudio sink.

@@ -323,6 +323,14 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     let _claim = profile::claim_profile(&opt.profile)?;
     println!("[engine] profile: {}", profile::active().display());
+    let device_profile = crate::device_profile::resolve_and_activate(
+        &profile::active(),
+        opt.device_profile.as_deref(),
+    )?;
+    println!(
+        "[engine] device profile: {}",
+        crate::device_profile::describe(device_profile)
+    );
     let graphics_config = opt.graphics;
     let viewport_width = graphics_config.viewport_width;
     let viewport_height = graphics_config.viewport_height;
@@ -331,15 +339,6 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     crate::flags::report_preset();
     graphics_config.report(opt.flags_preset, opt.metrics_interval);
     crate::graphics::install_render_services();
-
-    let control_path =
-        crate::control::resolve_socket_path(&profile::active(), opt.control_socket.as_deref());
-    crate::control::note_activity("starting", None);
-    let _control = crate::control::ControlServer::start(
-        &control_path,
-        std::sync::Arc::new(crate::control::RuntimeBackend::new(&graphics_config)),
-    )?;
-    println!("[engine] control socket: {}", control_path.display());
 
     let lib_dir = std::fs::canonicalize(&opt.lib_dir)
         .map_err(|e| format!("--lib-dir {}: {e}", opt.lib_dir.display()))?;
@@ -357,6 +356,23 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
             lib_dir.display()
         ));
     }
+    let engine_ver = crate::update::engine::version_of(&library_path).unwrap_or_default();
+    if engine_ver.is_empty() {
+        println!("[engine] version not readable from libroblox.so");
+    } else {
+        println!("[engine] version {engine_ver}");
+    }
+    crate::device_profile::set_engine_version(&engine_ver)
+        .map_err(|e| format!("engine version: {e}"))?;
+
+    let control_path =
+        crate::control::resolve_socket_path(&profile::active(), opt.control_socket.as_deref());
+    crate::control::note_activity("starting", None);
+    let _control = crate::control::ControlServer::start(
+        &control_path,
+        std::sync::Arc::new(crate::control::RuntimeBackend::new(&graphics_config)),
+    )?;
+    println!("[engine] control socket: {}", control_path.display());
 
     let _ = crate::android::system::install();
     let (asset_folder, asset_root) = resolve_asset_folder(opt.apk.as_deref())?;
@@ -427,13 +443,6 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         .map_err(|e| format!("could not enter {}: {e}", run_root.display()))?;
     create_layout(&root);
 
-    let engine_ver = crate::update::engine::version_of(&library_path).unwrap_or_default();
-    if engine_ver.is_empty() {
-        println!("[engine] version not readable from libroblox.so");
-    } else {
-        println!("[engine] version {engine_ver}");
-        std::env::set_var("CORDIAL_ENGINE_VERSION", &engine_ver);
-    }
     crate::android::system::set_files_dir(Path::new(&files));
 
     let (imports, unreadable) = crate::elf::undefined_symbols_in_dir(&lib_dir);

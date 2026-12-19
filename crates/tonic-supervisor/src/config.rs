@@ -78,6 +78,8 @@ pub struct InstanceConfig {
     pub flags: BTreeMap<String, String>,
     #[serde(default)]
     pub cookie_env: Option<String>,
+    #[serde(default)]
+    pub device_profile: Option<String>,
 }
 
 /// Per-instance paths derived from a validated name under `root`.
@@ -231,6 +233,11 @@ fn has_cookie_env_arg(args: &[String]) -> bool {
         .any(|arg| arg == "--cookie-env" || arg.starts_with("--cookie-env="))
 }
 
+fn has_device_profile_arg(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--device-profile" || arg.starts_with("--device-profile="))
+}
+
 fn root_permission_warning(root: &Path) -> Result<Option<String>, String> {
     let mode = std::fs::metadata(root)
         .map_err(|e| format!("could not inspect root {}: {e}", root.display()))?
@@ -294,6 +301,28 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
                 "instance {:?} max_backoff_ms must be <= {MAX_BACKOFF_MS}",
                 instance.name
             ));
+        }
+        if let Some(id) = &instance.device_profile {
+            tonic_core::device_profile::get(id).ok_or_else(|| {
+                format!(
+                    "instance {:?} unknown device_profile {:?}; known: {}",
+                    instance.name,
+                    id,
+                    tonic_core::device_profile::id_list()
+                )
+            })?;
+            if has_device_profile_arg(&manifest.worker.args) {
+                return Err(format!(
+                    "instance {:?} sets device_profile but worker.args also passes --device-profile",
+                    instance.name
+                ));
+            }
+            if has_device_profile_arg(&instance.args) {
+                return Err(format!(
+                    "instance {:?} sets device_profile but args also passes --device-profile",
+                    instance.name
+                ));
+            }
         }
         if let Some(var) = &instance.cookie_env {
             if !valid_cookie_env_name(var) {
@@ -413,6 +442,7 @@ mod tests {
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             flags: BTreeMap::new(),
             cookie_env: None,
+            device_profile: None,
         }
     }
 
@@ -497,12 +527,24 @@ mod tests {
             .insert("DFIntTaskSchedulerTargetFps".into(), "not-int".into());
         assert!(validate_manifest(&manifest(vec![bad])).is_err());
 
+        let mut bad = instance("a");
+        bad.device_profile = Some("cordial-pc".into());
+        let err = validate_manifest(&manifest(vec![bad])).unwrap_err();
+        assert!(err.contains("unknown device_profile"), "{err}");
+        assert!(err.contains("pixel-8"), "{err}");
+
+        let mut bad = instance("a");
+        bad.device_profile = Some("pixel-8".into());
+        bad.args = vec!["--device-profile".into(), "pixel-7a".into()];
+        assert!(validate_manifest(&manifest(vec![bad])).is_err());
+
         let mut good = instance("a");
         good.flags
             .insert("DFIntTaskSchedulerTargetFps".into(), "8".into());
         good.proxy = Some("socks5://user:secret@127.0.0.1:1080".into());
         good.max_retries = Some(3);
         good.restart = RestartPolicy::OnFailure;
+        good.device_profile = Some("galaxy-tab-s9".into());
         validate_manifest(&manifest(vec![good])).unwrap();
     }
 

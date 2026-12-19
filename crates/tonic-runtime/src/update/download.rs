@@ -238,7 +238,11 @@ fn stream_to(
     // Subdomains of the caller-supplied host are allowed so CDN redirects
     // work; redirects to any other domain remain refused.
     let allowed = url_policy::Allowed::any_of([host]);
-    let agent = url_policy::agent(Duration::from_secs(30), Duration::from_secs(900));
+    let agent = url_policy::agent_with_user_agent(
+        Duration::from_secs(30),
+        Duration::from_secs(900),
+        super::http::MIRROR_USER_AGENT,
+    );
     let (final_url, mut response) = url_policy::walk(&agent, &source.url, &allowed, &[])?;
 
     let status = response.status().as_u16();

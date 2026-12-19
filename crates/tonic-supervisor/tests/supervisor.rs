@@ -338,6 +338,7 @@ fn concurrent_instances_are_isolated_and_answer_independent_ipc() {
                     "name": "alpha",
                     "args": ["--report", root.join("alpha/env-report.json").to_string_lossy()],
                     "cookie_env": "ROBLOX_COOKIE",
+                    "device_profile": "pixel-7a",
                     "proxy": alpha_proxy,
                     "restart": "never",
                     "backoff_ms": 20,
@@ -415,6 +416,12 @@ fn concurrent_instances_are_isolated_and_answer_independent_ipc() {
         assert_eq!(status_json["status"], "status");
         assert_eq!(status_json["instance"]["name"], *name);
         assert_eq!(status_json["instance"]["state"], "running");
+        let expected_profile = if *name == "alpha" {
+            "pixel-7a"
+        } else {
+            "pixel-8"
+        };
+        assert_eq!(status_json["instance"]["device_profile"], expected_profile);
         let pid = status_json["instance"]["pid"].as_u64().unwrap() as u32;
         assert_eq!(status_json["worker"]["pid"].as_u64().unwrap() as u32, pid);
         assert_eq!(status_json["worker"]["mode"], "minimal");
@@ -433,6 +440,11 @@ fn concurrent_instances_are_isolated_and_answer_independent_ipc() {
             serde_json::from_str(&std::fs::read_to_string(inst.join("env-report.json")).unwrap())
                 .unwrap();
         assert_eq!(report["profile"], *name);
+        if *name == "alpha" {
+            assert_eq!(report["device_profile"], "pixel-7a");
+        } else {
+            assert!(report["device_profile"].is_null());
+        }
         let canonical_inst = root_canon.join(name);
         assert_eq!(
             report["profile_root"].as_str().unwrap(),

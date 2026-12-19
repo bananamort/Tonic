@@ -44,7 +44,7 @@ void record_placeholder(const char* detail) {
     }
 }
 
-class FmodAudio : public Object {
+class FmodAudio final : public Object {
 public:
     static jboolean checkInit(ENV*, Class*) { return JNI_TRUE; }
 
@@ -65,7 +65,7 @@ public:
     }
 };
 
-class CharSequence : public String {
+class CharSequence final : public String {
 public:
     explicit CharSequence(const std::string& v) : String(v) {}
     static void Register(ENV* env) {
@@ -81,7 +81,7 @@ inline std::shared_ptr<String> str(const std::string& v) {
     return std::make_shared<String>(v);
 }
 
-class AudioDeviceInfo : public Object {
+class AudioDeviceInfo final : public Object {
 public:
     jint id = 0;
     jint type = 0;
@@ -143,7 +143,7 @@ private:
     }
 };
 
-class AudioManager : public Object {
+class AudioManager final : public Object {
 public:
     static std::shared_ptr<jnivm::Array<AudioDeviceInfo>> getDevices(ENV*, Object*, jint flags) {
         static std::atomic<bool> announced{false};

@@ -49,7 +49,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
     --default-toolchain stable \
     --profile minimal \
     -c rustfmt,clippy \
-    && rustup toolchain install nightly --profile minimal \
+    && rustup toolchain install nightly --profile minimal -c clippy \
     && cargo install cargo-fuzz --locked \
     && chmod -R a+rX "$RUSTUP_HOME" "$CARGO_HOME"
 

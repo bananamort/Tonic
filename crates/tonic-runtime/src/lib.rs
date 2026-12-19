@@ -20,6 +20,7 @@ pub mod client_settings;
 pub mod control;
 pub mod cookies;
 pub mod deeplink;
+pub mod device_profile;
 pub mod elf;
 pub mod engine;
 mod ffi_util;

@@ -285,7 +285,7 @@ jlong current_user_locked() {
 /// particular -- any other djinni-generated surface will want them -- and if a
 /// second one appears they should move somewhere neutral rather than be
 /// duplicated.
-class WeakReference : public Object {
+class WeakReference final : public Object {
 public:
     std::weak_ptr<Object> referent;
 
@@ -324,7 +324,7 @@ public:
 /// aligns every allocation to sixteen bytes, so the bottom four bits are
 /// always zero and fifteen sixteenths of djinni's buckets would never be used
 /// without the shift.
-class SystemClass : public Object {
+class SystemClass final : public Object {
 public:
     static jint identityHashCode(ENV*, Class*, std::shared_ptr<Object> o) {
         if (!o) {
@@ -354,7 +354,7 @@ public:
 /// either way. `size()`/`isEmpty()` only, matching `JavaMap`'s and
 /// `JavaList`'s "enough of it" in `init_params.cpp`; no iterator, because
 /// nothing here has needed one to observe.
-class UserSet : public Object {
+class UserSet final : public Object {
 public:
     std::set<jlong> ids;
 
@@ -376,7 +376,7 @@ public:
 /// lifetime `cookies.cpp`'s `g_handler` documents for the same reason: the
 /// engine calls back into this from its own thread, long after the call that
 /// registered it returned, so nothing here may be a local.
-class PlatformLocalStorageHandler : public Object {
+class PlatformLocalStorageHandler final : public Object {
 public:
     jlong getCurrentUser(ENV*) {
         note_call("getCurrentUser", nullptr);
@@ -582,7 +582,7 @@ static void dump_registered(ENV* env, const char* name) {
 /// field up on the proxy class and asserts on a null id. libjnivm invents
 /// field ids rather than failing, so the assert never fired -- but a real
 /// field is the honest shape and costs nothing.
-class LocalStorageHandlerCoreProxy : public Object {
+class LocalStorageHandlerCoreProxy final : public Object {
 public:
     jlong nativeRef = 0;
 

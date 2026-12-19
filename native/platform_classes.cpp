@@ -128,7 +128,7 @@ std::shared_ptr<String> S(const char* v) {
 /// a third kind of object capable of being asked the same question, so it is
 /// added to that same hook rather than left to fail silently the way this
 /// project's four previous descriptor-mismatch bugs did.
-class Application : public Object {
+class Application final : public Object {
 public:
     std::shared_ptr<String> getProcessName(ENV*) { return S("com.roblox.client"); }
 
@@ -168,7 +168,7 @@ static std::shared_ptr<Application> application_singleton(ENV* env) {
 /// itself; asked for once and discarded is the pattern the trace shows
 /// (`currentActivityThread` immediately followed by `getApplication` on
 /// whatever it returned).
-class ActivityThread : public Object {
+class ActivityThread final : public Object {
 public:
     std::shared_ptr<Application> getApplication(ENV* env) { return application_singleton(env); }
 

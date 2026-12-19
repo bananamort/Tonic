@@ -122,7 +122,7 @@ std::string host_of(const std::string& url) {
 /// spelling would leave the engine holding an object whose method never
 /// resolves. That failure is silent and looks precisely like cookies simply
 /// not arriving.
-class OnSetCookieHandler : public Object {
+class OnSetCookieHandler final : public Object {
 public:
     /// `onSetCookie([Ljava/lang/String;Ljava/lang/String;)V`
     ///

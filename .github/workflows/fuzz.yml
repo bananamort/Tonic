@@ -59,6 +59,9 @@ jobs:
             -w /work \
             tonic-ci:latest \
             bash -euo pipefail -c '
+              echo "=== cargo clippy: fuzz targets ==="
+              cargo +nightly clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
               echo "=== C++ libFuzzer: fuzz_elf_hdr ==="
               clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
                 -fsanitize=fuzzer,address,undefined \

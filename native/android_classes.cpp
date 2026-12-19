@@ -13,6 +13,8 @@
 
 #include <jnivm.h>
 
+#include "device_profile.h"
+
 #include <cstdio>
 #include <sys/stat.h>
 #include <atomic>
@@ -607,7 +609,7 @@ public:
 ///
 /// Fields are added as Roblox is observed reading them. It stops at the first
 /// null, so the surface only becomes visible one answer at a time.
-class DeviceStaticParams : public Object {
+class DeviceStaticParams final : public Object {
 public:
     // Field names and types were not guessed. Returning a live object instead of
     // null made Roblox read them, and libjnivm named each one as it did.
@@ -621,29 +623,17 @@ public:
     jboolean cpu64Bit = true;
 
     static std::shared_ptr<DeviceStaticParams> Create() {
+        const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<DeviceStaticParams>();
-        // Desktop values, deliberately, with one exception below. Roblox reads
-        // this once and believes it for the session, so it is the single most
-        // load-bearing place to be honest about what Cordial is. Claiming to be
-        // a particular phone would invite device-specific workarounds that do
-        // not apply here.
-        //
-        // `osVersion` is the exception: it is a compatibility gate, not a
-        // description, which is why `DeviceParams`' copy (`init_params.cpp`)
-        // is already "33". With "15" here, a startup path that reads this
-        // object's field logged `Mode 6 failed: Android version is too old to
-        // activate Vulkan` and never presented (5/5, 2026-09-23). 33 is the API
-        // level a real device reports, `docs/traces/waydroid-roblox-startup.log.gz`:
-        // `OS Ver. = 13, Lvl = 33`. The default path reached Vulkan with either
-        // value in two control runs.
-        p->osVersion       = str("33");
-        p->deviceName      = str("Cordial");
-        p->manufacturer    = str("Cordial");
-        p->deviceSku       = str("cordial");
-        p->socModel        = str("cordial");
+        // Every field comes from the active Android device profile Rust pushed
+        // over FFI before engine init, so this object cannot disagree with
+        // bionic properties, InitParams or the User-Agent.
+        p->osVersion       = str(tonic::device_sdk_version().c_str());
+        p->deviceName      = str(profile.model);
+        p->manufacturer    = str(profile.manufacturer);
+        p->deviceSku       = str(profile.device_sku);
+        p->socModel        = str(profile.soc_model);
         p->appBuildVariant = str("release");
-        // Left as the client's own version until Cordial reads it from the APK
-        // manifest; a wrong value here shows up in telemetry and support threads.
         p->appVersion      = str("");
         p->cpu64Bit        = true;
         return p;
@@ -669,7 +659,7 @@ public:
 /// `CordialTextBoxInfo` at the top of this file for what the fourteen values
 /// are, what is established about their order and what is not, and why an
 /// editor is needed on a machine with no on-screen keyboard.
-class NativeTextBoxInfo : public Object {
+class NativeTextBoxInfo final : public Object {
 public:
     /// The values this object was constructed with. Held per-object because
     /// `showKeyboard` is handed the object itself, so reading them back off it
@@ -901,42 +891,11 @@ void trace_identity(const char* field) {
             identity_known() ? "signed in" : "nobody");
 }
 
-/// What Cordial answers when the engine asks which platform it is running on.
+/// What Tonic answers when the engine asks which platform it is running on.
 ///
-/// It follows the profile's device identity (`CORDIAL_DEVICE_PROFILE`, see
-/// `device_identity()` in `native/init_params.cpp`): `pc-windows-11`, the
-/// default, answers `Windows`; `android-tablet` and `roblox-app` answer
-/// `Android`. All of those are the engine's own `Enum.Platform` tokens from
-/// libroblox.so's string table.
-///
-/// **This used to answer `Linux` for every profile, and the reason given was
-/// that anything else would be a stub lying.** That argument was about this one
-/// string in isolation, and the identity it sat in had already stopped being
-/// the host: the default profile sends a Windows 11 PC User-Agent and
-/// `BuildInfo` model, so `Linux` was the one field contradicting the rest, and
-/// Cordial was the only host on this machine reporting it (mocktail's
-/// `pc-windows-11` answers `Windows`). The profile is the claim the user chose;
-/// every field of it should say the same thing.
-///
-/// **What this is not.** It is not established as the fix for Settings >
-/// Device Preferences lacking the theme selector: neither
-/// `CORDIAL_PLATFORM_NAME=Android` nor `=Windows` brought it back on 2026-09-14,
-/// signed in, same page, override confirmed in the process environment. See
-/// docs/analysis/platform-identity.md for what was measured about the platform
-/// name and what was not.
-///
-/// It is also not settled whether `getPlatformName` means "the platform this
-/// client runs on" or "the platform this *user* is on", the console-gamertag
-/// sense that `FFlagAddPlatformNameToProfileHeader` and
-/// `DFFlagConsumePlatformNameOverAlternateName` both read as. The two senses
-/// give the same answer on a Linux desktop, which is why the value stands either
-/// way — but do not build anything on the assumption that this is
-/// `Enum.Platform` until someone has printed `UserInputService:GetPlatform()`
-/// inside a running experience.
-///
-/// `CORDIAL_PLATFORM_NAME=<name>` still overrides it, which is also the control:
-/// `CORDIAL_PLATFORM_NAME=Linux` is the previous client in the same session and
-/// the same binary, differing in exactly this string.
+/// Every selectable device profile is a real Android device, so this answers
+/// `Android` (the engine's own `Enum.Platform` token). `CORDIAL_PLATFORM_NAME`
+/// remains an explicit diagnostic override.
 const char* device_platform_name();  // native/init_params.cpp
 
 const char* platform_name() {
@@ -952,7 +911,7 @@ const char* platform_name() {
 /// The engine's main line back into Java: device parameters, keyboard, screen
 /// orientation, purchase prompts, overlays, and the leave/exit notifications a
 /// plugin-visible `onLeave` would be built from, if one existed. None does.
-class NativeGLJavaInterface : public Object {
+class NativeGLJavaInterface final : public Object {
 public:
     /// The static half of the same game-loaded announcement `NativeHelper`
     /// carries as an instance method — the engine calls both, and until now
@@ -1332,7 +1291,7 @@ public:
 /// to, and the one the current experience is running in. Only the first is
 /// Cordial's to answer; the other two are account and session state it does not
 /// have, so they mirror the system locale until auth exists.
-class NativeLocaleJavaInterface : public Object {
+class NativeLocaleJavaInterface final : public Object {
 public:
     static std::shared_ptr<String> systemLocale() {
         // Android wants a BCP-47-ish tag. POSIX gives "en_AU.UTF-8"; take the
@@ -1379,7 +1338,7 @@ public:
 /// and analytics as if it were real, and would make the client claim an account
 /// it holds no cookie for. Nothing here invents a value; it reports what the
 /// engine's own `DID_LOG_IN` said, or that there is nobody.
-class NativeUserJavaInterface : public Object {
+class NativeUserJavaInterface final : public Object {
 public:
     static jlong getUserId(ENV*, Class*) {
         trace_identity("getUserId");
@@ -1442,7 +1401,7 @@ public:
 };
 
 /// `com.roblox.universalapp.logging.LoggingProtocol`
-class LoggingProtocol : public Object {
+class LoggingProtocol final : public Object {
 public:
     /// Milliseconds since the process started. Roblox timestamps its own log
     /// lines against this, so a constant would make every duration zero.
@@ -1536,7 +1495,7 @@ extern "C" void cordial_set_files_dir(const char* dir) {
 /// inert — Cordial is not going to forward a user's session data to an analytics
 /// endpoint on their behalf — but the getters have to answer, because the engine
 /// uses `getFilesDir` for real storage and not merely for reports.
-class SessionReporterJavaInterface : public Object {
+class SessionReporterJavaInterface final : public Object {
 public:
     static std::shared_ptr<String> getFilesDir(ENV*, Class*) { return str(files_dir()); }
     static std::shared_ptr<String> getAppVersion(ENV*, Class*) { return str(""); }
@@ -1567,7 +1526,7 @@ public:
 };
 
 /// `com.roblox.engine.jni.video.VideoCodecCapability`
-class VideoCodecCapability : public Object {
+class VideoCodecCapability final : public Object {
 public:
     static void Register(ENV* env) {
         env->GetClass<VideoCodecCapability>("com/roblox/engine/jni/video/VideoCodecCapability");
@@ -1580,7 +1539,7 @@ public:
 /// MediaCodec: `libmediandk` is entirely stubbed. Reporting none is correct
 /// rather than merely convenient — claiming a codec Cordial cannot decode would
 /// fail later, inside video playback, with no way back to this decision.
-class MediaCodecInfoUtils : public Object {
+class MediaCodecInfoUtils final : public Object {
 public:
     static std::shared_ptr<jnivm::Array<VideoCodecCapability>> getVideoCodecs(ENV*, Class*) {
         return std::make_shared<jnivm::Array<VideoCodecCapability>>(0);
@@ -1621,7 +1580,7 @@ public:
 /// Raise it when a future Roblox build wants a newer platform, and choose the
 /// new value from what the trace says the real client reports — not from
 /// whatever Android is current.
-class BuildVersion : public jnivm::Object {
+class BuildVersion final : public jnivm::Object {
 public:
     static jint SDK_INT;
 
@@ -1632,7 +1591,11 @@ public:
     }
 };
 
-jint BuildVersion::SDK_INT = 33;
+jint BuildVersion::SDK_INT = 34;
+
+extern "C" void cordial_refresh_build_version(void) {
+    BuildVersion::SDK_INT = tonic::device_profile().sdk_int;
+}
 
 } // namespace cordial
 
@@ -1834,7 +1797,7 @@ namespace cordial {
 /// ```text
 /// S<TAB>key<TAB>value
 /// ```
-class SharedPreferences : public Object {
+class SharedPreferences final : public Object {
 public:
     static std::string escape(const std::string& v) {
         std::string out;
@@ -1931,7 +1894,7 @@ public:
 /// Returned by `SharedPreferences.edit()`. Android's editor stages changes and
 /// applies them on `apply`/`commit`; this does the same rather than writing
 /// through, because the engine batches and a write-through would fsync per key.
-class SharedPreferencesEditor : public Object {
+class SharedPreferencesEditor final : public Object {
 public:
     std::shared_ptr<SharedPreferences> owner;
     std::map<std::string, std::string> staged;

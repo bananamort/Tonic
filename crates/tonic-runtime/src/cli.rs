@@ -21,6 +21,8 @@ engine options:
   --apk <path>                 APK to serve assets from (extracted to cache)
   --lib-dir <dir>              directory holding the extracted libroblox.so
   --profile <name>             profile directory name (default: default)
+  --device-profile <id>        Android device profile: pixel-8 (default), pixel-7a,
+                               galaxy-s23, galaxy-tab-s9, oneplus-11
   --control-socket <path>      Unix control socket (default: <profile>/control.sock)
   --join-url <url>             roblox:// or roblox-player:// link to deliver
   --cookie-env <VAR>           environment variable holding .ROBLOSECURITY
@@ -65,6 +67,7 @@ pub struct EngineOptions {
     pub apk: Option<std::path::PathBuf>,
     pub lib_dir: std::path::PathBuf,
     pub profile: String,
+    pub device_profile: Option<String>,
     pub control_socket: Option<std::path::PathBuf>,
     pub join_url: Option<JoinUrl>,
     pub cookie_env: Option<String>,
@@ -154,6 +157,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut apk = None;
     let mut lib_dir = None;
     let mut profile = crate::profile::DEFAULT_NAME.to_string();
+    let mut device_profile = None;
     let mut control_socket = None;
     let mut join_url = None;
     let mut cookie_env = None;
@@ -193,6 +197,16 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                     return Err(format!("--profile {name:?} is not a valid profile name"));
                 }
                 profile = name;
+            }
+            "--device-profile" => {
+                let id = value(iter, "--device-profile")?;
+                if tonic_core::device_profile::get(&id).is_none() {
+                    return Err(format!(
+                        "--device-profile {id:?} is not a device profile; known: {}",
+                        tonic_core::device_profile::id_list()
+                    ));
+                }
+                device_profile = Some(id);
             }
             "--control-socket" => {
                 let raw = value(iter, "--control-socket")?;
@@ -324,6 +338,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         apk,
         lib_dir,
         profile,
+        device_profile,
         control_socket,
         join_url,
         cookie_env,
@@ -413,6 +428,8 @@ mod tests {
             "/tmp/base.apk",
             "--profile",
             "alice",
+            "--device-profile",
+            "galaxy-tab-s9",
             "--control-socket",
             "/tmp/alice.sock",
             "--join-url",
@@ -446,6 +463,7 @@ mod tests {
         assert_eq!(opt.lib_dir, std::path::PathBuf::from("/tmp/lib"));
         assert_eq!(opt.apk, Some(std::path::PathBuf::from("/tmp/base.apk")));
         assert_eq!(opt.profile, "alice");
+        assert_eq!(opt.device_profile.as_deref(), Some("galaxy-tab-s9"));
         assert_eq!(
             opt.control_socket,
             Some(std::path::PathBuf::from("/tmp/alice.sock"))
@@ -478,6 +496,7 @@ mod tests {
             panic!("expected engine command");
         };
         assert_eq!(opt.profile, "default");
+        assert_eq!(opt.device_profile, None);
         assert_eq!(opt.control_socket, None);
         assert_eq!(opt.graphics.mode, GraphicsMode::Minimal);
         assert_eq!(opt.graphics.fps, 5);
@@ -575,6 +594,8 @@ mod tests {
     fn invalid_engine_flag_values_are_refused() {
         for bad in [
             vec!["--lib-dir", "lib", "--profile", "../escape"],
+            vec!["--lib-dir", "lib", "--device-profile", "cordial-pc"],
+            vec!["--lib-dir", "lib", "--device-profile", "windows-11"],
             vec!["--lib-dir", "lib", "--control-socket", ""],
             vec!["--lib-dir", "lib", "--graphics-mode", "vulkan"],
             vec!["--lib-dir", "lib", "--fps", "0"],
@@ -661,11 +682,18 @@ mod tests {
     }
 
     #[test]
-    fn help_is_recognised() {
+    fn help_is_recognised_and_lists_every_device_profile() {
         assert_eq!(parse_args(&args(&["--help"])).unwrap(), Command::Help);
         assert_eq!(
             parse_args(&args(&["fetch-apk", "--help"])).unwrap(),
             Command::Help
         );
+        for id in tonic_core::device_profile::valid_ids() {
+            assert!(USAGE.contains(id), "usage missing device profile {id}");
+        }
+        let err =
+            parse_args(&args(&["--lib-dir", "lib", "--device-profile", "cordial"])).unwrap_err();
+        assert!(err.contains("pixel-8"), "{err}");
+        assert!(err.contains("oneplus-11"), "{err}");
     }
 }

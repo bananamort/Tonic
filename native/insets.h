@@ -27,7 +27,7 @@
 
 namespace cordial {
 
-class Insets : public jnivm::Object {
+class Insets final : public jnivm::Object {
 public:
     jint left = 0;
     jint top = 0;

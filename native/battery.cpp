@@ -87,7 +87,7 @@ jnivm::ENV* process_env();
 // `BatteryStatus` Cordial built — so there is no call path that needs a
 // factory the engine itself invokes.
 
-class JavaInteger : public Object {
+class JavaInteger final : public Object {
 public:
     jint value = 0;
     jint intValue(ENV*) { return value; }
@@ -98,7 +98,7 @@ public:
     }
 };
 
-class JavaBoolean : public Object {
+class JavaBoolean final : public Object {
 public:
     jboolean value = false;
     jboolean booleanValue(ENV*) { return value; }
@@ -109,7 +109,7 @@ public:
     }
 };
 
-class JavaLong : public Object {
+class JavaLong final : public Object {
 public:
     jlong value = 0;
     jlong longValue(ENV*) { return value; }
@@ -120,7 +120,7 @@ public:
     }
 };
 
-class JavaFloat : public Object {
+class JavaFloat final : public Object {
 public:
     jfloat value = 0;
     jfloat floatValue(ENV*) { return value; }
@@ -165,7 +165,7 @@ static std::shared_ptr<JavaFloat> box_float(jfloat v) {
 /// machine this was written against maps to it by name, and guessing a
 /// formula (current × voltage, say) under a field called "energy counter"
 /// would misrepresent a derived number as a measured one.
-class BatteryStatus : public Object {
+class BatteryStatus final : public Object {
 public:
     std::shared_ptr<JavaBoolean> present;
     std::shared_ptr<JavaInteger> batteryPercentage;

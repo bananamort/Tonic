@@ -445,7 +445,11 @@ fn urls_in(record: &[u8]) -> Vec<String> {
 
 /// Ask the service for the version list, with `abi` as the filter.
 fn metadata(mirror: &Mirror, abi: &str) -> Result<Vec<u8>, Unreachable> {
-    let agent = url_policy::agent(CONNECT, METADATA_TRANSFER);
+    let agent = url_policy::agent_with_user_agent(
+        CONNECT,
+        METADATA_TRANSFER,
+        crate::update::http::MIRROR_USER_AGENT,
+    );
     let owned = mirror.headers_with(abi);
     let headers: Vec<(&str, &str)> = owned
         .iter()
@@ -573,7 +577,11 @@ fn download(
     dest: &Path,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(), Unreachable> {
-    let agent = url_policy::agent(CONNECT, ARCHIVE_TRANSFER);
+    let agent = url_policy::agent_with_user_agent(
+        CONNECT,
+        ARCHIVE_TRANSFER,
+        crate::update::http::MIRROR_USER_AGENT,
+    );
     let (final_url, mut response) = url_policy::walk(&agent, url, &mirror.download_allowed(), &[])?;
 
     let status = response.status().as_u16();
