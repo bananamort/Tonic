@@ -34,13 +34,14 @@ on:
           - minimal
           - cpu-render
       arch:
-        description: "Runner architecture for live-join (x86_64 or arm64)"
+        description: "Runner architecture(s) for live-join (x86_64, arm64, or both)"
         required: false
         type: choice
         default: "x86_64"
         options:
           - x86_64
           - arm64
+          - both
       apk_url:
         description: "Optional HTTPS APK URL (otherwise use the APKPure mirror)"
         required: false
@@ -58,16 +59,22 @@ on:
       - '.github/workflows/live-join.yml'
 
 concurrency:
-  group: live-join-${{ github.event.inputs.arch || 'x86_64' }}-${{ github.ref }}
+  group: live-join-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   live-join:
+    name: live-join (${{ matrix.arch }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ (github.event.inputs.arch || 'x86_64') == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        arch: ${{ fromJSON((github.event_name == 'pull_request' || github.event.inputs.arch == 'both') && '["x86_64","arm64"]' || format('["{0}"]', github.event.inputs.arch || 'x86_64')) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
-      LIVE_JOIN_ARCH: ${{ github.event.inputs.arch || 'x86_64' }}
+      LIVE_JOIN_ARCH: ${{ matrix.arch }}
       ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
       WG_CONF: ${{ secrets.WG_CONF }}
       # TONIC_PROXY only covers Rust's ureq HTTP fetches; libroblox.so needs
@@ -112,10 +119,10 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home
             target
-          key: ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-live-join-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-live-join-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-live-join-
-            ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-live-join-
+            ${{ runner.os }}-${{ matrix.arch }}-cargo-
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -130,9 +137,9 @@ jobs:
           load: true
           tags: tonic-live:latest
           cache-from: |
-            type=gha,scope=tonic-ci-${{ github.event.inputs.arch || 'x86_64' }}
-            type=gha,scope=tonic-live-${{ github.event.inputs.arch || 'x86_64' }}
-          cache-to: type=gha,scope=tonic-live-${{ github.event.inputs.arch || 'x86_64' }},mode=max
+            type=gha,scope=tonic-ci-${{ matrix.arch }}
+            type=gha,scope=tonic-live-${{ matrix.arch }}
+          cache-to: type=gha,scope=tonic-live-${{ matrix.arch }},mode=max
           provenance: false
 
       - name: Fetch verified APK, boot headless engine, print sanitized diagnostics

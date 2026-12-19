@@ -84,7 +84,7 @@ index ea03059..5b55efb 100644
  #endif
  
 diff --git a/linker/linker_relocate.cpp b/linker/linker_relocate.cpp
-index b9e88b2..20d9719 100644
+index b9e88b2..83e38a6 100644
 --- a/linker/linker_relocate.cpp
 +++ b/linker/linker_relocate.cpp
 @@ -26,6 +26,18 @@
@@ -106,7 +106,7 @@ index b9e88b2..20d9719 100644
  #include "linker_relocate.h"
  
  #include <elf.h>
-@@ -44,6 +56,311 @@
+@@ -44,6 +56,308 @@
  #include "linker_soinfo.h"
  #include "private/bionic_globals.h"
  
@@ -177,11 +177,6 @@ index b9e88b2..20d9719 100644
 +  if (module_id == 0) return nullptr;
 +  if (module_id > g_tonic_tls_modules.size()) return nullptr;
 +  return g_tonic_tls_modules[module_id - 1];
-+}
-+
-+std::shared_ptr<TonicTlsModule> tonic_find_tls_module(size_t module_id) {
-+  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
-+  return tonic_find_tls_module_locked(module_id);
 +}
 +
 +bool tonic_ensure_initialized(const std::shared_ptr<TonicTlsModule>& module) {
@@ -283,13 +278,15 @@ index b9e88b2..20d9719 100644
 +}
 +
 +size_t tonic_tls_tp_offset(size_t module_id, size_t offset) {
-+  auto module = tonic_find_tls_module(module_id);
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
 +  if (!module) return 0;
 +  return static_cast<size_t>(module->block_tp_offset + static_cast<ptrdiff_t>(offset));
 +}
 +
 +size_t tonic_tls_flag_tp_offset(size_t module_id) {
-+  auto module = tonic_find_tls_module(module_id);
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
 +  if (!module) return 0;
 +  return static_cast<size_t>(module->flag_tp_offset);
 +}
@@ -418,7 +415,7 @@ index b9e88b2..20d9719 100644
  static bool is_tls_reloc(ElfW(Word) type) {
    switch (type) {
      case R_GENERIC_TLS_DTPMOD:
-@@ -380,26 +697,20 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -380,26 +694,20 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
        // IHI0044F.
        DL_ERR("%s COPY relocations are not supported", relocator.si->get_realpath());
        return false;
@@ -452,7 +449,7 @@ index b9e88b2..20d9719 100644
          trace_reloc("RELO TLS_TPREL %16p <- %16p %s",
                      rel_target, reinterpret_cast<void*>(tpoff), sym_name);
          *static_cast<ElfW(Addr)*>(rel_target) = tpoff;
-@@ -409,10 +720,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -409,10 +717,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
        count_relocation_if<IsGeneral>(kRelocRelative);
        {
          size_t module_id = 0;
@@ -469,7 +466,7 @@ index b9e88b2..20d9719 100644
            module_id = found_in->get_tls()->module_id;
          }
          trace_reloc("RELO TLS_DTPMOD %16p <- %zu %s",
-@@ -429,54 +742,36 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -429,54 +739,36 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
          *static_cast<ElfW(Addr)*>(rel_target) = result;
        }
        break;
@@ -543,7 +540,7 @@ index b9e88b2..20d9719 100644
        }
        break;
  #endif  // defined(__aarch64__)
-@@ -598,9 +893,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+@@ -598,9 +890,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
    relocator.si_strtab = strtab_;
    relocator.si_strtab_size = has_min_version(1) ? strtab_size_ : SIZE_MAX;
    relocator.si_symtab = symtab_;
@@ -554,7 +551,7 @@ index b9e88b2..20d9719 100644
  #endif
  
    if (android_relocs_ != nullptr) {
-@@ -668,13 +962,16 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+@@ -668,13 +959,16 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
  
    // Once the tlsdesc_args_ vector's size is finalized, we can write the addresses of its elements
    // into the TLSDESC relocations.
