@@ -151,8 +151,8 @@ mod tests {
         let top_down = flip_vertical_rgba(2, 3, &bottom_up).unwrap();
         let tags: Vec<u8> = top_down.chunks_exact(8).map(|row| row[0]).collect();
         assert_eq!(tags, vec![b'A', b'B', b'C']);
-        assert_eq!(&top_down[0..4], [b'A'; 4].as_slice());
-        assert_eq!(&top_down[16..20], [b'C'; 4].as_slice());
+        assert_eq!(&top_down[0..4], [b'A', b'A', b'A', 0xff].as_slice());
+        assert_eq!(&top_down[16..20], [b'C', b'C', b'C', 0xff].as_slice());
     }
 
     #[test]
