@@ -185,7 +185,7 @@ pub fn install_render_callback() {
         service_pending();
     }
     let callback: unsafe extern "C" fn(*mut std::ffi::c_void) = frame_tick;
-    tonic_linker_sys::headless::set_frame_callback(Some(callback), std::ptr::null_mut());
+    tonic_linker_sys::headless::set_frame_callback(Some(callback));
 }
 
 /// Test helper: whether a pending capture is still active.

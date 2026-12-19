@@ -339,10 +339,10 @@ pub fn read_current_frame_rgba() -> Result<HeadlessFrame, String> {
     })
 }
 
-pub fn set_frame_callback(callback: Option<unsafe extern "C" fn(*mut c_void)>, user: *mut c_void) {
+pub fn set_frame_callback(callback: Option<unsafe extern "C" fn(*mut c_void)>) {
     // SAFETY: the callback is a plain C function pointer stored process-wide;
-    // `user` is passed back unchanged when the render thread invokes it.
-    unsafe { tonic_headless_egl_set_frame_callback(callback, user) };
+    // no user pointer is passed from this wrapper.
+    unsafe { tonic_headless_egl_set_frame_callback(callback, ptr::null_mut()) };
 }
 
 pub fn window_backend() -> i32 {
