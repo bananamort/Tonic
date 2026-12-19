@@ -1,6 +1,7 @@
 #include "egl_headless.h"
 #include "elf_probe.h"
 #include "log.h"
+#include "utf8.h"
 
 #include <cassert>
 #include <cstdint>
@@ -11,13 +12,19 @@
 #include <pthread.h>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
+static_assert(sizeof(char) == 1, "char must be one byte");
 #if defined(__aarch64__)
 // Measured host glibc aarch64 layouts: 48-byte mutex / 64-byte attr versus
 // bionic's 40 / 56-byte objects wrapped by crates/tonic-runtime/src/bionic/pthread.rs.
 static_assert(sizeof(pthread_mutex_t) == 48, "unexpected glibc aarch64 pthread_mutex_t size");
 static_assert(sizeof(pthread_attr_t) == 64, "unexpected glibc aarch64 pthread_attr_t size");
+// Linux/aarch64 uses unsigned char; x86_64 uses signed char. Code that
+// promotes a raw byte through plain char must not assume one signedness.
+static_assert(!std::is_signed_v<char>, "aarch64 Linux char must be unsigned");
+static_assert(std::is_unsigned_v<char>, "aarch64 Linux char must be unsigned");
 #endif
 
 extern "C" {
@@ -209,6 +216,19 @@ int main() {
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     assert(tp != 0);
 #endif
+
+    // UTF-8 input decoding (used for Wayland and X11 key events) must mask
+    // high-bit bytes as unsigned. On aarch64 char is already unsigned, while
+    // x86_64 is signed; the unsigned cast in utf8.h keeps both identical.
+    assert(tonic_window::first_utf8_codepoint("A", 1) == 0x41);
+    const char e_acute[] = "\xC3\xA9";
+    assert(tonic_window::first_utf8_codepoint(e_acute, 2) == 0xE9);
+    assert(tonic_window::first_utf8_codepoint(e_acute, 1) == 0);
+    const char euro[] = "\xE2\x82\xAC";
+    assert(tonic_window::first_utf8_codepoint(euro, 3) == 0x20AC);
+    const char emoji[] = "\xF0\x9F\x98\x80";
+    assert(tonic_window::first_utf8_codepoint(emoji, 4) == 0x1F600);
+    assert(tonic_window::first_utf8_codepoint(nullptr, 1) == 0);
 
     std::printf("tonic_native_test: ok\n");
     return 0;

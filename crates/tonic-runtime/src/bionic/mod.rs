@@ -1009,11 +1009,24 @@ mod inner_tests {
     fn the_fortify_wrappers_forward_to_the_host_unchanged() {
         let s = c"hello/world";
         assert_eq!(strlen_chk(s.as_ptr(), 12), 11);
-        // SAFETY: both results point into `s`.
+        // SAFETY: both results point into `s` or `high`, both NUL-terminated
+        // and within the bound passed to the wrapper.
         unsafe {
             assert_eq!(
                 CStr::from_ptr(strchr_chk(s.as_ptr(), b'/' as c_int, 12)),
                 c"/world"
+            );
+            // High-bit bytes must be searchable as positive c_int values on
+            // aarch64 (where c_char is u8), matching glibc's unsigned-char
+            // conversion of the character argument.
+            let high = [0xFFu8, b'/', 0xE9u8, 0];
+            assert_eq!(
+                strchr_chk(high.as_ptr() as *const c_char, 0xFF, 4) as usize,
+                high.as_ptr() as usize
+            );
+            assert_eq!(
+                strrchr_chk(high.as_ptr() as *const c_char, 0xE9, 4) as usize,
+                high.as_ptr().wrapping_add(2) as usize
             );
         }
         let mut dst = [0x7f as c_char; 8];
