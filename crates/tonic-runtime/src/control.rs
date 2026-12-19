@@ -953,21 +953,24 @@ mod tests {
                 pid: 4242,
             }
         );
-        assert!(matches!(
-            request(
-                &path,
-                &ControlRequest::SendMouse {
-                    action: MouseAction::Move,
-                    x: f32::NAN,
-                    y: 20.0,
-                    dx: 0.0,
-                    dy: 0.0,
-                    button: 0,
-                    wheel: 0.0,
-                }
-            ),
-            ControlResponse::Error { message } if message.contains("finite")
-        ));
+        let fake = FakeBackend::new();
+        let non_finite = dispatch(
+            fake.as_ref(),
+            ControlRequest::SendMouse {
+                action: MouseAction::Move,
+                x: f32::NAN,
+                y: 20.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 0,
+                wheel: 0.0,
+            },
+        )
+        .0;
+        assert!(
+            matches!(&non_finite, ControlResponse::Error { message } if message.contains("finite")),
+            "{non_finite:?}"
+        );
         assert!(matches!(
             request(
                 &path,

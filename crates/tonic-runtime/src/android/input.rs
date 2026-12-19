@@ -148,18 +148,18 @@ pub fn evdev_to_keysym(code: i32) -> Option<c_ulong> {
         13 => '=' as u32,
         14 => 0xff08, // BackSpace
         15 => 0xff09, // Tab
-        16..=25 => 'q' as u32 + (code - 16) as u32,
+        16..=25 => b"qwertyuiop"[(code - 16) as usize] as u32,
         26 => '[' as u32,
         27 => ']' as u32,
         28 => 0xff0d, // Return
         29 => 0xffe3, // Control_L
-        30..=38 => 'a' as u32 + (code - 30) as u32,
+        30..=38 => b"asdfghjkl"[(code - 30) as usize] as u32,
         39 => ';' as u32,
         40 => '\'' as u32,
         41 => '`' as u32,
         42 => 0xffe1, // Shift_L
         43 => '\\' as u32,
-        44..=50 => 'z' as u32 + (code - 44) as u32,
+        44..=50 => b"zxcvbnm"[(code - 44) as usize] as u32,
         51 => ',' as u32,
         52 => '.' as u32,
         53 => '/' as u32,
@@ -2833,7 +2833,7 @@ fn handle_editor_key(
                 let multiline = tonic_linker_sys::game_activity::focused_textbox_info()
                     .is_some_and(|info| info.multiline != 0);
                 if multiline {
-                    apply_editor_edit(handle, which, Edit::Insert("\n"));
+                    apply_editor_edit(handle, which, Edit::InsertLines("\n"));
                 } else {
                     submit_focused_textbox(handle, which);
                 }
