@@ -5,6 +5,14 @@ use thiserror::Error;
 
 /// Maximum length-prefixed control socket frame size (64 KiB).
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
+/// Highest Linux evdev key code accepted by [`ControlRequest::SendKey`]
+/// (`KEY_MAX`, `0x2ff`).
+pub const MAX_EVDEV_CODE: i32 = 0x2ff;
+/// Maximum UTF-8 byte length accepted by [`ControlRequest::SendText`].
+pub const MAX_SEND_TEXT_BYTES: usize = 4096;
+/// Maximum byte length of a server-selecting launch code (`job_id`,
+/// `access_code`, `link_code`).
+pub const MAX_LAUNCH_FIELD_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -13,19 +21,149 @@ pub enum GraphicsMode {
     CpuRender,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Mouse action for [`ControlRequest::SendMouse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MouseAction {
+    Move,
+    #[serde(alias = "button_down")]
+    ButtonDown,
+    #[serde(alias = "button_up")]
+    ButtonUp,
+    Wheel,
+}
+
+impl MouseAction {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "move" => Some(Self::Move),
+            "button-down" | "button_down" => Some(Self::ButtonDown),
+            "button-up" | "button_up" => Some(Self::ButtonUp),
+            "wheel" => Some(Self::Wheel),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::ButtonDown => "button-down",
+            Self::ButtonUp => "button-up",
+            Self::Wheel => "wheel",
+        }
+    }
+}
+
+/// Validate a non-secret server-selecting launch field. Errors name the field
+/// and the rule, never the value (codes are credentials).
+pub fn validate_launch_field(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if value.len() > MAX_LAUNCH_FIELD_BYTES {
+        return Err(format!(
+            "{field} is {} bytes; the limit is {MAX_LAUNCH_FIELD_BYTES}",
+            value.len()
+        ));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// Bounds-check a [`ControlRequest::SendKey`] payload.
+pub fn validate_send_key(evdev_code: i32, modifiers: i32) -> Result<(), String> {
+    if !(1..=MAX_EVDEV_CODE).contains(&evdev_code) {
+        return Err(format!(
+            "evdev_code {evdev_code} is out of range 1..={MAX_EVDEV_CODE}"
+        ));
+    }
+    if modifiers < 0 {
+        return Err("modifiers must be non-negative".into());
+    }
+    Ok(())
+}
+
+/// Check finite coordinates and button bounds for a [`ControlRequest::SendMouse`]
+/// payload.
+pub fn validate_send_mouse(
+    _action: MouseAction,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    button: i32,
+    wheel: f32,
+) -> Result<(), String> {
+    for (name, value) in [("x", x), ("y", y), ("dx", dx), ("dy", dy), ("wheel", wheel)] {
+        if !value.is_finite() {
+            return Err(format!("{name} must be finite"));
+        }
+    }
+    if !(0..=0x1f).contains(&button) {
+        return Err(format!("button {button} is out of range 0..=31"));
+    }
+    Ok(())
+}
+
+/// Check bounds and NUL exclusion for a [`ControlRequest::SendText`] payload.
+/// The error reports only the size, never the text.
+pub fn validate_send_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_SEND_TEXT_BYTES {
+        return Err(format!(
+            "text is {} bytes; the limit is {MAX_SEND_TEXT_BYTES}",
+            text.len()
+        ));
+    }
+    if text.contains('\0') {
+        return Err("text must not contain NUL".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     Status,
     Launch {
         place_id: u64,
+        #[serde(default)]
         job_id: Option<String>,
+        #[serde(default)]
+        access_code: Option<String>,
+        #[serde(default)]
+        link_code: Option<String>,
     },
     Leave,
     SetMode {
         mode: GraphicsMode,
     },
     Screenshot,
+    SendKey {
+        evdev_code: i32,
+        down: bool,
+        #[serde(default)]
+        modifiers: i32,
+    },
+    SendMouse {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        dx: f32,
+        #[serde(default)]
+        dy: f32,
+        #[serde(default)]
+        button: i32,
+        #[serde(default)]
+        wheel: f32,
+    },
+    SendText {
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
     Shutdown,
 }
 
@@ -165,12 +303,182 @@ mod tests {
         let req = ControlRequest::Launch {
             place_id: 1818,
             job_id: Some("srv-1".to_string()),
+            access_code: Some("access-secret".to_string()),
+            link_code: Some("link-secret".to_string()),
         };
         let bytes = encode_frame(&req).unwrap();
         assert_eq!(decode_frame::<ControlRequest>(&bytes[..2]).unwrap(), None);
         let (decoded, consumed) = decode_frame::<ControlRequest>(&bytes).unwrap().unwrap();
         assert_eq!(decoded, req);
         assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn legacy_launch_frame_decodes_without_server_codes() {
+        let legacy = br#"{"op":"launch","place_id":1818,"job_id":"srv-1"}"#;
+        let req: ControlRequest = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(
+            req,
+            ControlRequest::Launch {
+                place_id: 1818,
+                job_id: Some("srv-1".into()),
+                access_code: None,
+                link_code: None,
+            }
+        );
+        let legacy_no_job = br#"{"op":"launch","place_id":1818}"#;
+        assert_eq!(
+            serde_json::from_slice::<ControlRequest>(legacy_no_job).unwrap(),
+            ControlRequest::Launch {
+                place_id: 1818,
+                job_id: None,
+                access_code: None,
+                link_code: None,
+            }
+        );
+    }
+
+    #[test]
+    fn roundtrips_headless_input_requests_and_mouse_actions() {
+        let requests = [
+            ControlRequest::SendKey {
+                evdev_code: 30,
+                down: true,
+                modifiers: 0,
+            },
+            ControlRequest::SendKey {
+                evdev_code: 30,
+                down: false,
+                modifiers: 1,
+            },
+            ControlRequest::SendMouse {
+                action: MouseAction::Move,
+                x: 10.5,
+                y: 20.25,
+                dx: -1.5,
+                dy: 2.0,
+                button: 0,
+                wheel: 0.0,
+            },
+            ControlRequest::SendMouse {
+                action: MouseAction::ButtonDown,
+                x: 10.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 1,
+                wheel: 0.0,
+            },
+            ControlRequest::SendMouse {
+                action: MouseAction::ButtonUp,
+                x: 10.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 2,
+                wheel: 0.0,
+            },
+            ControlRequest::SendMouse {
+                action: MouseAction::Wheel,
+                x: 10.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 0,
+                wheel: -1.0,
+            },
+            ControlRequest::SendText {
+                text: "héllo".into(),
+                submit: true,
+            },
+        ];
+        for req in requests {
+            let bytes = encode_frame(&req).unwrap();
+            let (decoded, consumed) = decode_frame::<ControlRequest>(&bytes).unwrap().unwrap();
+            assert_eq!(decoded, req);
+            assert_eq!(consumed, bytes.len());
+        }
+        let key: ControlRequest =
+            serde_json::from_str(r#"{"op":"send_key","evdev_code":30,"down":true}"#).unwrap();
+        assert_eq!(
+            key,
+            ControlRequest::SendKey {
+                evdev_code: 30,
+                down: true,
+                modifiers: 0,
+            }
+        );
+        let mouse: ControlRequest =
+            serde_json::from_str(r#"{"op":"send_mouse","action":"wheel","x":1,"y":2}"#).unwrap();
+        assert_eq!(
+            mouse,
+            ControlRequest::SendMouse {
+                action: MouseAction::Wheel,
+                x: 1.0,
+                y: 2.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 0,
+                wheel: 0.0,
+            }
+        );
+        let text: ControlRequest =
+            serde_json::from_str(r#"{"op":"send_text","text":"hi"}"#).unwrap();
+        assert_eq!(
+            text,
+            ControlRequest::SendText {
+                text: "hi".into(),
+                submit: false,
+            }
+        );
+        for (action, label) in [
+            (MouseAction::Move, "move"),
+            (MouseAction::ButtonDown, "button-down"),
+            (MouseAction::ButtonUp, "button-up"),
+            (MouseAction::Wheel, "wheel"),
+        ] {
+            assert_eq!(MouseAction::parse(label), Some(action));
+            assert_eq!(action.label(), label);
+        }
+    }
+
+    #[test]
+    fn input_and_launch_bounds_reject_bad_values_without_echoing_secrets() {
+        for (code, modifiers) in [(0, 0), (-1, 0), (MAX_EVDEV_CODE + 1, 0), (30, -1)] {
+            assert!(
+                validate_send_key(code, modifiers).is_err(),
+                "code={code} modifiers={modifiers}"
+            );
+        }
+        assert!(validate_send_key(1, 0).is_ok());
+        assert!(validate_send_key(MAX_EVDEV_CODE, 0).is_ok());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(validate_send_mouse(MouseAction::Move, bad, 0.0, 0.0, 0.0, 0, 0.0).is_err());
+            assert!(validate_send_mouse(MouseAction::Move, 0.0, bad, 0.0, 0.0, 0, 0.0).is_err());
+            assert!(validate_send_mouse(MouseAction::Move, 0.0, 0.0, bad, 0.0, 0, 0.0).is_err());
+            assert!(validate_send_mouse(MouseAction::Move, 0.0, 0.0, 0.0, bad, 0, 0.0).is_err());
+            assert!(validate_send_mouse(MouseAction::Wheel, 0.0, 0.0, 0.0, 0.0, 0, bad).is_err());
+        }
+        assert!(validate_send_mouse(MouseAction::ButtonDown, 1.0, 2.0, 0.0, 0.0, 0, 0.0).is_ok());
+        assert!(validate_send_mouse(MouseAction::ButtonUp, 1.0, 2.0, 0.0, 0.0, 32, 0.0).is_err());
+        assert!(validate_send_mouse(MouseAction::Move, 1.0, 2.0, 3.0, 4.0, 0, 0.0).is_ok());
+        assert!(validate_send_mouse(MouseAction::ButtonDown, 1.0, 2.0, 0.0, 0.0, 1, 0.0).is_ok());
+        assert!(validate_send_mouse(MouseAction::Wheel, 1.0, 2.0, 0.0, 0.0, 0, 1.0).is_ok());
+
+        let ok_text = "é".repeat(MAX_SEND_TEXT_BYTES / 2);
+        assert_eq!(ok_text.len(), MAX_SEND_TEXT_BYTES);
+        assert!(validate_send_text(&ok_text).is_ok());
+        assert!(validate_send_text(&format!("{ok_text}x")).is_err());
+        assert!(validate_send_text("bad\0text").is_err());
+        assert!(validate_send_text("").is_ok());
+
+        assert!(validate_launch_field("access_code", "abc123").is_ok());
+        assert!(validate_launch_field("access_code", "").is_err());
+        assert!(validate_launch_field("link_code", "a\nb").is_err());
+        assert!(validate_launch_field("job_id", &"x".repeat(MAX_LAUNCH_FIELD_BYTES + 1)).is_err());
+        let err = validate_launch_field("access_code", "secret\nvalue").unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[test]

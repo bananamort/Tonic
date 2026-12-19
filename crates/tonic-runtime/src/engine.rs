@@ -504,6 +504,15 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
         code_base,
         code_size
     );
+    let input_missing = crate::android::input::arm(|name| lib.symbol(name));
+    if input_missing.is_empty() {
+        println!("[engine] input natives resolved");
+    } else {
+        println!(
+            "[engine] input natives not exported: {}",
+            input_missing.join(", ")
+        );
+    }
 
     if !tonic_linker_sys::ensure_jni_vm_ready() {
         return Err("failed to initialize libjnivm JavaVM".into());

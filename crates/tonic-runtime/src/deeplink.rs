@@ -380,12 +380,26 @@ fn game_launch_payload(url: &str) -> Result<String, String> {
         fields.push((name, value));
     }
     let place = place.filter(|&p| p > 0).ok_or("the link names no place")?;
-    let mut json = format!("{{\"placeId\":{place},\"referralPage\":\"DeepLink\"");
-    if !fields.iter().any(|(k, _)| *k == "joinAttemptId") {
-        fields.push(("joinAttemptId", join_attempt_id()?));
+    let borrowed: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    build_game_launch_payload(place, &borrowed)
+}
+
+/// Build the `Game.launch` JSON payload shared by deep links and the control
+/// plane: `placeId`, `referralPage`, the supplied server-selecting fields and a
+/// fresh `joinAttemptId` when the caller did not carry one.
+pub(crate) fn build_game_launch_payload(
+    place: u64,
+    fields: &[(&str, &str)],
+) -> Result<String, String> {
+    if place == 0 {
+        return Err("the link names no place".into());
     }
-    for (k, v) in &fields {
+    let mut json = format!("{{\"placeId\":{place},\"referralPage\":\"DeepLink\"");
+    for (k, v) in fields {
         json.push_str(&format!(",\"{k}\":\"{}\"", escape_json(v)));
+    }
+    if !fields.iter().any(|(k, _)| *k == "joinAttemptId") {
+        json.push_str(&format!(",\"joinAttemptId\":\"{}\"", join_attempt_id()?));
     }
     json.push('}');
     Ok(json)

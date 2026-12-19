@@ -134,6 +134,125 @@ pub fn keysym_to_android(keysym: c_ulong) -> Option<i32> {
     })
 }
 
+/// Map a Linux evdev key code to the keysym this platform labels it with.
+///
+/// Covers the standard keyboard rows, punctuation, modifiers, navigation,
+/// keypad and F1-F12 keys. `None` for codes with no keysym mapping; callers
+/// still forward the raw evdev code through `nativePassKeyEvent`.
+pub fn evdev_to_keysym(code: i32) -> Option<c_ulong> {
+    let ks: u32 = match code {
+        1 => 0xff1b, // Escape
+        2..=10 => '1' as u32 + (code - 2) as u32,
+        11 => '0' as u32,
+        12 => '-' as u32,
+        13 => '=' as u32,
+        14 => 0xff08, // BackSpace
+        15 => 0xff09, // Tab
+        16..=25 => 'q' as u32 + (code - 16) as u32,
+        26 => '[' as u32,
+        27 => ']' as u32,
+        28 => 0xff0d, // Return
+        29 => 0xffe3, // Control_L
+        30..=38 => 'a' as u32 + (code - 30) as u32,
+        39 => ';' as u32,
+        40 => '\'' as u32,
+        41 => '`' as u32,
+        42 => 0xffe1, // Shift_L
+        43 => '\\' as u32,
+        44..=50 => 'z' as u32 + (code - 44) as u32,
+        51 => ',' as u32,
+        52 => '.' as u32,
+        53 => '/' as u32,
+        54 => 0xffe2, // Shift_R
+        55 => 0xffaa, // KP_Multiply
+        56 => 0xffe9, // Alt_L
+        57 => ' ' as u32,
+        58 => 0xffe5,                           // Caps_Lock
+        59..=68 => 0xffbe + (code - 59) as u32, // F1..F10
+        69 => 0xff7f,                           // Num_Lock
+        70 => 0xff14,                           // Scroll_Lock
+        71 => 0xffb7,                           // KP_7
+        72 => 0xffb8,                           // KP_8
+        73 => 0xffb9,                           // KP_9
+        74 => 0xffad,                           // KP_Subtract
+        75 => 0xffb4,                           // KP_4
+        76 => 0xffb5,                           // KP_5
+        77 => 0xffb6,                           // KP_6
+        78 => 0xffab,                           // KP_Add
+        79 => 0xffb1,                           // KP_1
+        80 => 0xffb2,                           // KP_2
+        81 => 0xffb3,                           // KP_3
+        82 => 0xffb0,                           // KP_0
+        83 => 0xffae,                           // KP_Decimal
+        87 => 0xffc8,                           // F11
+        88 => 0xffc9,                           // F12
+        96 => 0xff8d,                           // KP_Enter
+        97 => 0xffe4,                           // Control_R
+        98 => 0xffaf,                           // KP_Divide
+        100 => 0xffea,                          // Alt_R
+        102 => 0xff50,                          // Home
+        103 => 0xff52,                          // Up
+        104 => 0xff55,                          // Page_Up
+        105 => 0xff51,                          // Left
+        106 => 0xff53,                          // Right
+        107 => 0xff57,                          // End
+        108 => 0xff54,                          // Down
+        109 => 0xff56,                          // Page_Down
+        110 => 0xff63,                          // Insert
+        111 => 0xffff,                          // Delete
+        119 => 0xff13,                          // Pause
+        125 => 0xffeb,                          // Super_L
+        126 => 0xffec,                          // Super_R
+        127 => 0xff67,                          // Menu
+        _ => return None,
+    };
+    Some(ks as c_ulong)
+}
+
+/// Apply Shift/Caps Lock to a keysym for a synthetic evdev key. Pure so the
+/// upper-case and shifted-digit cases are testable without a display server.
+pub fn keysym_with_modifiers(keysym: c_ulong, modifiers: i32) -> c_ulong {
+    let shift = modifiers & META_SHIFT_ON != 0;
+    let caps = modifiers & META_CAPS_LOCK_ON != 0;
+    let k = keysym as u32;
+    let mapped = match k {
+        k if (b'a' as u32..=b'z' as u32).contains(&k) => {
+            if shift ^ caps {
+                k - 32
+            } else {
+                k
+            }
+        }
+        k if (b'A' as u32..=b'Z' as u32).contains(&k) => {
+            if shift ^ caps {
+                k + 32
+            } else {
+                k
+            }
+        }
+        k if shift => match k {
+            k if (b'1' as u32..=b'9' as u32).contains(&k) => {
+                b"!@#$%^&*("[(k - b'1' as u32) as usize] as u32
+            }
+            k if k == b'0' as u32 => b')' as u32,
+            k if k == b'-' as u32 => b'_' as u32,
+            k if k == b'=' as u32 => b'+' as u32,
+            k if k == b'[' as u32 => b'{' as u32,
+            k if k == b']' as u32 => b'}' as u32,
+            k if k == b'\\' as u32 => b'|' as u32,
+            k if k == b';' as u32 => b':' as u32,
+            k if k == b'\'' as u32 => b'"' as u32,
+            k if k == b'`' as u32 => b'~' as u32,
+            k if k == b',' as u32 => b'<' as u32,
+            k if k == b'.' as u32 => b'>' as u32,
+            k if k == b'/' as u32 => b'?' as u32,
+            other => other,
+        },
+        other => other,
+    };
+    mapped as c_ulong
+}
+
 /// The character an X keysym names, for the text `XLookupString` cannot give.
 ///
 /// Xlib's lookup only produces Latin-1, so on a Cyrillic layout it returns no
@@ -1151,6 +1270,86 @@ pub fn set_input_natives(
     PASS_TEXT.store(pass_text, std::sync::atomic::Ordering::Relaxed);
     SYNC_TEXTBOX.store(sync_textbox, std::sync::atomic::Ordering::Relaxed);
     UPDATE_KEYBOARD_SIZE.store(update_keyboard_size, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resolve the `NativeInputInterface` / `NativeGLInterface` exports the input,
+/// gamepad and text-editing paths drive, and store them for the pump thread.
+/// Safe to call once after `libroblox.so` is loaded; returns the exports this
+/// build did not provide.
+pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) -> Vec<&'static str> {
+    let sym = |name: &str| symbol(name).unwrap_or(std::ptr::null_mut());
+    let input = [
+        (
+            "nativePassMouseMove",
+            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseMove"),
+        ),
+        (
+            "nativePassMouseButton",
+            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseButton"),
+        ),
+        (
+            "nativePassMouseWheel",
+            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseWheel"),
+        ),
+        (
+            "nativePassKeyEvent",
+            sym("Java_com_roblox_engine_jni_NativeGLInterface_nativePassKeyEvent"),
+        ),
+        (
+            "nativePassText",
+            sym("Java_com_roblox_engine_jni_NativeGLInterface_nativePassText"),
+        ),
+        (
+            "syncTextboxTextAndCursorPosition2",
+            sym("Java_com_roblox_engine_jni_NativeGLInterface_syncTextboxTextAndCursorPosition2"),
+        ),
+        (
+            "updateKeyboardSize",
+            sym("Java_com_roblox_engine_jni_NativeGLInterface_updateKeyboardSize"),
+        ),
+    ];
+    set_input_natives(
+        input[0].1, input[1].1, input[2].1, input[3].1, input[4].1, input[5].1, input[6].1,
+    );
+    let pass_input = sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassInput");
+    set_pass_input_native(pass_input);
+    let textbox_info = sym("Java_com_roblox_engine_jni_NativeGLInterface_nativeGetTextBoxInfo");
+    set_textbox_info_native(textbox_info);
+    let return_pressed =
+        sym("Java_com_roblox_engine_jni_NativeGLInterface_nativeReturnPressedFromOnScreenKeyboard");
+    set_return_pressed_native(return_pressed);
+    let mouse_lock = sym(
+        "Java_com_roblox_engine_jni_NativeInputInterface_nativeGetMainWindowIsMouseLockedCenter",
+    );
+    set_mouse_lock_native(mouse_lock);
+    let gamepad_missing = set_gamepad_natives(
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType"),
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadDisconnectEvent"),
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadButtonEvent"),
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadAxisEvent"),
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeSetGamepadSupportedKeyWithGamepadType"),
+        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeSetGamepadSupportedMotionWithGamepadType"),
+    );
+    let mut missing = Vec::new();
+    for (name, ptr) in input {
+        if ptr.is_null() {
+            missing.push(name);
+        }
+    }
+    if pass_input.is_null() {
+        missing.push("nativePassInput");
+    }
+    if textbox_info.is_null() {
+        missing.push("nativeGetTextBoxInfo");
+    }
+    if return_pressed.is_null() {
+        missing.push("nativeReturnPressedFromOnScreenKeyboard");
+    }
+    if mouse_lock.is_null() {
+        missing.push("nativeGetMainWindowIsMouseLockedCenter");
+    }
+    missing.extend(gamepad_missing);
+    missing
 }
 
 // ------------------------------------------------------------------- gamepad
@@ -2513,6 +2712,177 @@ pub fn pass_text(which: i64, text: &str, cursor: i32) {
             !f.is_null()
         );
     }
+}
+
+/// What one focused-box key press means to the text editor. Pure so the
+/// Unicode, Backspace and Enter cases can be tested without an engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEditKey {
+    Insert(char),
+    Backspace,
+    Delete,
+    Enter,
+    None,
+}
+
+/// Classify a key press for a focused text box. Control/Alt chords are left
+/// to the game/native path instead of inserting their letter.
+pub fn text_edit_key(
+    down: bool,
+    keysym: c_ulong,
+    evdev: i32,
+    unicode: i32,
+    meta: i32,
+) -> TextEditKey {
+    if !down {
+        return TextEditKey::None;
+    }
+    let ks = keysym as u32;
+    if evdev_is_enter(evdev) {
+        return TextEditKey::Enter;
+    }
+    if evdev == 14 || ks == 0xff08 {
+        return TextEditKey::Backspace;
+    }
+    if evdev == 111 || ks == 0xffff {
+        return TextEditKey::Delete;
+    }
+    if meta & (META_CTRL_ON | META_ALT_ON) != 0 {
+        return TextEditKey::None;
+    }
+    let ch = if unicode != 0 {
+        char::from_u32(unicode as u32)
+    } else {
+        keysym_to_char(keysym)
+    };
+    match ch {
+        Some(c) if !c.is_control() => TextEditKey::Insert(c),
+        _ => TextEditKey::None,
+    }
+}
+
+/// Push the whole field contents to both the AGDK text-input event and the
+/// native `syncTextbox`/`nativePassText` path. Never logs the text.
+pub fn push_editor_text(handle: i64, which: i64, text: &str, caret: i32) {
+    if let Err(e) = tonic_linker_sys::game_activity::text_input(handle, text, caret, caret) {
+        if trace_text() {
+            eprintln!("[cordial] text_input failed: {e}");
+        }
+    }
+    pass_text(which, text, caret);
+}
+
+fn apply_editor_edit(handle: i64, which: i64, edit: Edit<'_>) -> bool {
+    let Some((text, caret)) = edit_text_buffer(edit) else {
+        return false;
+    };
+    push_editor_text(handle, which, &text, caret);
+    true
+}
+
+/// Sync the focused field and commit it as Enter does: `return_pressed`
+/// tells the engine the box's action was invoked, and for game TextBoxes it
+/// also receives the final `nativePassText(finished=true)`.
+pub fn submit_focused_textbox(handle: i64, which: i64) {
+    let (text, caret) = text_buffer_snapshot();
+    push_editor_text(handle, which, &text, caret);
+    return_pressed(which);
+}
+
+/// Type a whole string directly into whichever text box has focus, then
+/// optionally commit it. Returns false (with a content-free trace line) when
+/// no box is focused. The text is never logged.
+pub fn type_text_into_focused(handle: i64, text: &str, submit: bool) -> bool {
+    let Some(which) = tonic_linker_sys::game_activity::focused_textbox() else {
+        if trace_text() {
+            eprintln!(
+                "[cordial] direct text dropped: no focused textbox ({} bytes)",
+                text.len()
+            );
+        }
+        return false;
+    };
+    let flattened = flatten_for_field(text);
+    if !flattened.is_empty() {
+        apply_editor_edit(handle, which, Edit::InsertLines(&flattened));
+    }
+    if submit {
+        submit_focused_textbox(handle, which);
+    }
+    true
+}
+
+/// Route one key event for a focused text box. Returns true when the editor
+/// consumes the key (Backspace/Delete/Enter) and it must not reach the game.
+/// Printable keys are inserted into the shared buffer and fall through so the
+/// AGDK key event stays paired; `pass_key_event` still suppresses the game
+/// path for text keys while a box has focus.
+fn handle_editor_key(
+    handle: i64,
+    which: i64,
+    down: bool,
+    keysym: c_ulong,
+    evdev: i32,
+    unicode: i32,
+    meta: i32,
+) -> bool {
+    let ks = keysym as u32;
+    if evdev_is_enter(evdev) {
+        if editor_consumes_enter(down, evdev) {
+            if down {
+                let multiline = tonic_linker_sys::game_activity::focused_textbox_info()
+                    .is_some_and(|info| info.multiline != 0);
+                if multiline {
+                    apply_editor_edit(handle, which, Edit::Insert("\n"));
+                } else {
+                    submit_focused_textbox(handle, which);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    if evdev == 14 || ks == 0xff08 {
+        if down {
+            apply_editor_edit(handle, which, Edit::Backspace);
+        }
+        return true;
+    }
+    if evdev == 111 || ks == 0xffff {
+        if down {
+            apply_editor_edit(handle, which, Edit::Delete);
+        }
+        return true;
+    }
+    if let TextEditKey::Insert(ch) = text_edit_key(down, keysym, evdev, unicode, meta) {
+        let mut buf = [0u8; 4];
+        apply_editor_edit(handle, which, Edit::Insert(ch.encode_utf8(&mut buf)));
+    }
+    false
+}
+
+/// Full key path shared by the windowed display pump and queued control-plane
+/// input. Runs only on the looper/display pump thread.
+pub fn handle_key_event(
+    handle: i64,
+    down: bool,
+    keysym: c_ulong,
+    evdev: i32,
+    unicode: i32,
+    meta: i32,
+    now_ms: i64,
+) {
+    if let Some(which) = tonic_linker_sys::game_activity::focused_textbox() {
+        if handle_editor_key(handle, which, down, keysym, evdev, unicode, meta) {
+            return;
+        }
+    }
+    if let Some(keycode) = keysym_to_android(keysym) {
+        deliver_key(
+            handle, down, keycode, evdev, meta, 0, unicode, now_ms, now_ms,
+        );
+    }
+    pass_key_event(down, evdev, meta);
 }
 
 /// Where the pointer was the last time one was reported, so the next report
@@ -3930,11 +4300,7 @@ pub fn script_type(handle: i64, text: &str, now_ms: i64) -> usize {
         // as the client ran, which contaminated every measurement made after.
         if let Some(which) = tonic_linker_sys::game_activity::focused_textbox() {
             let mut buf = [0u8; 4];
-            if let Some((contents, caret)) = edit_text_buffer(Edit::Insert(c.encode_utf8(&mut buf)))
-            {
-                let _ =
-                    tonic_linker_sys::game_activity::text_input(handle, &contents, caret, caret);
-                pass_text(which, &contents, caret);
+            if apply_editor_edit(handle, which, Edit::Insert(c.encode_utf8(&mut buf))) {
                 delivered += 1;
             }
         } else if trace_text() {
@@ -3980,16 +4346,134 @@ mod tests {
 
     use super::*;
 
+    /// Serializes tests that mutate the process-global focused-textbox state.
+    static FOCUS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// `devctl text` with no box focused must still release every key it
     /// pressed. It used to skip the release, leaving the key in `KEYS_HELD`.
     #[test]
     fn scripted_typing_with_no_box_releases_its_keys() {
+        let _lock = FOCUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 'q' is evdev 16; no other test in this file presses it.
         script_type(0, "qq", 0);
         let held = KEYS_HELD.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             !held.contains(&16),
             "key 16 left held after script_type: {held:?}"
+        );
+    }
+
+    #[test]
+    fn focused_box_typing_handles_utf8_backspace_and_enter() {
+        let _focus_lock = FOCUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue_lock = crate::android::display::QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let handle = 4242;
+        let info = tonic_linker_sys::game_activity::RawTextBoxInfo::default();
+        tonic_linker_sys::game_activity::test_focus_textbox(handle, "", info);
+        assert_eq!(
+            tonic_linker_sys::game_activity::focused_textbox(),
+            Some(handle)
+        );
+
+        assert!(type_text_into_focused(0, "héllo", false));
+        assert_eq!(text_buffer_peek(), ("héllo".to_string(), 5));
+
+        // Backspace on the windowed key path removes the character before the
+        // caret (not a byte) and stays off the game path.
+        handle_key_event(0, true, 0xff08, 14, 0, 0, 1);
+        handle_key_event(0, false, 0xff08, 14, 0, 0, 2);
+        assert_eq!(text_buffer_peek(), ("héll".to_string(), 4));
+
+        // UTF-8 characters arriving as a codepoint with no X keysym insert as
+        // text, and Ctrl chords do not insert.
+        handle_key_event(0, true, 0, 30, 'ж' as i32, 0, 3);
+        handle_key_event(0, false, 0, 30, 'ж' as i32, 0, 4);
+        assert_eq!(text_buffer_peek(), ("héllж".to_string(), 5));
+        handle_key_event(0, true, 'c' as c_ulong, 46, 'c' as i32, META_CTRL_ON, 5);
+        assert_eq!(text_buffer_peek(), ("héllж".to_string(), 5));
+
+        let before = return_pressed_calls();
+        assert!(type_text_into_focused(0, "", true));
+        assert!(
+            return_pressed_calls() > before,
+            "submit commits through return_pressed"
+        );
+        tonic_linker_sys::game_activity::test_blur_textbox();
+        assert_eq!(tonic_linker_sys::game_activity::focused_textbox(), None);
+
+        // A multi-line box consumes Enter as a newline in the buffer rather
+        // than sending a raw key to the game.
+        let mut multiline = info;
+        multiline.multiline = 1;
+        tonic_linker_sys::game_activity::test_focus_textbox(handle, "", multiline);
+        assert!(type_text_into_focused(0, "ab", false));
+        handle_key_event(0, true, 0xff0d, 28, '\r' as i32, 0, 8);
+        handle_key_event(0, false, 0xff0d, 28, '\r' as i32, 0, 9);
+        assert_eq!(text_buffer_peek(), ("ab\n".to_string(), 3));
+        tonic_linker_sys::game_activity::test_blur_textbox();
+    }
+
+    #[test]
+    fn text_edit_key_classifies_unicode_and_never_inserts_controls() {
+        assert_eq!(
+            text_edit_key(true, 0, 30, 'é' as i32, 0),
+            TextEditKey::Insert('é')
+        );
+        assert_eq!(
+            text_edit_key(true, 'w' as c_ulong, 17, 0, 0),
+            TextEditKey::Insert('w')
+        );
+        assert_eq!(
+            text_edit_key(true, 'W' as c_ulong, 17, 0, META_SHIFT_ON),
+            TextEditKey::Insert('W')
+        );
+        assert_eq!(
+            text_edit_key(true, 0xff08, 14, 0, 0),
+            TextEditKey::Backspace
+        );
+        assert_eq!(text_edit_key(true, 0xff0d, 28, 0, 0), TextEditKey::Enter);
+        assert_eq!(
+            text_edit_key(true, 'c' as c_ulong, 46, 'c' as i32, META_CTRL_ON),
+            TextEditKey::None
+        );
+        assert_eq!(
+            text_edit_key(true, 0, 30, 0x07, 0),
+            TextEditKey::None,
+            "control characters are not text"
+        );
+        assert_eq!(
+            text_edit_key(false, 'a' as c_ulong, 30, 'a' as i32, 0),
+            TextEditKey::None
+        );
+    }
+
+    #[test]
+    fn evdev_keysyms_cover_letters_navigation_and_shifted_characters() {
+        assert_eq!(evdev_to_keysym(30), Some('a' as c_ulong));
+        assert_eq!(evdev_to_keysym(17), Some('w' as c_ulong));
+        assert_eq!(evdev_to_keysym(28), Some(0xff0d));
+        assert_eq!(evdev_to_keysym(14), Some(0xff08));
+        assert_eq!(evdev_to_keysym(103), Some(0xff52));
+        assert_eq!(evdev_to_keysym(105), Some(0xff51));
+        assert_eq!(evdev_to_keysym(0), None);
+        assert_eq!(keysym_with_modifiers('a' as c_ulong, 0), 'a' as c_ulong);
+        assert_eq!(
+            keysym_with_modifiers('a' as c_ulong, META_SHIFT_ON),
+            'A' as c_ulong
+        );
+        assert_eq!(
+            keysym_with_modifiers('a' as c_ulong, META_CAPS_LOCK_ON),
+            'A' as c_ulong
+        );
+        assert_eq!(
+            keysym_with_modifiers('a' as c_ulong, META_SHIFT_ON | META_CAPS_LOCK_ON),
+            'a' as c_ulong
+        );
+        assert_eq!(
+            keysym_with_modifiers('1' as c_ulong, META_SHIFT_ON),
+            '!' as c_ulong
         );
     }
 

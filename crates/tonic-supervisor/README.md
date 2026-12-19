@@ -46,10 +46,26 @@ tonic-supervisor --root /srv/tonic/instances list --json
 tonic-supervisor --root /srv/tonic/instances status alpha --json
 tonic-supervisor --root /srv/tonic/instances launch alpha --place-id 1818
 tonic-supervisor --root /srv/tonic/instances leave alpha
+tonic-supervisor --root /srv/tonic/instances set-mode alpha cpu-render
+tonic-supervisor --root /srv/tonic/instances send-key alpha --evdev-code 30 --down
+tonic-supervisor --root /srv/tonic/instances send-mouse alpha --action move --x 100 --y 120 --dx 5 --dy 0
+tonic-supervisor --root /srv/tonic/instances send-text alpha --text "hello" --submit
+tonic-supervisor --root /srv/tonic/instances restart alpha
+tonic-supervisor --root /srv/tonic/instances start alpha
+tonic-supervisor --root /srv/tonic/instances add --config gamma-instance.json
+tonic-supervisor --root /srv/tonic/instances remove alpha
 tonic-supervisor --root /srv/tonic/instances screenshot alpha --json
 tonic-supervisor --root /srv/tonic/instances shutdown alpha
 tonic-supervisor --root /srv/tonic/instances stop
 ```
+
+`launch` supports server-targeted and private-server joins with `--job-id`
+(`gameId`), `--access-code` (`accessCode`) and `--link-code` (`linkCode`).
+Those codes, `send-text` contents, proxy URLs and cookie values are never
+logged. `add --config <instance.json>` accepts one instance object with the
+same schema as a manifest entry, validates it with the manifest rules, prepares
+its isolated directory and starts it; `remove <name>` stops that worker cleanly
+and deletes its directory without touching siblings.
 
 `screenshot <name>` forwards to a running cpu-render worker and returns the
 owner-only (`0600`) PNG path, dimensions and byte count saved under

@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tonic_core::ipc::{read_frame, write_frame, ControlRequest, ControlResponse, GraphicsMode};
+use tonic_core::ipc::{
+    read_frame, validate_launch_field, validate_send_key, validate_send_mouse, validate_send_text,
+    write_frame, ControlRequest, ControlResponse, GraphicsMode,
+};
 use tonic_core::png;
 
 const PROXY_ENV_VARS: [&str; 7] = [
@@ -346,15 +349,45 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant)
         let mode = shared.mode();
         let (response, stop_after) = match request {
             ControlRequest::Status => (shared.status().into_response(), false),
-            ControlRequest::Launch { place_id, job_id } => {
-                if job_id.is_some() {
-                    (
-                        ControlResponse::Error {
-                            message: "job_id-targeted launches are not supported".into(),
-                        },
-                        false,
-                    )
+            ControlRequest::Launch {
+                place_id,
+                job_id,
+                access_code,
+                link_code,
+            } => {
+                let validation = validate_stub_launch(
+                    place_id,
+                    job_id.as_deref(),
+                    access_code.as_deref(),
+                    link_code.as_deref(),
+                );
+                if let Err(message) = validation {
+                    (ControlResponse::Error { message }, false)
                 } else {
+                    let mut carried = Vec::new();
+                    if job_id.is_some() {
+                        carried.push("gameId");
+                    }
+                    if access_code.is_some() {
+                        carried.push("accessCode");
+                    }
+                    if link_code.is_some() {
+                        carried.push("linkCode");
+                    }
+                    let report = LaunchReport {
+                        place_id,
+                        job_id: job_id.as_deref().map(field_report),
+                        access_code: access_code.as_deref().map(field_report),
+                        link_code: link_code.as_deref().map(field_report),
+                    };
+                    if let Err(e) = write_launch_report(&shared.profile_dir, &report) {
+                        println!("[stub] launch report failed: {e}");
+                    }
+                    println!(
+                        "[stub] launch place={place_id} carried=[{}]",
+                        carried.join(",")
+                    );
+                    let _ = std::io::stdout().flush();
                     *shared.place_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(place_id);
                     *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "in_game".into();
                     (ControlResponse::Ok { mode, pid }, false)
@@ -392,6 +425,52 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant)
                     }
                 }
             }
+            ControlRequest::SendKey {
+                evdev_code,
+                down,
+                modifiers,
+            } => match validate_send_key(evdev_code, modifiers) {
+                Ok(()) => {
+                    println!(
+                        "[stub] input key evdev={evdev_code} down={down} modifiers={modifiers}"
+                    );
+                    let _ = std::io::stdout().flush();
+                    (ControlResponse::Ok { mode, pid }, false)
+                }
+                Err(message) => (ControlResponse::Error { message }, false),
+            },
+            ControlRequest::SendMouse {
+                action,
+                x,
+                y,
+                dx,
+                dy,
+                button,
+                wheel,
+            } => match validate_send_mouse(action, x, y, dx, dy, button, wheel) {
+                Ok(()) => {
+                    println!(
+                        "[stub] input mouse action={} x={x} y={y} dx={dx} dy={dy} button={button} wheel={wheel}",
+                        action.label()
+                    );
+                    let _ = std::io::stdout().flush();
+                    (ControlResponse::Ok { mode, pid }, false)
+                }
+                Err(message) => (ControlResponse::Error { message }, false),
+            },
+            ControlRequest::SendText { text, submit } => match validate_send_text(&text) {
+                Ok(()) => {
+                    // Never print the text: only its size and commit flag.
+                    println!(
+                        "[stub] input text bytes={} chars={} submit={submit}",
+                        text.len(),
+                        text.chars().count()
+                    );
+                    let _ = std::io::stdout().flush();
+                    (ControlResponse::Ok { mode, pid }, false)
+                }
+                Err(message) => (ControlResponse::Error { message }, false),
+            },
             ControlRequest::Shutdown => {
                 *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
                 (ControlResponse::Ok { mode, pid }, true)
@@ -410,6 +489,69 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant)
             break;
         }
     }
+}
+
+fn validate_stub_launch(
+    place_id: u64,
+    job_id: Option<&str>,
+    access_code: Option<&str>,
+    link_code: Option<&str>,
+) -> Result<(), String> {
+    if place_id == 0 {
+        return Err("placeId 0".into());
+    }
+    for (field, value) in [
+        ("job_id", job_id),
+        ("access_code", access_code),
+        ("link_code", link_code),
+    ] {
+        if let Some(value) = value {
+            validate_launch_field(field, value)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct FieldReport {
+    bytes: usize,
+    fnv1a: u64,
+}
+
+#[derive(Serialize)]
+struct LaunchReport {
+    place_id: u64,
+    job_id: Option<FieldReport>,
+    access_code: Option<FieldReport>,
+    link_code: Option<FieldReport>,
+}
+
+fn field_report(text: &str) -> FieldReport {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    FieldReport {
+        bytes: text.len(),
+        fnv1a: hash,
+    }
+}
+
+fn write_launch_report(profile_dir: &Path, report: &LaunchReport) -> Result<(), String> {
+    let path = profile_dir.join("stub-launch-report.json");
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.write_all(format!("{text}\n").as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 #[derive(Serialize)]

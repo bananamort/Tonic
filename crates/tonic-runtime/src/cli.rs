@@ -46,10 +46,13 @@ engine options:
   --report-unimplemented       print stub and unimplemented-gap reports on exit
 
 control socket operations:
-  Status, Launch, Leave, SetMode (live minimal <-> offscreen cpu-render where
-  the current EGL display allows; an active OS window refuses minimal and asks
-  for a restart), Screenshot (cpu-render only; PNG saved owner-only under
-  <profile>/screenshots/), Shutdown.
+  Status, Launch (place_id plus optional job_id/access_code/link_code published
+  as Game.launch gameId/accessCode/linkCode), Leave, SetMode (live minimal <->
+  offscreen cpu-render where the current EGL display allows; an active OS
+  window refuses minimal and asks for a restart), Screenshot (cpu-render only;
+  PNG saved owner-only under <profile>/screenshots/), SendKey, SendMouse,
+  SendText (queued for the looper/display pump thread; text and codes are
+  never logged), Shutdown.
   verify-screenshot --socket <path> sends ControlRequest::Screenshot, checks
   the PNG signature, IHDR dimensions, byte count and that its pixels are not
   all identical or zero, prints sanitized stats, and deletes the file.

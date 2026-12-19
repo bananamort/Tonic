@@ -858,6 +858,539 @@ fn screenshot_command_returns_owner_only_png_and_refuses_minimal() {
     assert_eq!(status.code(), Some(0));
 }
 
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[test]
+fn lifecycle_mode_hot_add_remove_input_and_redaction() {
+    let dir = TestDir::new("lifecycle");
+    let root = dir.path.join("root");
+    let root_s = root.to_str().unwrap().to_string();
+    let manifest_path = dir.path.join("manifest.json");
+    write_manifest(
+        &manifest_path,
+        &json!({
+            "worker": { "program": stub_bin().to_string_lossy() },
+            "instances": [
+                {
+                    "name": "alpha",
+                    "args": ["--report", root.join("alpha/env-report.json").to_string_lossy()],
+                    "proxy": "socks5://user-a:secret-alpha@proxy-a.example:1080",
+                    "cookie_env": "ROBLOX_COOKIE",
+                    "restart": "never",
+                    "backoff_ms": 20,
+                    "max_backoff_ms": 100
+                },
+                {
+                    "name": "beta",
+                    "restart": "on-failure",
+                    "backoff_ms": 20,
+                    "max_backoff_ms": 100
+                }
+            ]
+        }),
+    );
+    let run = SupervisorRun::start(&dir, &root, &manifest_path, &[], 1000);
+    let instances = run.wait_for_running(&["alpha", "beta"], Duration::from_secs(8));
+    let alpha_pid = instances
+        .iter()
+        .find(|i| i.name == "alpha")
+        .unwrap()
+        .pid
+        .unwrap();
+    let beta_pid = instances
+        .iter()
+        .find(|i| i.name == "beta")
+        .unwrap()
+        .pid
+        .unwrap();
+
+    // set-mode forwards to just the named worker.
+    let mode = cli_json(&["--root", &root_s, "set-mode", "alpha", "cpu-render"]);
+    assert_eq!(mode["status"], "worker");
+    assert_eq!(mode["response"]["status"], "ok");
+    assert_eq!(mode["response"]["mode"], "cpu-render");
+    let (_, alpha_worker) = instance_status(&run, "alpha");
+    assert!(matches!(
+        alpha_worker,
+        Some(ControlResponse::Status {
+            mode: GraphicsMode::CpuRender,
+            ..
+        })
+    ));
+    let (_, beta_worker) = instance_status(&run, "beta");
+    assert!(matches!(
+        beta_worker,
+        Some(ControlResponse::Status {
+            mode: GraphicsMode::Minimal,
+            ..
+        })
+    ));
+    assert_eq!(
+        cli_json(&["--root", &root_s, "set-mode", "alpha", "minimal"])["response"]["mode"],
+        "minimal"
+    );
+
+    // Headless key/mouse/text RPCs forward to the worker and log only safe
+    // metadata; the text itself never appears in any log or CLI output.
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-key",
+            "alpha",
+            "--evdev-code",
+            "30",
+            "--down",
+            "--modifiers",
+            "1"
+        ])["response"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-key",
+            "alpha",
+            "--evdev-code",
+            "30",
+            "--up"
+        ])["response"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-mouse",
+            "alpha",
+            "--action",
+            "move",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--dx",
+            "1.5",
+            "--dy",
+            "-2.5"
+        ])["response"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-mouse",
+            "alpha",
+            "--action",
+            "button-down",
+            "--x",
+            "10",
+            "--y",
+            "20"
+        ])["response"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-mouse",
+            "alpha",
+            "--action",
+            "button-up",
+            "--x",
+            "10",
+            "--y",
+            "20"
+        ])["response"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        cli_json(&[
+            "--root",
+            &root_s,
+            "send-mouse",
+            "alpha",
+            "--action",
+            "wheel",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--wheel",
+            "1"
+        ])["response"]["status"],
+        "ok"
+    );
+    let bad_key = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "send-key",
+        "alpha",
+        "--evdev-code",
+        "0",
+        "--down",
+    ]);
+    assert_ne!(bad_key.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bad_key.stderr).contains("evdev_code"));
+
+    let secret_text = "private-chat-é-secret";
+    let text_out = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "send-text",
+        "alpha",
+        "--text",
+        secret_text,
+        "--submit",
+    ]);
+    assert!(
+        text_out.status.success(),
+        "send-text failed: {}\n{}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_json: Value = serde_json::from_slice(&text_out.stdout).unwrap();
+    assert_eq!(text_json["status"], "worker");
+    assert_eq!(text_json["response"]["status"], "ok");
+    let alpha_log_path = root.join("alpha/worker.log");
+    let expected_text_line = format!(
+        "[stub] input text bytes={} chars={} submit=true",
+        secret_text.len(),
+        secret_text.chars().count()
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&alpha_log_path)
+            .map(|text| {
+                text.contains("[stub] input key evdev=30 down=true modifiers=1")
+                    && text.contains("[stub] input mouse action=move")
+                    && text.contains("[stub] input mouse action=wheel")
+                    && text.contains(&expected_text_line)
+            })
+            .unwrap_or(false)
+    }));
+    let alpha_log = std::fs::read_to_string(&alpha_log_path).unwrap();
+    assert!(!alpha_log.contains(secret_text), "{alpha_log}");
+    assert!(!String::from_utf8_lossy(&text_out.stdout).contains(secret_text));
+    assert!(!String::from_utf8_lossy(&text_out.stderr).contains(secret_text));
+
+    let bad_text = run
+        .admin(&AdminRequest::SendText {
+            name: "alpha".into(),
+            text: "bad\0text".into(),
+            submit: false,
+        })
+        .unwrap();
+    match bad_text {
+        AdminResponse::Worker {
+            response: ControlResponse::Error { message },
+        } => {
+            assert!(message.contains("NUL"), "{message}");
+            assert!(!message.contains("bad"), "{message}");
+        }
+        other => panic!("unexpected bad send-text response: {other:?}"),
+    }
+
+    // Launch with server-targeted/private codes: values reach the worker but
+    // never appear in CLI output, logs, or the stub's report file.
+    let access_code = "access-secret-123";
+    let link_code = "link-secret-456";
+    let job_id = "srv-job-789";
+    let launch_out = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "launch",
+        "alpha",
+        "--place-id",
+        "1818",
+        "--job-id",
+        job_id,
+        "--access-code",
+        access_code,
+        "--link-code",
+        link_code,
+    ]);
+    assert!(
+        launch_out.status.success(),
+        "launch failed: {}",
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+    let launch_json: Value = serde_json::from_slice(&launch_out.stdout).unwrap();
+    assert_eq!(launch_json["status"], "worker");
+    assert_eq!(launch_json["response"]["status"], "ok");
+    let report_path = root.join("alpha/stub-launch-report.json");
+    assert!(wait_until(Duration::from_secs(5), || report_path.exists()));
+    let report_text = std::fs::read_to_string(&report_path).unwrap();
+    let report: Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["place_id"], 1818);
+    assert_eq!(report["job_id"]["bytes"], job_id.len());
+    assert_eq!(report["job_id"]["fnv1a"].as_u64().unwrap(), fnv1a(job_id));
+    assert_eq!(report["access_code"]["bytes"], access_code.len());
+    assert_eq!(
+        report["access_code"]["fnv1a"].as_u64().unwrap(),
+        fnv1a(access_code)
+    );
+    assert_eq!(report["link_code"]["bytes"], link_code.len());
+    assert_eq!(
+        report["link_code"]["fnv1a"].as_u64().unwrap(),
+        fnv1a(link_code)
+    );
+    for secret in [access_code, link_code, job_id] {
+        assert!(!report_text.contains(secret), "report leaked {secret}");
+        assert!(
+            !String::from_utf8_lossy(&launch_out.stdout).contains(secret),
+            "stdout leaked {secret}"
+        );
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&alpha_log_path)
+            .map(|text| {
+                text.contains("[stub] launch place=1818 carried=[gameId,accessCode,linkCode]")
+            })
+            .unwrap_or(false)
+    }));
+    let alpha_log = std::fs::read_to_string(&alpha_log_path).unwrap();
+    for secret in [access_code, link_code] {
+        assert!(!alpha_log.contains(secret), "worker log leaked {secret}");
+    }
+
+    // start: stopped instance restarts with retries reset; already-running
+    // and unknown names fail clearly.
+    assert_eq!(
+        cli_json(&["--root", &root_s, "shutdown", "alpha"])["status"],
+        "ok"
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        let (summary, _) = instance_status(&run, "alpha");
+        summary.state == "stopped" && pid_gone(alpha_pid)
+    }));
+    let restart_alpha = cli_json(&["--root", &root_s, "start", "alpha"]);
+    assert_eq!(restart_alpha["status"], "ok");
+    assert!(restart_alpha["message"]
+        .as_str()
+        .unwrap()
+        .contains("started"));
+    let instances = run.wait_for_running(&["alpha"], Duration::from_secs(8));
+    let alpha_pid2 = instances
+        .iter()
+        .find(|i| i.name == "alpha")
+        .unwrap()
+        .pid
+        .unwrap();
+    assert_ne!(alpha_pid2, alpha_pid);
+    let (alpha_summary, _) = instance_status(&run, "alpha");
+    assert_eq!(alpha_summary.restarts, 0);
+
+    let already = cli(&["--root", &root_s, "--json", "start", "beta"]);
+    assert_eq!(already.status.code(), Some(1));
+    let already_json: Value = serde_json::from_slice(&already.stdout).unwrap();
+    assert_eq!(already_json["status"], "error");
+    assert!(already_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("already running"));
+    let unknown_start = cli(&["--root", &root_s, "--json", "start", "missing"]);
+    assert_eq!(unknown_start.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unknown_start.stdout).contains("unknown instance"));
+    let (beta_summary, _) = instance_status(&run, "beta");
+    assert_eq!(beta_summary.pid, Some(beta_pid));
+
+    // restart: clean IPC shutdown then respawn one worker; sibling untouched.
+    let restart_out = cli_json(&["--root", &root_s, "restart", "alpha"]);
+    assert_eq!(restart_out["status"], "ok");
+    assert!(restart_out["message"]
+        .as_str()
+        .unwrap()
+        .contains("restarted"));
+    assert!(wait_until(Duration::from_secs(8), || {
+        let (summary, _) = instance_status(&run, "alpha");
+        summary.state == "running"
+            && summary.pid.is_some_and(|pid| pid != alpha_pid2)
+            && pid_gone(alpha_pid2)
+    }));
+    let (beta_summary, _) = instance_status(&run, "beta");
+    assert_eq!(beta_summary.pid, Some(beta_pid));
+    assert_eq!(beta_summary.state, "running");
+    let alpha_log = std::fs::read_to_string(&alpha_log_path).unwrap();
+    assert!(
+        alpha_log.contains("shutdown requested via control socket"),
+        "{alpha_log}"
+    );
+
+    // Hot add: validate and start gamma with isolated paths/secrets redacted.
+    let gamma_path = dir.path.join("gamma.json");
+    let gamma_proxy = "http://user-g:secret-gamma@proxy-g.example:8080";
+    write_manifest(
+        &gamma_path,
+        &json!({
+            "name": "gamma",
+            "args": ["--report", root.join("gamma/env-report.json").to_string_lossy()],
+            "proxy": gamma_proxy,
+            "cookie_env": "ROBLOX_COOKIE",
+            "device_profile": "pixel-7a",
+            "restart": "never",
+            "backoff_ms": 20,
+            "max_backoff_ms": 100,
+            "flags": { "DFIntTaskSchedulerTargetFps": "7" }
+        }),
+    );
+    let (alpha_before, _) = instance_status(&run, "alpha");
+    let alpha_before_pid = alpha_before.pid.unwrap();
+    let add_out = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "add",
+        "--config",
+        gamma_path.to_str().unwrap(),
+    ]);
+    assert!(
+        add_out.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_text = String::from_utf8_lossy(&add_out.stdout);
+    let add_json: Value = serde_json::from_str(&add_text).unwrap();
+    assert_eq!(add_json["status"], "ok");
+    assert!(add_json["message"].as_str().unwrap().contains("added"));
+    for secret in ["secret-gamma", "user-g", "cookie-super-secret"] {
+        assert!(!add_text.contains(secret), "add output leaked {secret}");
+    }
+    let instances = run.wait_for_running(&["alpha", "gamma"], Duration::from_secs(8));
+    let gamma_pid = instances
+        .iter()
+        .find(|i| i.name == "gamma")
+        .unwrap()
+        .pid
+        .unwrap();
+    assert_eq!(
+        instances.iter().find(|i| i.name == "alpha").unwrap().pid,
+        Some(alpha_before_pid)
+    );
+    assert_eq!(
+        cli_json(&["--root", &root_s, "set-mode", "gamma", "cpu-render"])["response"]["status"],
+        "ok"
+    );
+    let (_, gamma_worker) = instance_status(&run, "gamma");
+    assert!(matches!(
+        gamma_worker,
+        Some(ControlResponse::Status {
+            mode: GraphicsMode::CpuRender,
+            ..
+        })
+    ));
+    assert_eq!(mode_of(&root.join("gamma")), 0o700);
+    assert_eq!(mode_of(&root.join("gamma/flags.json")), 0o600);
+    let flags: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("gamma/flags.json")).unwrap())
+            .unwrap();
+    assert_eq!(flags["DFIntTaskSchedulerTargetFps"], "7");
+    let gamma_report: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("gamma/env-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(gamma_report["device_profile"], "pixel-7a");
+    assert_eq!(gamma_report["profile"], "gamma");
+    let gamma_log = std::fs::read_to_string(root.join("gamma/worker.log")).unwrap();
+    assert!(gamma_log.contains("proxy_url=[REDACTED]"), "{gamma_log}");
+    for secret in ["secret-gamma", "user-g", "cookie-super-secret"] {
+        assert!(!gamma_log.contains(secret), "gamma log leaked {secret}");
+        assert!(!run.stdout().contains(secret), "stdout leaked {secret}");
+        assert!(!run.stderr().contains(secret), "stderr leaked {secret}");
+    }
+
+    // Duplicate and invalid add configs are rejected without disturbing others.
+    let dup_add = cli(&[
+        "--root",
+        &root_s,
+        "--json",
+        "add",
+        "--config",
+        gamma_path.to_str().unwrap(),
+    ]);
+    assert_eq!(dup_add.status.code(), Some(1));
+    let dup_json: Value = serde_json::from_slice(&dup_add.stdout).unwrap();
+    assert_eq!(dup_json["status"], "error");
+    assert!(dup_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate instance name"));
+    let bad_profile_path = dir.path.join("bad-profile.json");
+    write_manifest(
+        &bad_profile_path,
+        &json!({ "name": "delta", "device_profile": "cordial-pc" }),
+    );
+    let bad_profile = cli(&["add", "--config", bad_profile_path.to_str().unwrap()]);
+    assert_ne!(bad_profile.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bad_profile.stderr).contains("unknown device_profile"));
+    let bad_args_path = dir.path.join("bad-args.json");
+    write_manifest(
+        &bad_args_path,
+        &json!({ "name": "delta", "args": ["--profile", "beta"] }),
+    );
+    let bad_args = cli(&["add", "--config", bad_args_path.to_str().unwrap()]);
+    assert_ne!(bad_args.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bad_args.stderr).contains("supervisor-managed --profile"));
+    assert!(!root.join("delta").exists());
+    let (gamma_summary, _) = instance_status(&run, "gamma");
+    assert_eq!(gamma_summary.pid, Some(gamma_pid));
+    assert_eq!(gamma_summary.state, "running");
+
+    // Hot remove: beta stops cleanly and its directory disappears; siblings
+    // keep their pids.
+    let remove_out = cli_json(&["--root", &root_s, "remove", "beta"]);
+    assert_eq!(remove_out["status"], "ok");
+    assert!(wait_until(Duration::from_secs(5), || {
+        pid_gone(beta_pid) && !root.join("beta").exists()
+    }));
+    let names: Vec<String> = list_instances(&run)
+        .into_iter()
+        .map(|inst| inst.name)
+        .collect();
+    assert_eq!(names, vec!["alpha".to_string(), "gamma".to_string()]);
+    let (alpha_after, _) = instance_status(&run, "alpha");
+    assert_eq!(alpha_after.pid, Some(alpha_before_pid));
+    assert_eq!(alpha_after.state, "running");
+    let (gamma_after, _) = instance_status(&run, "gamma");
+    assert_eq!(gamma_after.pid, Some(gamma_pid));
+    assert_eq!(gamma_after.state, "running");
+    let remove_missing = cli(&["--root", &root_s, "--json", "remove", "missing"]);
+    assert_eq!(remove_missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&remove_missing.stdout).contains("unknown instance"));
+
+    for secret in [
+        "secret-alpha",
+        "secret-gamma",
+        "cookie-super-secret",
+        access_code,
+        link_code,
+        secret_text,
+    ] {
+        assert!(
+            !run.stdout().contains(secret),
+            "supervisor stdout leaked {secret}"
+        );
+        assert!(
+            !run.stderr().contains(secret),
+            "supervisor stderr leaked {secret}"
+        );
+    }
+
+    let status = run.stop_all();
+    assert_eq!(status.code(), Some(0));
+}
+
 #[test]
 fn sigterm_clean_stop_propagates_and_overrides_always_without_orphans() {
     let dir = TestDir::new("sigterm");

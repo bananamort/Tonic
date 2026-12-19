@@ -369,6 +369,8 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
                 focus_reported = Some(focused);
             }
             super::pump_input_events(handle);
+        } else {
+            let _ = super::display::drain_ipc_input(0);
         }
         // Frame pacing (`--fps`) is applied in native `eglSwapBuffers` on the
         // render thread, never as a sleep in this pump. This thread also
