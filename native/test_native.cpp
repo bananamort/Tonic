@@ -445,7 +445,8 @@ int main() {
         env->DeleteLocalRef(build_info);
         env->DeleteLocalRef(user_iface);
     }
-    assert(tonic_set_device_profile(&fixture_to_c(kProfiles[0])) == 0);
+    const TonicDeviceProfile reset_profile = fixture_to_c(kProfiles[0]);
+    assert(tonic_set_device_profile(&reset_profile) == 0);
 
     // The adapted Cordial framework layer registers org.fmod.FMOD; its
     // supportsAAudio() predicate is backed by Tonic's silent-null AAudio sink.
