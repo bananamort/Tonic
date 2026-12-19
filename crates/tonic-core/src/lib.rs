@@ -8,3 +8,5 @@ pub mod cookies;
 pub mod deeplink;
 pub mod fflags;
 pub mod ipc;
+pub mod profile;
+pub mod socket;

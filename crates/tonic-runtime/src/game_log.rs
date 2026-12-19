@@ -252,15 +252,18 @@ pub fn poll() {
                 user_id: _,
             } => {
                 println!("[game] joined place {place_id} (universe {universe_id})");
+                crate::control::note_activity("in_game", Some(place_id));
             }
             Event::Joining { job_id, place_id } => {
                 println!("[game] joining server {job_id} of place {place_id}");
+                crate::control::note_activity("joining", Some(place_id));
             }
             Event::Server { address, port } => {
                 println!("[game] server {address}:{port}");
             }
             Event::Left => {
                 println!("[game] left experience");
+                crate::control::note_activity("idle", None);
                 if close_on_leave() {
                     println!("[game] TONIC_CLOSE_ON_LEAVE set; closing");
                     crate::android::looper::request_quit();
@@ -268,6 +271,7 @@ pub fn poll() {
             }
             Event::Disconnected(reason) => {
                 println!("[game] disconnected: {reason}");
+                crate::control::note_state("disconnected");
             }
         }
     }

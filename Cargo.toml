@@ -4,6 +4,7 @@ members = [
     "crates/tonic-core",
     "crates/tonic-linker-sys",
     "crates/tonic-runtime",
+    "crates/tonic-supervisor",
 ]
 exclude = ["fuzz"]
 

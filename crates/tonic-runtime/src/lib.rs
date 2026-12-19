@@ -17,6 +17,7 @@ pub mod audio;
 pub mod bionic;
 pub mod cli;
 pub mod client_settings;
+pub mod control;
 pub mod cookies;
 pub mod deeplink;
 pub mod elf;

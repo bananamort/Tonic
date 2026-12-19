@@ -20,6 +20,7 @@ engine options:
   --apk <path>                 APK to serve assets from (extracted to cache)
   --lib-dir <dir>              directory holding the extracted libroblox.so
   --profile <name>             profile directory name (default: default)
+  --control-socket <path>      Unix control socket (default: <profile>/control.sock)
   --join-url <url>             roblox:// or roblox-player:// link to deliver
   --cookie-env <VAR>           environment variable holding .ROBLOSECURITY
   --graphics-mode <mode>       minimal | cpu-render (default: minimal)
@@ -50,6 +51,7 @@ pub struct EngineOptions {
     pub apk: Option<std::path::PathBuf>,
     pub lib_dir: std::path::PathBuf,
     pub profile: String,
+    pub control_socket: Option<std::path::PathBuf>,
     pub join_url: Option<JoinUrl>,
     pub cookie_env: Option<String>,
     pub graphics: GraphicsConfig,
@@ -117,6 +119,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut apk = None;
     let mut lib_dir = None;
     let mut profile = crate::profile::DEFAULT_NAME.to_string();
+    let mut control_socket = None;
     let mut join_url = None;
     let mut cookie_env = None;
     let mut graphics_mode = GraphicsMode::Minimal;
@@ -155,6 +158,13 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                     return Err(format!("--profile {name:?} is not a valid profile name"));
                 }
                 profile = name;
+            }
+            "--control-socket" => {
+                let raw = value(iter, "--control-socket")?;
+                if raw.is_empty() {
+                    return Err("--control-socket needs a path".into());
+                }
+                control_socket = Some(std::path::PathBuf::from(raw));
             }
             "--join-url" => {
                 let raw = value(iter, "--join-url")?;
@@ -279,6 +289,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         apk,
         lib_dir,
         profile,
+        control_socket,
         join_url,
         cookie_env,
         graphics,
@@ -347,6 +358,8 @@ mod tests {
             "/tmp/base.apk",
             "--profile",
             "alice",
+            "--control-socket",
+            "/tmp/alice.sock",
             "--join-url",
             "roblox://experiences/start?placeId=1818",
             "--cookie-env",
@@ -378,6 +391,10 @@ mod tests {
         assert_eq!(opt.lib_dir, std::path::PathBuf::from("/tmp/lib"));
         assert_eq!(opt.apk, Some(std::path::PathBuf::from("/tmp/base.apk")));
         assert_eq!(opt.profile, "alice");
+        assert_eq!(
+            opt.control_socket,
+            Some(std::path::PathBuf::from("/tmp/alice.sock"))
+        );
         assert_eq!(opt.join_url.unwrap().scheme(), "roblox");
         assert_eq!(opt.cookie_env.as_deref(), Some("ROBLOX_COOKIE"));
         assert_eq!(opt.graphics.mode, GraphicsMode::CpuRender);
@@ -406,6 +423,7 @@ mod tests {
             panic!("expected engine command");
         };
         assert_eq!(opt.profile, "default");
+        assert_eq!(opt.control_socket, None);
         assert_eq!(opt.graphics.mode, GraphicsMode::Minimal);
         assert_eq!(opt.graphics.fps, 5);
         assert_eq!(
@@ -502,6 +520,7 @@ mod tests {
     fn invalid_engine_flag_values_are_refused() {
         for bad in [
             vec!["--lib-dir", "lib", "--profile", "../escape"],
+            vec!["--lib-dir", "lib", "--control-socket", ""],
             vec!["--lib-dir", "lib", "--graphics-mode", "vulkan"],
             vec!["--lib-dir", "lib", "--fps", "0"],
             vec!["--lib-dir", "lib", "--fps", "241"],

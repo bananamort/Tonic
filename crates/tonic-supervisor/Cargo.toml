@@ -1,0 +1,25 @@
+[package]
+name = "tonic-supervisor"
+description = "Multi-instance Tonic supervisor: isolated profile dirs, Unix control sockets, restart policies, and per-instance proxy env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tonic-core = { path = "../tonic-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ctrlc = { version = "3.5.2", features = ["termination"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "fs"] }
+
+[[bin]]
+name = "tonic-supervisor"
+path = "src/main.rs"
+
+[[bin]]
+name = "tonic-stub-worker"
+path = "src/bin/tonic-stub-worker.rs"
