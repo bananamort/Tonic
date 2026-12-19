@@ -45,6 +45,9 @@ pub enum AdminRequest {
     Leave {
         name: String,
     },
+    Screenshot {
+        name: String,
+    },
     Shutdown {
         name: String,
     },
@@ -143,6 +146,9 @@ mod tests {
             AdminRequest::Leave {
                 name: "alpha".into(),
             },
+            AdminRequest::Screenshot {
+                name: "alpha".into(),
+            },
             AdminRequest::Shutdown {
                 name: "alpha".into(),
             },
@@ -186,5 +192,17 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(!json.contains("proxy.example"));
         assert!(json.contains("proxy_configured"));
+
+        let shot = AdminResponse::Worker {
+            response: ControlResponse::Screenshot {
+                path: "/tmp/root/alpha/screenshots/shot.png".into(),
+                width: 1280,
+                height: 720,
+                bytes: 4096,
+            },
+        };
+        let bytes = encode_frame(&shot).unwrap();
+        let (decoded, _) = decode_frame::<AdminResponse>(&bytes).unwrap().unwrap();
+        assert_eq!(decoded, shot);
     }
 }

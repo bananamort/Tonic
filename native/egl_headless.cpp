@@ -8,6 +8,8 @@
 
 #include "egl_headless.h"
 
+#include "egl_window.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,6 +22,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -45,6 +48,8 @@ constexpr EGLint kEglWindowBit = 0x0004;
 constexpr EGLint kEglPbufferBit = 0x0001;
 constexpr EGLint kEglWidth = 0x3057;
 constexpr EGLint kEglHeight = 0x3056;
+constexpr EGLenum kEglPlatformX11Ext = 0x31D5;
+constexpr EGLenum kEglPlatformWaylandKhr = 0x31D8;
 constexpr EGLenum kEglPlatformSurfacelessMesa = 0x31DD;
 
 constexpr uint32_t kGlRgba = 0x1908;
@@ -64,6 +69,11 @@ using PFN_eglGetConfigs = EGLBoolean (*)(EGLDisplay, EGLConfig*, EGLint, EGLint*
 using PFN_eglCreateContext = EGLContext (*)(EGLDisplay, EGLConfig, EGLContext,
                                             const EGLint*);
 using PFN_eglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
+using PFN_eglCreateWindowSurface = EGLSurface (*)(EGLDisplay, EGLConfig,
+                                                  EGLNativeWindowType,
+                                                  const EGLint*);
+using PFN_eglCreatePlatformWindowSurface =
+    EGLSurface (*)(EGLDisplay, EGLConfig, void*, const void*);
 using PFN_eglCreatePbufferSurface = EGLSurface (*)(EGLDisplay, EGLConfig,
                                                    const EGLint*);
 using PFN_eglDestroySurface = EGLBoolean (*)(EGLDisplay, EGLSurface);
@@ -137,6 +147,8 @@ struct HostApi {
     PFN_eglGetConfigs get_configs = nullptr;
     PFN_eglCreateContext create_context = nullptr;
     PFN_eglDestroyContext destroy_context = nullptr;
+    PFN_eglCreateWindowSurface create_window_surface = nullptr;
+    PFN_eglCreatePlatformWindowSurface create_platform_window_surface = nullptr;
     PFN_eglCreatePbufferSurface create_pbuffer_surface = nullptr;
     PFN_eglDestroySurface destroy_surface = nullptr;
     PFN_eglMakeCurrent make_current = nullptr;
@@ -170,7 +182,17 @@ struct HostApi {
 
 HostApi g_host;
 std::once_flag g_host_once;
-std::once_flag g_env_once;
+std::atomic<int> g_env_mode{TONIC_GRAPHICS_MODE_MINIMAL};
+std::atomic<int> g_env_applied_mode{-1};
+std::mutex g_env_mutex;
+std::atomic<bool> g_windowed_allowed{false};
+std::atomic<int> g_selected_display_backend{TONIC_WINDOW_BACKEND_NONE};
+std::mutex g_window_mutex;
+tonic_window::HostWindow g_host_window;
+EGLDisplay g_window_egl_display = nullptr;
+std::mutex g_callback_mutex;
+TonicFrameCallback g_frame_callback = nullptr;
+void* g_frame_callback_user = nullptr;
 
 thread_local char g_last_error[256] = "";
 
@@ -184,17 +206,103 @@ void set_error_code(const char* prefix, int code) {
                   static_cast<unsigned>(code));
 }
 
-void enforce_environment() {
-    std::call_once(g_env_once, [] {
-        ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+struct OriginalEnvironment {
+    bool have_display = false;
+    std::string display;
+    bool have_wayland = false;
+    std::string wayland;
+    bool have_egl_platform = false;
+    std::string egl_platform;
+    bool mode_has_display = false;
+};
+
+const OriginalEnvironment& original_environment() {
+    static OriginalEnvironment env;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (const char* value = ::getenv("DISPLAY"); value != nullptr) {
+            env.have_display = true;
+            env.display = value;
+        }
+        if (const char* value = ::getenv("WAYLAND_DISPLAY"); value != nullptr) {
+            env.have_wayland = true;
+            env.wayland = value;
+        }
+        if (const char* value = ::getenv("EGL_PLATFORM"); value != nullptr) {
+            env.have_egl_platform = true;
+            env.egl_platform = value;
+        }
+        const bool display_nonempty =
+            env.have_display && !env.display.empty();
+        const bool wayland_nonempty =
+            env.have_wayland && !env.wayland.empty();
+        env.mode_has_display = display_nonempty || wayland_nonempty;
+    });
+    return env;
+}
+
+void apply_environment(int mode) {
+    const OriginalEnvironment& env = original_environment();
+    ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    const bool windowed_mode =
+        mode == TONIC_GRAPHICS_MODE_CPU_RENDER && env.mode_has_display;
+    g_windowed_allowed.store(windowed_mode, std::memory_order_release);
+    if (!windowed_mode) {
         ::unsetenv("DISPLAY");
         ::unsetenv("WAYLAND_DISPLAY");
         ::setenv("EGL_PLATFORM", "surfaceless", 1);
-    });
+        return;
+    }
+    if (env.have_display) {
+        ::setenv("DISPLAY", env.display.c_str(), 1);
+    } else {
+        ::unsetenv("DISPLAY");
+    }
+    if (env.have_wayland) {
+        ::setenv("WAYLAND_DISPLAY", env.wayland.c_str(), 1);
+    } else {
+        ::unsetenv("WAYLAND_DISPLAY");
+    }
+    if (env.have_egl_platform) {
+        ::setenv("EGL_PLATFORM", env.egl_platform.c_str(), 1);
+    } else {
+        ::unsetenv("EGL_PLATFORM");
+    }
+}
+
+void ensure_environment() {
+    const int mode = g_env_mode.load(std::memory_order_acquire);
+    if (g_env_applied_mode.load(std::memory_order_acquire) == mode) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_env_mutex);
+    if (g_env_applied_mode.load(std::memory_order_relaxed) == mode) {
+        return;
+    }
+    apply_environment(mode);
+    g_env_applied_mode.store(mode, std::memory_order_release);
+}
+
+void set_mode_environment(int mode) {
+    std::lock_guard<std::mutex> lock(g_env_mutex);
+    apply_environment(mode);
+    g_env_applied_mode.store(mode, std::memory_order_release);
+}
+
+void invoke_frame_callback() {
+    TonicFrameCallback callback = nullptr;
+    void* user = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_callback_mutex);
+        callback = g_frame_callback;
+        user = g_frame_callback_user;
+    }
+    if (callback != nullptr) {
+        callback(user);
+    }
 }
 
 void load_host() {
-    enforce_environment();
     g_host.egl_handle = ::dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (g_host.egl_handle == nullptr) {
         const char* err = ::dlerror();
@@ -239,6 +347,12 @@ void load_host() {
     require_egl("eglGetConfigAttrib", g_host.get_config_attrib);
     require_egl("eglCreateContext", g_host.create_context);
     require_egl("eglDestroyContext", g_host.destroy_context);
+    require_egl("eglCreateWindowSurface", g_host.create_window_surface);
+    if (!load_symbol(g_host.egl_handle, "eglCreatePlatformWindowSurface",
+                     g_host.create_platform_window_surface)) {
+        load_symbol(g_host.egl_handle, "eglCreatePlatformWindowSurfaceEXT",
+                    g_host.create_platform_window_surface);
+    }
     require_egl("eglCreatePbufferSurface", g_host.create_pbuffer_surface);
     require_egl("eglDestroySurface", g_host.destroy_surface);
     require_egl("eglMakeCurrent", g_host.make_current);
@@ -300,7 +414,7 @@ void load_host() {
 }
 
 bool ensure_host() {
-    enforce_environment();
+    ensure_environment();
     std::call_once(g_host_once, load_host);
     return g_host.loaded;
 }
@@ -310,9 +424,12 @@ struct SurfaceRecord {
     int mode = TONIC_GRAPHICS_MODE_MINIMAL;
     int target_width = 0;
     int target_height = 0;
+    int actual_width = 0;
+    int actual_height = 0;
     int virtual_width = 0;
     int virtual_height = 0;
     bool window_mapped = false;
+    bool os_window = false;
 };
 
 std::mutex g_state_mutex;
@@ -322,6 +439,8 @@ int g_virtual_height = TONIC_HEADLESS_DEFAULT_HEIGHT;
 int g_target_width = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
 int g_target_height = TONIC_HEADLESS_MINIMAL_TARGET_SIZE;
 bool g_skip_swaps = true;
+int g_host_window_width = 0;
+int g_host_window_height = 0;
 uint64_t g_swap_requests = 0;
 uint64_t g_swaps_performed = 0;
 uint64_t g_swaps_skipped = 0;
@@ -445,8 +564,10 @@ bool scale_default_framebuffer_rect(int32_t& x, int32_t& y, int32_t& width,
 }
 
 EGLSurface register_surface(EGLSurface host_surface, int mode, int target_width,
-                            int target_height, int virtual_width,
-                            int virtual_height, bool window_mapped) {
+                            int target_height, int actual_width,
+                            int actual_height, int virtual_width,
+                            int virtual_height, bool window_mapped,
+                            bool os_window) {
     auto* rec = new (std::nothrow) SurfaceRecord();
     if (rec == nullptr) {
         set_error("out of memory creating headless surface record");
@@ -456,9 +577,12 @@ EGLSurface register_surface(EGLSurface host_surface, int mode, int target_width,
     rec->mode = mode;
     rec->target_width = target_width;
     rec->target_height = target_height;
+    rec->actual_width = actual_width > 0 ? actual_width : target_width;
+    rec->actual_height = actual_height > 0 ? actual_height : target_height;
     rec->virtual_width = virtual_width;
     rec->virtual_height = virtual_height;
     rec->window_mapped = window_mapped;
+    rec->os_window = os_window;
     void* handle = static_cast<void*>(rec);
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -572,17 +696,69 @@ const ProcEntry kOurEglProcs[] = {
 
 extern "C" {
 
-EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
-    (void)display_id;
-    if (!ensure_host()) {
-        return nullptr;
+EGLDisplay choose_host_display() {
+    std::lock_guard<std::mutex> window_lock(g_window_mutex);
+    int selected_backend = TONIC_WINDOW_BACKEND_NONE;
+    uint32_t platform = kEglPlatformSurfacelessMesa;
+    void* native_display = nullptr;
+    if (g_windowed_allowed.load(std::memory_order_acquire)) {
+        if (!g_host_window.display_connected()) {
+            if (!g_host_window.connect_display()) {
+                std::fprintf(stderr,
+                             "[graphics] cpu-render display unavailable (%s); "
+                             "falling back to offscreen surfaceless rendering\n",
+                             g_host_window.last_error());
+            }
+        }
+        if (g_host_window.display_connected()) {
+            selected_backend = g_host_window.backend();
+            platform = g_host_window.egl_platform();
+            native_display = g_host_window.egl_native_display();
+            if (platform == 0) {
+                selected_backend = TONIC_WINDOW_BACKEND_NONE;
+            }
+        }
     }
+    if (selected_backend != TONIC_WINDOW_BACKEND_NONE) {
+        EGLDisplay display =
+            g_host.get_platform_display(platform, native_display, nullptr);
+        if (display != nullptr) {
+            g_selected_display_backend.store(selected_backend,
+                                             std::memory_order_release);
+            g_window_egl_display = display;
+            std::printf(
+                "[graphics] cpu-render display: %s%s\n",
+                selected_backend == TONIC_WINDOW_BACKEND_WAYLAND ? "wayland"
+                                                                 : "x11",
+                g_host.create_platform_window_surface != nullptr
+                    ? ""
+                    : " (legacy window surface path)");
+            std::fflush(stdout);
+            return display;
+        }
+        std::fprintf(stderr,
+                     "[graphics] cpu-render display setup failed; falling back "
+                     "to offscreen surfaceless rendering\n");
+        g_host_window.disconnect();
+        g_window_egl_display = nullptr;
+    }
+    g_selected_display_backend.store(TONIC_WINDOW_BACKEND_NONE,
+                                     std::memory_order_release);
+    g_window_egl_display = nullptr;
     EGLDisplay display = g_host.get_platform_display(
         kEglPlatformSurfacelessMesa, nullptr, nullptr);
     if (display == nullptr) {
         set_error("eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA) returned null");
     }
     return display;
+}
+
+EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
+    (void)display_id;
+    if (!ensure_host()) {
+        return nullptr;
+    }
+    return choose_host_display();
 }
 
 EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
@@ -593,7 +769,7 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_display,
     if (!ensure_host()) {
         return nullptr;
     }
-    return g_host.get_platform_display(kEglPlatformSurfacelessMesa, nullptr, nullptr);
+    return choose_host_display();
 }
 
 EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display,
@@ -612,7 +788,25 @@ EGLBoolean eglTerminate(EGLDisplay display) {
     if (!ensure_host()) {
         return kEglFalse;
     }
-    return g_host.terminate(display);
+    bool owns_window_display = false;
+    {
+        std::lock_guard<std::mutex> window_lock(g_window_mutex);
+        owns_window_display =
+            g_window_egl_display != nullptr && g_window_egl_display == display;
+        if (owns_window_display) {
+            g_window_egl_display = nullptr;
+        }
+    }
+    EGLBoolean ok = g_host.terminate(display);
+    if (owns_window_display) {
+        std::lock_guard<std::mutex> window_lock(g_window_mutex);
+        if (g_host_window.display_connected()) {
+            g_host_window.disconnect();
+        }
+        g_selected_display_backend.store(TONIC_WINDOW_BACKEND_NONE,
+                                         std::memory_order_release);
+    }
+    return ok;
 }
 
 EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
@@ -621,6 +815,9 @@ EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
     if (!ensure_host()) {
         return kEglFalse;
     }
+    const bool windowed_display =
+        g_selected_display_backend.load(std::memory_order_acquire) !=
+        TONIC_WINDOW_BACKEND_NONE;
     std::vector<EGLint> rewritten;
     bool has_surface_type = false;
     if (attrib_list != nullptr) {
@@ -629,10 +826,13 @@ EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
             EGLint value = p[1];
             if (key == kEglSurfaceType) {
                 has_surface_type = true;
-                // Surfaceless configs only advertise pbuffer surfaces. Guests
-                // ask for EGL_WINDOW_BIT because Android has windows; our
-                // eglCreateWindowSurface maps that to a pbuffer.
-                value = kEglPbufferBit;
+                if (!windowed_display) {
+                    // Surfaceless configs only advertise pbuffer surfaces.
+                    // Guests ask for EGL_WINDOW_BIT because Android has
+                    // windows; our offscreen eglCreateWindowSurface maps that
+                    // to a pbuffer.
+                    value = kEglPbufferBit;
+                }
             }
             rewritten.push_back(key);
             rewritten.push_back(value);
@@ -640,7 +840,8 @@ EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attrib_list,
     }
     if (!has_surface_type) {
         rewritten.push_back(kEglSurfaceType);
-        rewritten.push_back(kEglPbufferBit);
+        rewritten.push_back(windowed_display ? kEglWindowBit
+                                             : kEglPbufferBit);
     }
     rewritten.push_back(kEglNone);
     return g_host.choose_config(display, rewritten.data(), configs, config_size,
@@ -686,7 +887,6 @@ EGLBoolean eglDestroyContext(EGLDisplay display, EGLContext context) {
 EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
                                   EGLNativeWindowType win,
                                   const EGLint* attrib_list) {
-    (void)win;
     (void)attrib_list;
     if (!ensure_host()) {
         return nullptr;
@@ -704,19 +904,110 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
         target_width = g_target_width;
         target_height = g_target_height;
     }
-    EGLint pbuffer_attribs[] = {
-        kEglWidth, target_width,
-        kEglHeight, target_height,
-        kEglNone,
-    };
-    EGLSurface host_surface =
-        g_host.create_pbuffer_surface(display, config, pbuffer_attribs);
-    if (host_surface == nullptr) {
-        return nullptr;
+
+    EGLSurface host_surface = nullptr;
+    bool have_window = false;
+    bool os_window = false;
+    int actual_width = target_width;
+    int actual_height = target_height;
+
+    if (win != nullptr && mode == TONIC_GRAPHICS_MODE_CPU_RENDER) {
+        {
+            std::lock_guard<std::mutex> window_lock(g_window_mutex);
+            if (g_host_window.display_connected()) {
+                if (!g_host_window.has_window() &&
+                    !g_host_window.create_window(target_width, target_height,
+                                                 "Tonic")) {
+                    std::fprintf(stderr,
+                                 "[graphics] cpu-render window creation failed "
+                                 "(%s); using offscreen pbuffer\n",
+                                 g_host_window.last_error());
+                }
+                if (g_host_window.has_window()) {
+                    have_window = true;
+                    os_window = true;
+                    actual_width = g_host_window.width();
+                    actual_height = g_host_window.height();
+                    std::printf(
+                        "[graphics] window: backend=%s size=%dx%d (%s surface)\n",
+                        g_host_window.backend() == TONIC_WINDOW_BACKEND_WAYLAND
+                            ? "wayland"
+                            : "x11",
+                        actual_width, actual_height,
+                        g_host.create_platform_window_surface != nullptr
+                            ? "platform"
+                            : "legacy");
+                    std::fflush(stdout);
+                    if (g_host.create_platform_window_surface != nullptr) {
+                        if (g_host_window.backend() ==
+                            TONIC_WINDOW_BACKEND_X11) {
+                            unsigned long xid =
+                                g_host_window.x11_window_id();
+                            host_surface =
+                                g_host.create_platform_window_surface(
+                                    display, config, &xid, nullptr);
+                        } else {
+                            host_surface =
+                                g_host.create_platform_window_surface(
+                                    display, config,
+                                    g_host_window.egl_native_window(),
+                                    nullptr);
+                        }
+                    }
+                    if (host_surface == nullptr &&
+                        g_host.create_window_surface != nullptr) {
+                        host_surface = g_host.create_window_surface(
+                            display, config,
+                            static_cast<EGLNativeWindowType>(
+                                g_host_window.egl_native_window()),
+                            nullptr);
+                    }
+                    if (host_surface == nullptr) {
+                        set_error(
+                            "windowed eglCreateWindowSurface failed; check "
+                            "the display/EGL platform setup");
+                        os_window = false;
+                    }
+                }
+            }
+        }
     }
-    EGLSurface handle = register_surface(host_surface, mode, target_width,
-                                         target_height, virtual_width,
-                                         virtual_height, true);
+
+    if (host_surface == nullptr) {
+        EGLint pbuffer_attribs[] = {
+            kEglWidth, target_width,
+            kEglHeight, target_height,
+            kEglNone,
+        };
+        host_surface =
+            g_host.create_pbuffer_surface(display, config, pbuffer_attribs);
+        if (host_surface == nullptr) {
+            return nullptr;
+        }
+        if (mode == TONIC_GRAPHICS_MODE_CPU_RENDER && !have_window) {
+            std::printf(
+                "[graphics] offscreen cpu-render pbuffer %dx%d\n",
+                target_width, target_height);
+            std::fflush(stdout);
+        }
+        os_window = false;
+        actual_width = target_width;
+        actual_height = target_height;
+    }
+
+    if (os_window) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_host_window_width = actual_width;
+        g_host_window_height = actual_height;
+        g_target_width = actual_width;
+        g_target_height = actual_height;
+        target_width = actual_width;
+        target_height = actual_height;
+    }
+
+    EGLSurface handle = register_surface(
+        host_surface, mode, target_width, target_height, actual_width,
+        actual_height, virtual_width, virtual_height, true, os_window);
     if (handle == nullptr) {
         g_host.destroy_surface(display, host_surface);
     }
@@ -729,29 +1020,55 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay display, EGLConfig config,
         return nullptr;
     }
     int mode = TONIC_GRAPHICS_MODE_MINIMAL;
+    int default_width = 0;
+    int default_height = 0;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         mode = g_mode;
+        default_width = g_target_width;
+        default_height = g_target_height;
     }
     int requested_width = 0;
     int requested_height = 0;
+    bool has_width = false;
+    bool has_height = false;
+    std::vector<EGLint> rewritten;
     if (attrib_list != nullptr) {
         for (const EGLint* p = attrib_list; p[0] != kEglNone; p += 2) {
             if (p[0] == kEglWidth) {
                 requested_width = p[1];
+                has_width = true;
             } else if (p[0] == kEglHeight) {
                 requested_height = p[1];
+                has_height = true;
             }
+            rewritten.push_back(p[0]);
+            rewritten.push_back(p[1]);
         }
     }
-    EGLSurface host_surface =
-        g_host.create_pbuffer_surface(display, config, attrib_list);
+    if (requested_width <= 0) {
+        requested_width = default_width;
+    }
+    if (requested_height <= 0) {
+        requested_height = default_height;
+    }
+    if (!has_width) {
+        rewritten.push_back(kEglWidth);
+        rewritten.push_back(requested_width);
+    }
+    if (!has_height) {
+        rewritten.push_back(kEglHeight);
+        rewritten.push_back(requested_height);
+    }
+    rewritten.push_back(kEglNone);
+    EGLSurface host_surface = g_host.create_pbuffer_surface(
+        display, config, rewritten.data());
     if (host_surface == nullptr) {
         return nullptr;
     }
-    EGLSurface handle = register_surface(host_surface, mode, requested_width,
-                                         requested_height, requested_width,
-                                         requested_height, false);
+    EGLSurface handle = register_surface(
+        host_surface, mode, requested_width, requested_height, requested_width,
+        requested_height, requested_width, requested_height, false, false);
     if (handle == nullptr) {
         g_host.destroy_surface(display, host_surface);
     }
@@ -819,7 +1136,43 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     if (!ensure_host()) {
         return kEglFalse;
     }
+    invoke_frame_callback();
     pace_frame();
+
+    int window_width = 0;
+    int window_height = 0;
+    {
+        std::lock_guard<std::mutex> window_lock(g_window_mutex);
+        if (g_host_window.display_connected() && g_host_window.has_window()) {
+            g_host_window.pump_events();
+            window_width = g_host_window.width();
+            window_height = g_host_window.height();
+        }
+    }
+    if (window_width > 0 && window_height > 0) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (window_width != g_host_window_width ||
+            window_height != g_host_window_height) {
+            g_host_window_width = window_width;
+            g_host_window_height = window_height;
+            g_target_width = window_width;
+            g_target_height = window_height;
+            g_virtual_width = window_width;
+            g_virtual_height = window_height;
+            for (auto& entry : g_surfaces) {
+                SurfaceRecord* rec = entry.second;
+                if (rec != nullptr && rec->os_window) {
+                    rec->target_width = window_width;
+                    rec->target_height = window_height;
+                    rec->actual_width = window_width;
+                    rec->actual_height = window_height;
+                    rec->virtual_width = window_width;
+                    rec->virtual_height = window_height;
+                }
+            }
+        }
+    }
+
     EGLSurface host_surface = surface;
     bool skip = false;
     {
@@ -1059,10 +1412,9 @@ void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
     g_host.gl_scissor(x, y, width, height);
 }
 
-int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height,
-                                 int target_width, int target_height,
-                                 int skip_swaps, int draw_skip_mode,
-                                 int draw_skip_n, int target_fps) {
+int validate_tuning(int mode, int virtual_width, int virtual_height,
+                    int target_width, int target_height, int skip_swaps,
+                    int draw_skip_mode, int draw_skip_n, int target_fps) {
     if (mode != TONIC_GRAPHICS_MODE_MINIMAL &&
         mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
         set_error("invalid Tonic graphics mode");
@@ -1098,19 +1450,11 @@ int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height
         set_error("target_fps must be between 1 and 240");
         return -7;
     }
-    enforce_environment();
-    {
-        std::lock_guard<std::mutex> lock(g_state_mutex);
-        g_mode = mode;
-        g_virtual_width = virtual_width;
-        g_virtual_height = virtual_height;
-        g_target_width = target_width;
-        g_target_height = target_height;
-        g_skip_swaps = skip_swaps != 0;
-        g_swap_requests = 0;
-        g_swaps_performed = 0;
-        g_swaps_skipped = 0;
-    }
+    return 0;
+}
+
+void apply_policy_counters(int skip_swaps, int draw_skip_mode, int draw_skip_n,
+                           int target_fps) {
     g_draw_skip_mode.store(draw_skip_mode, std::memory_order_relaxed);
     g_draw_skip_n.store(draw_skip_mode == TONIC_DRAW_SKIP_EVERY_N ? draw_skip_n : 1,
                         std::memory_order_relaxed);
@@ -1123,6 +1467,128 @@ int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height
         g_pace_active = false;
         g_pace_next = std::chrono::steady_clock::time_point{};
     }
+    (void)skip_swaps;
+}
+
+int tonic_headless_egl_configure(int mode, int virtual_width, int virtual_height,
+                                 int target_width, int target_height,
+                                 int skip_swaps, int draw_skip_mode,
+                                 int draw_skip_n, int target_fps) {
+    int rc = validate_tuning(mode, virtual_width, virtual_height, target_width,
+                             target_height, skip_swaps, draw_skip_mode,
+                             draw_skip_n, target_fps);
+    if (rc != 0) {
+        return rc;
+    }
+    g_env_mode.store(mode, std::memory_order_release);
+    set_mode_environment(mode);
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_mode = mode;
+        g_virtual_width = virtual_width;
+        g_virtual_height = virtual_height;
+        g_target_width = target_width;
+        g_target_height = target_height;
+        g_skip_swaps = skip_swaps != 0;
+        g_swap_requests = 0;
+        g_swaps_performed = 0;
+        g_swaps_skipped = 0;
+    }
+    apply_policy_counters(skip_swaps, draw_skip_mode, draw_skip_n, target_fps);
+    g_last_error[0] = '\0';
+    return 0;
+}
+
+int tonic_headless_egl_apply_runtime_config(int mode, int virtual_width,
+                                            int virtual_height, int target_width,
+                                            int target_height, int skip_swaps,
+                                            int draw_skip_mode, int draw_skip_n,
+                                            int target_fps) {
+    int rc = validate_tuning(mode, virtual_width, virtual_height, target_width,
+                             target_height, skip_swaps, draw_skip_mode,
+                             draw_skip_n, target_fps);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!ensure_host()) {
+        return -10;
+    }
+    const int active_backend =
+        g_selected_display_backend.load(std::memory_order_acquire);
+    if (active_backend != TONIC_WINDOW_BACKEND_NONE) {
+        if (mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
+            set_error(
+                "SetMode minimal is unsupported while an OS-window EGL "
+                "display is active; recreate the display by restarting with "
+                "--graphics-mode minimal");
+            return -20;
+        }
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (target_width != g_target_width ||
+            target_height != g_target_height ||
+            virtual_width != g_virtual_width ||
+            virtual_height != g_virtual_height) {
+            set_error(
+                "changing render target or viewport dimensions with an "
+                "OS-window EGL display requires recreating the display; "
+                "restart with the new --render-size/--viewport");
+            return -21;
+        }
+        g_skip_swaps = skip_swaps != 0;
+        g_swap_requests = 0;
+        g_swaps_performed = 0;
+        g_swaps_skipped = 0;
+        apply_policy_counters(skip_swaps, draw_skip_mode, draw_skip_n,
+                              target_fps);
+        g_last_error[0] = '\0';
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        int effective_width = target_width;
+        int effective_height = target_height;
+        bool have_offscreen = false;
+        for (auto& entry : g_surfaces) {
+            SurfaceRecord* rec = entry.second;
+            if (rec == nullptr || rec->os_window) {
+                continue;
+            }
+            have_offscreen = true;
+            if (rec->actual_width > 0) {
+                effective_width = std::min(effective_width, rec->actual_width);
+            }
+            if (rec->actual_height > 0) {
+                effective_height = std::min(effective_height, rec->actual_height);
+            }
+        }
+        g_mode = mode;
+        g_virtual_width = virtual_width;
+        g_virtual_height = virtual_height;
+        g_target_width = have_offscreen ? effective_width : target_width;
+        g_target_height = have_offscreen ? effective_height : target_height;
+        g_skip_swaps = skip_swaps != 0;
+        g_swap_requests = 0;
+        g_swaps_performed = 0;
+        g_swaps_skipped = 0;
+        for (auto& entry : g_surfaces) {
+            SurfaceRecord* rec = entry.second;
+            if (rec == nullptr) {
+                continue;
+            }
+            rec->mode = mode;
+            if (!rec->os_window) {
+                rec->virtual_width = virtual_width;
+                rec->virtual_height = virtual_height;
+                const int actual_w =
+                    rec->actual_width > 0 ? rec->actual_width : target_width;
+                const int actual_h =
+                    rec->actual_height > 0 ? rec->actual_height : target_height;
+                rec->target_width = std::min(target_width, actual_w);
+                rec->target_height = std::min(target_height, actual_h);
+            }
+        }
+    }
+    apply_policy_counters(skip_swaps, draw_skip_mode, draw_skip_n, target_fps);
     g_last_error[0] = '\0';
     return 0;
 }
@@ -1251,6 +1717,79 @@ int tonic_headless_egl_read_frame_rgba(uint8_t* out, size_t out_len,
         *out_height = height;
     }
     return 0;
+}
+
+int tonic_headless_egl_frame_dimensions(int* out_width, int* out_height) {
+    if (!ensure_host()) {
+        return -10;
+    }
+    SurfaceRecord rec_copy;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_surfaces.find(t_current_draw);
+        if (it != g_surfaces.end() && it->second != nullptr) {
+            rec_copy = *it->second;
+            found = true;
+        }
+    }
+    if (!found || !rec_copy.window_mapped) {
+        set_error("no current headless window surface");
+        return -11;
+    }
+    if (rec_copy.mode != TONIC_GRAPHICS_MODE_CPU_RENDER) {
+        set_error("screenshots require cpu-render mode with a bound CPU frame");
+        return -12;
+    }
+    if (rec_copy.target_width <= 0 || rec_copy.target_height <= 0) {
+        set_error("invalid CPU render target dimensions");
+        return -13;
+    }
+    if (out_width != nullptr) {
+        *out_width = rec_copy.target_width;
+    }
+    if (out_height != nullptr) {
+        *out_height = rec_copy.target_height;
+    }
+    return 0;
+}
+
+void tonic_headless_egl_set_frame_callback(TonicFrameCallback callback,
+                                           void* user) {
+    std::lock_guard<std::mutex> lock(g_callback_mutex);
+    g_frame_callback = callback;
+    g_frame_callback_user = user;
+}
+
+int tonic_headless_egl_window_backend(void) {
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    if (!g_host_window.has_window()) {
+        return TONIC_WINDOW_BACKEND_NONE;
+    }
+    return g_host_window.backend();
+}
+
+int tonic_headless_egl_window_width(void) {
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    return g_host_window.has_window() ? g_host_window.width() : 0;
+}
+
+int tonic_headless_egl_window_height(void) {
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    return g_host_window.has_window() ? g_host_window.height() : 0;
+}
+
+unsigned long tonic_headless_egl_window_x11_id(void) {
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    return g_host_window.has_window() ? g_host_window.x11_window_id() : 0;
+}
+
+int tonic_headless_egl_poll_window_event(TonicWindowEvent* out) {
+    if (out == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    return g_host_window.poll_event(out);
 }
 
 const char* tonic_headless_egl_last_error(void) {

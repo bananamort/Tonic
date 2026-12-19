@@ -26,4 +26,14 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = parsed;
+    if let Ok(Some((resp, consumed))) = decode_frame::<ControlResponse>(data) {
+        if consumed == data.len() {
+            let _ = encode_frame(&resp);
+            let mut encoded = Vec::new();
+            if write_frame(&mut encoded, &resp).is_ok() {
+                let mut roundtrip = Cursor::new(&encoded);
+                let _ = read_frame::<_, ControlResponse>(&mut roundtrip);
+            }
+        }
+    }
 });

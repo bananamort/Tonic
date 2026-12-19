@@ -46,7 +46,7 @@ target_compile_options(logger PRIVATE -Wall -Wextra)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
                  ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
 
-add_library(tonic_egl_headless STATIC egl_headless.cpp)
+add_library(tonic_egl_headless STATIC egl_headless.cpp egl_window.cpp)
 target_link_libraries(tonic_egl_headless PUBLIC ${CMAKE_DL_LIBS} pthread)
 target_compile_options(tonic_egl_headless PRIVATE -Wall -Wextra)
 
@@ -126,4 +126,12 @@ if(TONIC_BUILD_NATIVE_TESTS)
   add_executable(tonic_foreign_alloc_test foreign_alloc_test.cpp foreign_alloc.cpp)
   target_compile_options(tonic_foreign_alloc_test PRIVATE -Wall -Wextra -UNDEBUG)
   add_test(NAME tonic_foreign_alloc_test COMMAND tonic_foreign_alloc_test)
+
+  add_executable(tonic_x11_test test_x11_window.cpp)
+  target_link_libraries(tonic_x11_test PRIVATE
+    tonic_egl_headless
+    ${CMAKE_DL_LIBS}
+    pthread)
+  target_compile_options(tonic_x11_test PRIVATE -Wall -Wextra -UNDEBUG)
+  add_test(NAME tonic_x11_test COMMAND tonic_x11_test)
 endif()

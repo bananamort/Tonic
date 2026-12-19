@@ -26,6 +26,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     libvulkan-dev \
     libvulkan1 \
+    libwayland-dev \
+    libwayland-egl1 \
+    libx11-dev \
+    libxkbcommon-dev \
     lld \
     llvm \
     mesa-utils \
@@ -34,6 +38,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     patch \
     pkg-config \
     vulkan-tools \
+    xauth \
+    xkb-data \
+    xvfb \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 

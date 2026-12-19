@@ -201,6 +201,7 @@ void test_minimal_egl() {
                                         1, TONIC_DRAW_SKIP_OFF, 1, 240) == 0);
     assert(tonic_headless_egl_target_width() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
     assert(tonic_headless_egl_target_height() == TONIC_HEADLESS_MINIMAL_TARGET_SIZE);
+    assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_NONE);
     assert(tonic_headless_egl_software_env_forced() == 1);
     const char* software = std::getenv("LIBGL_ALWAYS_SOFTWARE");
     assert(software != nullptr && std::strcmp(software, "1") == 0);
@@ -244,6 +245,7 @@ void test_cpu_render_egl() {
     assert(tonic_headless_egl_swaps_skipped() == 0);
 
     EglSession egl;
+    assert(tonic_headless_egl_window_backend() == TONIC_WINDOW_BACKEND_NONE);
     assert_surface_size(egl.display, egl.surface, 1280, 720);
     GlTestApi gl;
     assert_llvmpipe_gles3(gl);

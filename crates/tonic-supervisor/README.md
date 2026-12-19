@@ -46,9 +46,15 @@ tonic-supervisor --root /srv/tonic/instances list --json
 tonic-supervisor --root /srv/tonic/instances status alpha --json
 tonic-supervisor --root /srv/tonic/instances launch alpha --place-id 1818
 tonic-supervisor --root /srv/tonic/instances leave alpha
+tonic-supervisor --root /srv/tonic/instances screenshot alpha --json
 tonic-supervisor --root /srv/tonic/instances shutdown alpha
 tonic-supervisor --root /srv/tonic/instances stop
 ```
+
+`screenshot <name>` forwards to a running cpu-render worker and returns the
+owner-only (`0600`) PNG path, dimensions and byte count saved under
+`<root>/<name>/screenshots/` (`0700`); minimal workers refuse screenshots until
+their mode is switched to cpu-render.
 
 `tonic-supervisor --help` documents the full manifest and flags. Per-instance
 directories are `<root>/<name>/` (mode `0700`) with `flags.json`,

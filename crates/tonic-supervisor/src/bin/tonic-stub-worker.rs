@@ -12,14 +12,15 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tonic_core::ipc::{read_frame, write_frame, ControlRequest, ControlResponse, GraphicsMode};
+use tonic_core::png;
 
 const PROXY_ENV_VARS: [&str; 7] = [
     "TONIC_PROXY",
@@ -143,17 +144,22 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 struct Shared {
     stop: AtomicBool,
     started: Instant,
-    mode: GraphicsMode,
+    mode: Mutex<GraphicsMode>,
     fps: u16,
+    profile_dir: PathBuf,
     place_id: Mutex<Option<u64>>,
     state: Mutex<String>,
 }
 
 impl Shared {
+    fn mode(&self) -> GraphicsMode {
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn status(&self) -> ControlStatusFields {
         ControlStatusFields {
             pid: std::process::id(),
-            mode: self.mode,
+            mode: self.mode(),
             fps: self.fps,
             state: self.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             place_id: *self.place_id.lock().unwrap_or_else(|e| e.into_inner()),
@@ -324,7 +330,7 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant)
             }
         };
         let pid = std::process::id();
-        let mode = shared.mode;
+        let mode = shared.mode();
         let (response, stop_after) = match request {
             ControlRequest::Status => (shared.status().into_response(), false),
             ControlRequest::Launch { place_id, job_id } => {
@@ -346,18 +352,33 @@ fn handle_connection(mut stream: UnixStream, shared: &Shared, deadline: Instant)
                 *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
                 (ControlResponse::Ok { mode, pid }, false)
             }
-            ControlRequest::SetMode { .. } => (
-                ControlResponse::Error {
-                    message: "SetMode is not implemented yet (Phase 4)".into(),
-                },
-                false,
-            ),
-            ControlRequest::Screenshot => (
-                ControlResponse::Error {
-                    message: "Screenshot is not implemented yet (Phase 4)".into(),
-                },
-                false,
-            ),
+            ControlRequest::SetMode { mode: target } => {
+                *shared.mode.lock().unwrap_or_else(|e| e.into_inner()) = target;
+                (ControlResponse::Ok { mode: target, pid }, false)
+            }
+            ControlRequest::Screenshot => {
+                if shared.mode() != GraphicsMode::CpuRender {
+                    (
+                        ControlResponse::Error {
+                            message: "Screenshot requires cpu-render mode (current mode: minimal); switch with SetMode cpu-render first".into(),
+                        },
+                        false,
+                    )
+                } else {
+                    match save_stub_screenshot(&shared.profile_dir) {
+                        Ok((path, width, height, bytes)) => (
+                            ControlResponse::Screenshot {
+                                path,
+                                width,
+                                height,
+                                bytes,
+                            },
+                            false,
+                        ),
+                        Err(message) => (ControlResponse::Error { message }, false),
+                    }
+                }
+            }
             ControlRequest::Shutdown => {
                 *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = "stopped".into();
                 (ControlResponse::Ok { mode, pid }, true)
@@ -420,6 +441,74 @@ fn proxy_report(proxy: &str) -> ProxyVarReport {
         host: Some(proxy_host(proxy)),
         has_credentials: authority.contains('@'),
     }
+}
+
+static STUB_SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn save_stub_screenshot(profile_dir: &Path) -> Result<(String, u32, u32, u64), String> {
+    let dir = profile_dir.join("screenshots");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "screenshot path {} exists and is not a directory",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(&dir)
+                .map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(format!("inspect {}: {e}", dir.display())),
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("restrict {}: {e}", dir.display()))?;
+
+    const WIDTH: usize = 8;
+    const HEIGHT: usize = 6;
+    let mut rgba = Vec::with_capacity(WIDTH * HEIGHT * 4);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            rgba.extend_from_slice(&[(x * 32) as u8, (y * 40) as u8, 0x80, 0xff]);
+        }
+    }
+    let encoded = png::encode_rgba_png(WIDTH, HEIGHT, &rgba)?;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    for _ in 0..100 {
+        let seq = STUB_SCREENSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("screenshot-{millis}-{seq:04}.png"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(&encoded)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+                file.sync_all()
+                    .map_err(|e| format!("sync {}: {e}", path.display()))?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("restrict {}: {e}", path.display()))?;
+                return Ok((
+                    path.display().to_string(),
+                    WIDTH as u32,
+                    HEIGHT as u32,
+                    encoded.len() as u64,
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", path.display())),
+        }
+    }
+    Err("could not allocate a unique screenshot filename".into())
 }
 
 fn write_report(path: &Path, report: &EnvReport) -> Result<(), String> {
@@ -554,8 +643,9 @@ fn run() -> Result<i32, String> {
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         started: Instant::now(),
-        mode: args.mode,
+        mode: Mutex::new(args.mode),
         fps: args.fps,
+        profile_dir: profile_dir.clone(),
         place_id: Mutex::new(None),
         state: Mutex::new("idle".into()),
     });

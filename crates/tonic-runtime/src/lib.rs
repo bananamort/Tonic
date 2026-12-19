@@ -35,6 +35,7 @@ pub mod permissions;
 pub mod post_gate;
 pub mod profile;
 pub mod roblox_api;
+pub mod screenshot;
 mod secret_file;
 pub mod sha256;
 pub mod storage;

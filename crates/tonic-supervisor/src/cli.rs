@@ -36,6 +36,9 @@ commands:
       Send ControlRequest::Launch to one worker (place-id launches only).
   leave <name> [--root <dir>] [--socket <path>] [--json]
       Send ControlRequest::Leave to one worker.
+  screenshot <name> [--root <dir>] [--socket <path>] [--json]
+      Ask one cpu-render worker to save an owner-only PNG under
+      <profile>/screenshots/ and return its path, dimensions and byte count.
   shutdown <name> [--root <dir>] [--socket <path>] [--json]
       Ask one worker to shut down over IPC and mark it stopped so `always`
       does not respawn it.
@@ -215,6 +218,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "status" => cmd_status(parsed),
         "launch" => cmd_launch(parsed),
         "leave" => cmd_leave(parsed),
+        "screenshot" => cmd_screenshot(parsed),
         "shutdown" => cmd_shutdown(parsed),
         "stop" => cmd_stop(parsed),
         other => Err(format!("unknown command {other:?}")),
@@ -355,6 +359,13 @@ fn cmd_leave(parsed: Parsed) -> Result<i32, String> {
     Ok(print_response(&response, parsed.json))
 }
 
+fn cmd_screenshot(parsed: Parsed) -> Result<i32, String> {
+    let name = require_one_name(&parsed)?;
+    let socket = client_socket(&parsed)?;
+    let response = send_admin(&socket, &AdminRequest::Screenshot { name })?;
+    Ok(print_response(&response, parsed.json))
+}
+
 fn cmd_shutdown(parsed: Parsed) -> Result<i32, String> {
     let name = require_one_name(&parsed)?;
     let socket = client_socket(&parsed)?;
@@ -421,6 +432,15 @@ fn print_control_response(response: &ControlResponse) -> i32 {
                 rss_kib.map_or_else(|| "n/a".into(), |r| r.to_string()),
                 peak_rss_kib.map_or_else(|| "n/a".into(), |r| r.to_string())
             );
+            0
+        }
+        ControlResponse::Screenshot {
+            path,
+            width,
+            height,
+            bytes,
+        } => {
+            println!("screenshot path={path} width={width} height={height} bytes={bytes}");
             0
         }
         ControlResponse::Error { message } => {
@@ -570,6 +590,7 @@ mod tests {
             "never",
             "on-failure",
             "always",
+            "screenshot",
         ] {
             assert!(USAGE.contains(needle), "usage missing {needle:?}");
         }

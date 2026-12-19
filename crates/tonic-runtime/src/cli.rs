@@ -24,6 +24,10 @@ engine options:
   --join-url <url>             roblox:// or roblox-player:// link to deliver
   --cookie-env <VAR>           environment variable holding .ROBLOSECURITY
   --graphics-mode <mode>       minimal | cpu-render (default: minimal)
+      minimal is strictly offscreen/surfaceless. cpu-render uses Mesa
+      llvmpipe in an X11/Wayland window when DISPLAY or WAYLAND_DISPLAY is
+      available, otherwise offscreen with screenshot readback. LIBGL_ALWAYS_SOFTWARE=1
+      is forced in every mode; no GPU is used.
   --fps <N>                    target FPS for scheduler + native pacing, 1..=240 (default: 5)
   --viewport <WxH>             virtual viewport reported to the engine (default: 1280x720)
   --render-size <WxH>          explicit render target (default: 64x64 minimal, viewport cpu-render)
@@ -37,6 +41,12 @@ engine options:
   --run <secs>                 seconds to pump ALooper after handover (default: 15)
   --host-libc                  resolve libc from the host (diagnostic only)
   --report-unimplemented       print stub and unimplemented-gap reports on exit
+
+control socket operations:
+  Status, Launch, Leave, SetMode (live minimal <-> offscreen cpu-render where
+  the current EGL display allows; an active OS window refuses minimal and asks
+  for a restart), Screenshot (cpu-render only; PNG saved owner-only under
+  <profile>/screenshots/), Shutdown.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

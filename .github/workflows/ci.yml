@@ -89,8 +89,12 @@ jobs:
                 -DCMAKE_CXX_COMPILER=clang++ \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DTONIC_BUILD_NATIVE_TESTS=ON
-              cmake --build /tmp/build-native --target tonic_native_test tonic_headless_test tonic_foreign_alloc_test
-              ctest --test-dir /tmp/build-native --output-on-failure
+              cmake --build /tmp/build-native --target tonic_native_test tonic_headless_test tonic_foreign_alloc_test tonic_x11_test
+              ctest --test-dir /tmp/build-native --output-on-failure -E "tonic_x11_test"
+              mkdir -p /tmp/.X11-unix 2>/dev/null || true
+              chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+              TONIC_X11_REQUIRE=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+                ctest --test-dir /tmp/build-native -R "^tonic_x11_test$" --output-on-failure
             '
 
       - name: Rust workspace tests and tonic-runtime smoke
@@ -108,4 +112,8 @@ jobs:
             bash -euo pipefail -c '
               cargo test --workspace --locked
               cargo run -p tonic-runtime --locked
+              mkdir -p /tmp/.X11-unix 2>/dev/null || true
+              chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+              TONIC_X11_REQUIRE=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+                cargo test -p tonic-runtime --locked --test phase4_x11 -- --test-threads=1 --nocapture
             '

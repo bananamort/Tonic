@@ -2,15 +2,18 @@
 //!
 //! A background thread serves length-prefixed JSON [`ControlRequest`] frames
 //! from `tonic_core::ipc` without sleeping or blocking the ALooper pump.
-//! Commands only set existing atomic hooks (`game_launch::request_join`,
+//! Commands set existing atomic hooks (`game_launch::request_join`,
 //! `game_launch::request_leave`, `looper::request_quit`); the pump applies
-//! them on its own thread. Phase 4 operations (`SetMode`, `Screenshot`)
-//! return clear errors instead of crashing or pretending to work.
+//! them on its own thread. Phase 4 adds live `SetMode` policy switching on
+//! offscreen displays (refusing OS-window transitions honestly) and
+//! `Screenshot` capture serviced on the EGL/render thread and written as an
+//! owner-only PNG under `<profile>/screenshots/`.
 //!
 //! The socket is owner-only (`0600`), replaces only a stale unconnectable
 //! socket, and is unlinked when the server is dropped on clean engine exit.
 
 use crate::graphics::{mode_label, GraphicsConfig};
+use crate::screenshot::ScreenshotInfo;
 use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -25,6 +28,7 @@ const MAX_CONTROL_CONNECTIONS: usize = 8;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
 const READ_SLICE_TIMEOUT: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Structured process state returned by [`ControlRequest::Status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +69,8 @@ pub trait ControlBackend: Send + Sync + 'static {
     fn pid(&self) -> u32;
     fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String>;
     fn leave(&self) -> Result<(), String>;
+    fn set_mode(&self, mode: GraphicsMode) -> Result<(), String>;
+    fn screenshot(&self) -> Result<ScreenshotInfo, String>;
     fn shutdown(&self) -> Result<(), String>;
 }
 
@@ -115,21 +121,30 @@ pub fn resolve_socket_path(profile_dir: &Path, override_path: Option<&Path>) -> 
         .unwrap_or_else(|| profile_dir.join("control.sock"))
 }
 
-/// The real runtime backend: reads process telemetry and sets the existing
+/// The real runtime backend: reads process telemetry, applies live graphics
+/// policy changes, schedules render-thread screenshots, and sets the existing
 /// game-launch/looper atomic hooks.
 pub struct RuntimeBackend {
-    mode: GraphicsMode,
-    fps: u16,
+    config: Mutex<GraphicsConfig>,
+    profile_dir: PathBuf,
     started: Instant,
 }
 
 impl RuntimeBackend {
     pub fn new(config: &GraphicsConfig) -> Self {
+        Self::with_profile_dir(config, crate::profile::active())
+    }
+
+    pub fn with_profile_dir(config: &GraphicsConfig, profile_dir: PathBuf) -> Self {
         Self {
-            mode: config.mode,
-            fps: config.fps,
+            config: Mutex::new(*config),
+            profile_dir,
             started: Instant::now(),
         }
+    }
+
+    fn current_config(&self) -> GraphicsConfig {
+        *self.config.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -146,10 +161,11 @@ impl ControlBackend for RuntimeBackend {
             }
         }
         let proc = crate::perf::self_status();
+        let config = self.current_config();
         ControlStatus {
             pid: std::process::id(),
-            mode: self.mode,
-            fps: self.fps,
+            mode: config.mode,
+            fps: config.fps,
             state,
             place_id,
             uptime_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -159,7 +175,7 @@ impl ControlBackend for RuntimeBackend {
     }
 
     fn mode(&self) -> GraphicsMode {
-        self.mode
+        self.current_config().mode
     }
 
     fn pid(&self) -> u32 {
@@ -183,6 +199,53 @@ impl ControlBackend for RuntimeBackend {
         Ok(())
     }
 
+    fn set_mode(&self, mode: GraphicsMode) -> Result<(), String> {
+        let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let current = *guard;
+        if current.mode == mode {
+            return Ok(());
+        }
+        let old_default = match current.mode {
+            GraphicsMode::Minimal => (
+                crate::graphics::MINIMAL_TARGET_SIZE,
+                crate::graphics::MINIMAL_TARGET_SIZE,
+            ),
+            GraphicsMode::CpuRender => (current.viewport_width, current.viewport_height),
+        };
+        let new_default = match mode {
+            GraphicsMode::Minimal => (
+                crate::graphics::MINIMAL_TARGET_SIZE,
+                crate::graphics::MINIMAL_TARGET_SIZE,
+            ),
+            GraphicsMode::CpuRender => (current.viewport_width, current.viewport_height),
+        };
+        let (target_width, target_height) =
+            if (current.target_width, current.target_height) != old_default {
+                (current.target_width, current.target_height)
+            } else {
+                new_default
+            };
+        let mut next = current;
+        next.mode = mode;
+        next.target_width = target_width;
+        next.target_height = target_height;
+        next.skip_swaps = mode == GraphicsMode::Minimal;
+        crate::graphics::apply_runtime_config(&next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    fn screenshot(&self) -> Result<ScreenshotInfo, String> {
+        let mode = self.mode();
+        if mode != GraphicsMode::CpuRender {
+            return Err(format!(
+                "Screenshot requires cpu-render mode (current mode: {}); switch with SetMode cpu-render first or start with --graphics-mode cpu-render",
+                mode_label(mode)
+            ));
+        }
+        crate::screenshot::request_capture(&self.profile_dir, SCREENSHOT_TIMEOUT)
+    }
+
     fn shutdown(&self) -> Result<(), String> {
         note_state("shutting_down");
         crate::android::looper::request_quit();
@@ -204,21 +267,28 @@ fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlRe
             Ok(()) => (ok(), false),
             Err(message) => (ControlResponse::Error { message }, false),
         },
-        ControlRequest::SetMode { mode } => (
-            ControlResponse::Error {
-                message: format!(
-                    "SetMode is not implemented yet (Phase 4): cannot switch to {} while running; restart with --graphics-mode",
-                    mode_label(mode)
-                ),
-            },
-            false,
-        ),
-        ControlRequest::Screenshot => (
-            ControlResponse::Error {
-                message: "Screenshot is not implemented yet (Phase 4): no PNG capture in the headless runtime yet".into(),
-            },
-            false,
-        ),
+        ControlRequest::SetMode { mode: target } => match backend.set_mode(target) {
+            Ok(()) => (
+                ControlResponse::Ok {
+                    mode: backend.mode(),
+                    pid: backend.pid(),
+                },
+                false,
+            ),
+            Err(message) => (ControlResponse::Error { message }, false),
+        },
+        ControlRequest::Screenshot => match backend.screenshot() {
+            Ok(info) => (
+                ControlResponse::Screenshot {
+                    path: info.path,
+                    width: info.width,
+                    height: info.height,
+                    bytes: info.bytes,
+                },
+                false,
+            ),
+            Err(message) => (ControlResponse::Error { message }, false),
+        },
         ControlRequest::Shutdown => match backend.shutdown() {
             Ok(()) => (ok(), true),
             Err(message) => (ControlResponse::Error { message }, false),
@@ -423,16 +493,21 @@ mod tests {
 
     struct FakeBackend {
         calls: Mutex<Vec<String>>,
+        mode: Mutex<GraphicsMode>,
     }
 
     impl FakeBackend {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                mode: Mutex::new(GraphicsMode::CpuRender),
             })
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+        fn current_mode(&self) -> GraphicsMode {
+            *self.mode.lock().unwrap()
         }
     }
 
@@ -440,7 +515,7 @@ mod tests {
         fn status(&self) -> ControlStatus {
             ControlStatus {
                 pid: 4242,
-                mode: GraphicsMode::CpuRender,
+                mode: self.current_mode(),
                 fps: 12,
                 state: "in_game".into(),
                 place_id: Some(1818),
@@ -450,7 +525,7 @@ mod tests {
             }
         }
         fn mode(&self) -> GraphicsMode {
-            GraphicsMode::CpuRender
+            self.current_mode()
         }
         fn pid(&self) -> u32 {
             4242
@@ -468,6 +543,27 @@ mod tests {
         fn leave(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("leave".into());
             Ok(())
+        }
+        fn set_mode(&self, mode: GraphicsMode) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("set_mode:{}", mode_label(mode)));
+            *self.mode.lock().unwrap() = mode;
+            Ok(())
+        }
+        fn screenshot(&self) -> Result<ScreenshotInfo, String> {
+            let mode = self.current_mode();
+            if mode != GraphicsMode::CpuRender {
+                return Err("Screenshot requires cpu-render mode (current mode: minimal)".into());
+            }
+            self.calls.lock().unwrap().push("screenshot".into());
+            Ok(ScreenshotInfo {
+                path: "/tmp/tonic-fake-screenshot.png".into(),
+                width: 64,
+                height: 64,
+                bytes: 1234,
+            })
         }
         fn shutdown(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("shutdown".into());
@@ -550,19 +646,43 @@ mod tests {
             request(&path, &ControlRequest::Leave),
             ControlResponse::Ok { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             request(
                 &path,
                 &ControlRequest::SetMode {
                     mode: GraphicsMode::Minimal
                 }
             ),
-            ControlResponse::Error { message } if message.contains("Phase 4")
-        ));
+            ControlResponse::Ok {
+                mode: GraphicsMode::Minimal,
+                pid: 4242,
+            }
+        );
         assert!(matches!(
             request(&path, &ControlRequest::Screenshot),
-            ControlResponse::Error { message } if message.contains("Phase 4")
+            ControlResponse::Error { message } if message.contains("cpu-render")
         ));
+        assert_eq!(
+            request(
+                &path,
+                &ControlRequest::SetMode {
+                    mode: GraphicsMode::CpuRender
+                }
+            ),
+            ControlResponse::Ok {
+                mode: GraphicsMode::CpuRender,
+                pid: 4242,
+            }
+        );
+        assert_eq!(
+            request(&path, &ControlRequest::Screenshot),
+            ControlResponse::Screenshot {
+                path: "/tmp/tonic-fake-screenshot.png".into(),
+                width: 64,
+                height: 64,
+                bytes: 1234,
+            }
+        );
         assert_eq!(
             request(&path, &ControlRequest::Shutdown),
             ControlResponse::Ok {
@@ -570,7 +690,17 @@ mod tests {
                 pid: 4242,
             }
         );
-        assert_eq!(backend.calls(), vec!["launch:1818", "leave", "shutdown"]);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "launch:1818",
+                "leave",
+                "set_mode:minimal",
+                "set_mode:cpu-render",
+                "screenshot",
+                "shutdown"
+            ]
+        );
         server.shutdown();
         assert!(!path.exists(), "clean shutdown must unlink the socket");
         let _ = std::fs::remove_dir_all(&dir);
@@ -712,5 +842,8 @@ mod tests {
         let err = backend.launch(1818, Some(String::new())).unwrap_err();
         assert!(err.contains("job_id"), "{err}");
         assert!(backend.leave().is_err());
+        let err = backend.screenshot().unwrap_err();
+        assert!(err.contains("cpu-render"), "{err}");
+        assert_eq!(backend.mode(), GraphicsMode::Minimal);
     }
 }
