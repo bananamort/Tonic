@@ -197,7 +197,7 @@ unsigned long tonic_read_tls_canary(void) {
     let relocs_bytes = std::fs::read(&relocs_so).expect("read relocs so");
     let info = tonic_linker_sys::inspect_elf(&relocs_bytes).expect("valid aarch64 ELF");
     assert_eq!(info.machine, 183, "EM_AARCH64");
-    assert_eq!(info.type, 3, "ET_DYN");
+    assert_eq!(info.elf_type, 3, "ET_DYN");
     assert_eq!(info.has_relr, 1, "packed RELR dynamic tags expected");
 
     let tls_desc_src = write_source(
