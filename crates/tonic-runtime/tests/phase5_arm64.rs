@@ -380,9 +380,10 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     extern "C" {
         fn cordial_host_once_probe() -> usize;
     }
-    // SAFETY: calls std::call_once on a no-op and reads the calling thread's
-    // TP+40 word, proving host libstdc++ TLS no longer aliases bionic slot 5.
     assert_eq!(
+        // SAFETY: calls std::call_once on a no-op and reads the calling
+        // thread's TP+40 word, proving host libstdc++ TLS no longer aliases
+        // bionic slot 5.
         unsafe { cordial_host_once_probe() } as u64,
         host_guard,
         "std::call_once must not clobber bionic slot 5"
