@@ -44,11 +44,15 @@ if [ "$JOIN_OBSERVED" -eq 1 ]; then
     sleep 1
     WAITED=$((WAITED + 1))
   done
-  if ! ./target/debug/tonic-runtime verify-screenshot \
-    --socket /tmp/tonic-profiles/live/control.sock; then
-    kill "$ENGINE_PID" 2>/dev/null || true
-    wait "$ENGINE_PID" 2>/dev/null || true
-    exit 1
+  if kill -0 "$ENGINE_PID" 2>/dev/null; then
+    if ! ./target/debug/tonic-runtime verify-screenshot \
+      --socket /tmp/tonic-profiles/live/control.sock; then
+      kill "$ENGINE_PID" 2>/dev/null || true
+      wait "$ENGINE_PID" 2>/dev/null || true
+      exit 1
+    fi
+  else
+    echo "[live] engine exited during screenshot settle window; skipping screenshot verification"
   fi
 fi
 

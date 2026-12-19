@@ -244,7 +244,13 @@ pub fn inspect_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
         .and_then(|row| (height as usize).checked_mul(row))
         .ok_or_else(|| "PNG scanline buffer size overflow".to_string())?;
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, scanline_len)
-        .map_err(|_| "PNG IDAT zlib inflate failed or exceeded scanline size".to_string())?;
+        .map_err(|err| {
+            if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+                "PNG IDAT zlib inflate exceeded scanline size".to_string()
+            } else {
+                "PNG IDAT zlib inflate failed".to_string()
+            }
+        })?;
     if raw.len() != scanline_len {
         return Err(format!(
             "PNG scanline data is {} bytes, expected {scanline_len}",
