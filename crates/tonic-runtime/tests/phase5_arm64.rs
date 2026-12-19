@@ -4,9 +4,10 @@
 //!
 //! Runs only on aarch64 Linux. Compiles real aarch64 shared objects with
 //! clang and loads them through Tonic's ported bionic linker: relative,
-//! absolute, GOT/PLT, IRELATIVE and packed RELR relocations; TLSDESC,
-//! TLS_TPREL64 (initial-exec), and traditional DTPMOD/DTPREL TLS; and the
-//! shared TPIDR_EL0 slot-5 stack canary.
+//! absolute, GOT/PLT and IRELATIVE relocations in a RELA fixture, packed RELR
+//! in an lld-linked fixture (Ubuntu 24.04's GNU ld predates aarch64 DT_RELR);
+//! TLSDESC, TLS_TPREL64 (initial-exec), and traditional DTPMOD/DTPREL TLS; and
+//! the shared TPIDR_EL0 slot-5 stack canary.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -170,7 +171,6 @@ unsigned long tonic_read_tls_canary(void) {
         .arg("-nostdlib")
         .arg("-fno-stack-protector")
         .arg("-Wl,-soname,libtonic_arm64_relocs.so")
-        .arg("-Wl,-z,pack-relative-relocs")
         .arg("-o")
         .arg(&relocs_so)
         .arg(&relocs_src)
@@ -198,7 +198,48 @@ unsigned long tonic_read_tls_canary(void) {
     let info = tonic_linker_sys::inspect_elf(&relocs_bytes).expect("valid aarch64 ELF");
     assert_eq!(info.machine, 183, "EM_AARCH64");
     assert_eq!(info.elf_type, 3, "ET_DYN");
-    assert_eq!(info.has_relr, 1, "packed RELR dynamic tags expected");
+
+    // Ubuntu 24.04 ships binutils 2.42, whose aarch64 GNU ld support for
+    // DT_RELR only landed in 2.43, so link the RELR fixture with lld.
+    let relr_src = write_source(
+        dir,
+        "relr.c",
+        r#"
+static int tonic_relr_values[4] = {43, 47, 53, 59};
+int* tonic_relr_ptrs[4] = {
+    &tonic_relr_values[0],
+    &tonic_relr_values[1],
+    &tonic_relr_values[2],
+    &tonic_relr_values[3],
+};
+int tonic_relr_sum(void) {
+    return *tonic_relr_ptrs[0] + *tonic_relr_ptrs[1] +
+           *tonic_relr_ptrs[2] + *tonic_relr_ptrs[3];
+}
+"#,
+    );
+    let relr_so = dir.join("libtonic_arm64_relr.so");
+    let mut cmd = Command::new("clang");
+    cmd.current_dir(dir)
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-nostdlib")
+        .arg("-fno-stack-protector")
+        .arg("-fuse-ld=lld")
+        .arg("-Wl,-soname,libtonic_arm64_relr.so")
+        .arg("-Wl,-z,pack-relative-relocs")
+        .arg("-o")
+        .arg(&relr_so)
+        .arg(&relr_src);
+    run(&mut cmd);
+    let relr_bytes = std::fs::read(&relr_so).expect("read relr so");
+    let relr_info = tonic_linker_sys::inspect_elf(&relr_bytes).expect("valid aarch64 RELR ELF");
+    assert_eq!(relr_info.machine, 183, "EM_AARCH64");
+    assert_eq!(relr_info.elf_type, 3, "ET_DYN");
+    assert_eq!(
+        relr_info.has_relr, 1,
+        "DT_RELR dynamic tag expected in lld-linked fixture"
+    );
 
     let tls_desc_src = write_source(
         dir,
@@ -357,6 +398,18 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     // SAFETY: guest export has signature int(int).
     let call_ifunc: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(call_ifunc) };
     assert_eq!(call_ifunc(5), 16);
+
+    let relr_lib =
+        tonic_linker_sys::dlopen(&relr_so.display().to_string(), tonic_linker_sys::RTLD_NOW)
+            .expect("dlopen RELR fixture");
+    let relr_sum = relr_lib.symbol("tonic_relr_sum").expect("relr_sum");
+    // SAFETY: guest export has signature int(void).
+    let relr_sum: extern "C" fn() -> i32 = unsafe { std::mem::transmute(relr_sum) };
+    assert_eq!(
+        relr_sum(),
+        43 + 47 + 53 + 59,
+        "packed RELR addresses applied"
+    );
 
     let read_imported_guard = relocs
         .symbol("tonic_read_imported_guard")
