@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,7 +51,7 @@ using XDisplay = void*;
 using XWindow = unsigned long;
 using XAtom = unsigned long;
 
-struct XInputEvent {
+struct XKeyEvent {
     int type;
     unsigned long serial;
     int send_event;
@@ -64,7 +65,43 @@ struct XInputEvent {
     int x_root;
     int y_root;
     unsigned int state;
-    unsigned int detail;
+    unsigned int keycode;
+    int same_screen;
+};
+
+struct XButtonEvent {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void* display;
+    unsigned long window;
+    unsigned long root;
+    unsigned long subwindow;
+    unsigned long time;
+    int x;
+    int y;
+    int x_root;
+    int y_root;
+    unsigned int state;
+    unsigned int button;
+    int same_screen;
+};
+
+struct XMotionEvent {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void* display;
+    unsigned long window;
+    unsigned long root;
+    unsigned long subwindow;
+    unsigned long time;
+    int x;
+    int y;
+    int x_root;
+    int y_root;
+    unsigned int state;
+    char is_hint;
     int same_screen;
 };
 
@@ -96,6 +133,35 @@ struct XExposeEvent {
     int height;
     int count;
 };
+
+struct XClientMessageEvent {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void* display;
+    unsigned long window;
+    unsigned long message_type;
+    int format;
+    long data[5];
+};
+
+// Xlib's LP64 event ABI is identical on x86_64 and aarch64 Linux. These
+// assertions keep the hand-declared dlopen-side layouts honest without pulling
+// X11 headers into the core translation unit.
+static_assert(sizeof(unsigned long) == 8, "Xlib LP64 requires 8-byte unsigned long");
+static_assert(sizeof(XKeyEvent) == 96, "unexpected XKeyEvent size");
+static_assert(sizeof(XButtonEvent) == 96, "unexpected XButtonEvent size");
+static_assert(sizeof(XMotionEvent) == 96, "unexpected XMotionEvent size");
+static_assert(offsetof(XMotionEvent, same_screen) == 88,
+              "unexpected XMotionEvent same_screen offset");
+static_assert(offsetof(XConfigureEvent, above) == 72,
+              "unexpected XConfigureEvent above offset");
+static_assert(offsetof(XClientMessageEvent, message_type) == 40,
+              "unexpected XClientMessageEvent message_type offset");
+static_assert(offsetof(XClientMessageEvent, format) == 48,
+              "unexpected XClientMessageEvent format offset");
+static_assert(offsetof(XClientMessageEvent, data) == 56,
+              "unexpected XClientMessageEvent data offset");
 
 struct XlibApi {
     void* handle = nullptr;
@@ -1392,9 +1458,9 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
         case 4:  // ButtonPress
         case 5:  // ButtonRelease
         {
-            const auto* ev = reinterpret_cast<const XInputEvent*>(buf);
+            const auto* ev = reinterpret_cast<const XButtonEvent*>(buf);
             const bool press = type == 4;
-            const unsigned int button = ev->detail;
+            const unsigned int button = ev->button;
             if (button >= 4 && button <= 7) {
                 if (press) {
                     if (button == 4) push_scroll(0.0f, 1.0f);
@@ -1420,7 +1486,7 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
         }
         case 6:  // MotionNotify
         {
-            const auto* ev = reinterpret_cast<const XInputEvent*>(buf);
+            const auto* ev = reinterpret_cast<const XMotionEvent*>(buf);
             pointer_x = ev->x;
             pointer_y = ev->y;
             push_pointer_motion(pointer_x, pointer_y);
@@ -1429,13 +1495,13 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
         case 2:  // KeyPress
         case 3:  // KeyRelease
         {
-            const auto* ev = reinterpret_cast<const XInputEvent*>(buf);
+            const auto* ev = reinterpret_cast<const XKeyEvent*>(buf);
             const XlibApi& x = xlib_api();
             char text[8] = {};
             unsigned long keysym = 0;
             int n = 0;
             if (x.lookup_string != nullptr) {
-                n = x.lookup_string(const_cast<XInputEvent*>(ev), text,
+                n = x.lookup_string(const_cast<XKeyEvent*>(ev), text,
                                     sizeof(text), &keysym, nullptr);
             }
             uint32_t mods = 0;
@@ -1444,7 +1510,7 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
             if ((ev->state & 0x4u) != 0) mods |= TONIC_MOD_CTRL;
             if ((ev->state & 0x8u) != 0) mods |= TONIC_MOD_ALT;
             const int32_t evdev =
-                ev->detail >= 8 ? static_cast<int32_t>(ev->detail) - 8 : 0;
+                ev->keycode >= 8 ? static_cast<int32_t>(ev->keycode) - 8 : 0;
             const int32_t unicode =
                 type == 2 && n == 1
                     ? static_cast<int32_t>(
@@ -1480,11 +1546,9 @@ void HostWindow::Impl::handle_x11_event(const unsigned char* buf) {
         }
         case 33:  // ClientMessage
         {
-            unsigned long message_type = 0;
-            unsigned long protocol = 0;
-            std::memcpy(&message_type, buf + 40, sizeof(message_type));
-            std::memcpy(&protocol, buf + 56, sizeof(protocol));
-            if (message_type == wm_protocols && protocol == wm_delete_window) {
+            const auto* ev = reinterpret_cast<const XClientMessageEvent*>(buf);
+            if (ev->message_type == wm_protocols &&
+                static_cast<unsigned long>(ev->data[0]) == wm_delete_window) {
                 TonicWindowEvent out{};
                 out.type = TONIC_WINDOW_EVENT_CLOSE;
                 push_event(out);

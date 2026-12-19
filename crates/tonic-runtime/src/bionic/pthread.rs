@@ -1208,6 +1208,12 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
             ($name, $fn as *const () as *mut c_void)
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // native/thread_trace.cpp references this exported attr resolver
+        // weakly; keep a strong reference here so the final binary retains it.
+        let _ = std::hint::black_box(cordial_pthread_attr_real as usize);
+    }
     // `mut` is only needed for the aarch64 extension below; unused on x86_64.
     #[allow(unused_mut)]
     let mut v = vec![
@@ -1924,6 +1930,45 @@ mod tests {
             real_hi: AtomicU32::new(0),
             _reserved: [0; 7],
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_wrappers_do_not_overrun_bionic_storage() {
+        // glibc's mutex is 48 bytes and its attr 64, while bionic's are 40 and
+        // 56. A canary immediately after each bionic-sized object catches any
+        // wrapper that hands glibc the caller's undersized storage directly.
+        const CANARY: u64 = 0x5A5A_A5A5_DEAD_BEEF;
+        #[repr(C)]
+        struct Guarded<const N: usize> {
+            storage: [u64; N],
+            canary: u64,
+        }
+
+        let mut mutex = Guarded::<5> {
+            storage: [0; 5],
+            canary: CANARY,
+        };
+        let m = mutex.storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(mutex_init(m, std::ptr::null()), 0);
+        assert_eq!(mutex_lock(m), 0);
+        assert_eq!(mutex_trylock(m), 16, "EBUSY on a held normal mutex");
+        assert_eq!(mutex_unlock(m), 0);
+        assert_eq!(mutex_destroy(m), 0);
+        assert_eq!(mutex.canary, CANARY);
+
+        let mut attr = Guarded::<7> {
+            storage: [0; 7],
+            canary: CANARY,
+        };
+        let a = attr.storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(attr_init(a), 0);
+        assert_eq!(attr_setstacksize(a, 1 << 20), 0);
+        let mut got = 0usize;
+        assert_eq!(attr_getstacksize(a, &mut got), 0);
+        assert_eq!(got, 1 << 20);
+        assert_eq!(attr_destroy(a), 0);
+        assert_eq!(attr.canary, CANARY);
     }
 
     #[cfg(target_arch = "aarch64")]

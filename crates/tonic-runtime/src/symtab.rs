@@ -277,6 +277,7 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pread",
     "pread64",
     "printf",
+    "pthread_atfork",
     "pthread_attr_destroy",
     "pthread_attr_getstack",
     "pthread_attr_init",
@@ -286,7 +287,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pthread_condattr_destroy",
     "pthread_condattr_init",
     "pthread_condattr_setclock",
-    "pthread_create",
     "pthread_detach",
     "pthread_equal",
     "pthread_exit",
@@ -427,7 +427,32 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "writev",
 ];
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+const SAFE_HOST_LIBC: &[&str] = &[
+    "pthread_atfork",
+    "pthread_condattr_destroy",
+    "pthread_condattr_init",
+    "pthread_condattr_setclock",
+    "pthread_detach",
+    "pthread_equal",
+    "pthread_exit",
+    "pthread_getschedparam",
+    "pthread_join",
+    "pthread_kill",
+    "pthread_mutexattr_destroy",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_settype",
+    "pthread_rwlock_destroy",
+    "pthread_rwlock_init",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_unlock",
+    "pthread_rwlock_wrlock",
+    "pthread_self",
+    "pthread_setname_np",
+    "pthread_setschedparam",
+];
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SAFE_HOST_LIBC: &[&str] = &[];
 
 fn is_safe_host_libc(symbol: &str) -> bool {
@@ -1192,6 +1217,45 @@ mod tests {
             let start = find_entry(&table, "libc.so", start).unwrap().address;
             let stop = find_entry(&table, "libc.so", stop).unwrap().address;
             assert_eq!(start, stop, "empty linker set must have equal bounds");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn aarch64_pthread_imports_resolve_without_stubs() {
+        assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
+        let table = build(false, &Default::default());
+        for (symbol, _) in SYMBOLS
+            .iter()
+            .filter(|(symbol, _)| symbol.starts_with("pthread_"))
+        {
+            let entry = find_entry(&table, "libc.so", symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from libc.so"));
+            assert_ne!(
+                entry.source,
+                Source::Stub,
+                "{symbol} resolved to a generated stub on aarch64"
+            );
+            assert!(!entry.address.is_null(), "{symbol} has a null address");
+        }
+        for symbol in [
+            "pthread_create",
+            "pthread_mutex_lock",
+            "pthread_attr_init",
+            "pthread_getattr_np",
+            "pthread_once",
+        ] {
+            let entry = find_entry(&table, "libc.so", symbol).expect("pthread symbol");
+            assert_eq!(entry.source, Source::Tonic, "{symbol}");
+        }
+        for symbol in [
+            "pthread_atfork",
+            "pthread_rwlock_init",
+            "pthread_mutexattr_settype",
+            "pthread_join",
+        ] {
+            let entry = find_entry(&table, "libc.so", symbol).expect("pthread symbol");
+            assert_eq!(entry.source, Source::Host, "{symbol}");
         }
     }
 

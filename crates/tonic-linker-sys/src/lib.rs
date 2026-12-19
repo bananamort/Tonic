@@ -114,6 +114,21 @@ pub fn init() {
     init_linker();
 }
 
+/// Initialize Tonic's guest ELF TLS blocks for the calling host thread.
+///
+/// Guest threads created through Tonic's bionic `pthread_create` override get
+/// this automatically; this hook is for host-created threads that are about to
+/// execute guest `R_AARCH64_TLS_TPREL64` (initial-exec) accesses directly.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub fn init_guest_tls_for_current_thread() {
+    extern "C" {
+        fn tonic_tls_init_thread();
+    }
+    // SAFETY: copies the loaded modules' TLS templates into the calling
+    // thread's reserve and touches no pointers owned by Rust.
+    unsafe { tonic_tls_init_thread() };
+}
+
 /// Register a virtual library: an soname that exists only as the symbol table
 /// given here.
 pub fn register(name: &str, symbols: &[(String, *mut c_void)]) -> Result<Library, String> {

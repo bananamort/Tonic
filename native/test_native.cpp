@@ -3,13 +3,22 @@
 #include "log.h"
 
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
 #include <jni.h>
+#include <pthread.h>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#if defined(__aarch64__)
+// Measured host glibc aarch64 layouts: 48-byte mutex / 64-byte attr versus
+// bionic's 40 / 56-byte objects wrapped by crates/tonic-runtime/src/bionic/pthread.rs.
+static_assert(sizeof(pthread_mutex_t) == 48, "unexpected glibc aarch64 pthread_mutex_t size");
+static_assert(sizeof(pthread_attr_t) == 64, "unexpected glibc aarch64 pthread_attr_t size");
+#endif
 
 extern "C" {
 void tonic_linker_init();
@@ -191,6 +200,16 @@ int main() {
     assert(tonic_headless_egl_configure(
                TONIC_GRAPHICS_MODE_MINIMAL, 1280, 720, 0, 64,
                1, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
+
+#if defined(__aarch64__)
+    // bionic's TLS_SLOT_STACK_GUARD is slot 5; glibc/aarch64 keeps its
+    // stack canary at the same TPIDR_EL0 + 40 offset.
+    uintptr_t tp = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    assert(tp != 0);
+    const uintptr_t guard = reinterpret_cast<const uintptr_t*>(tp)[5];
+    assert(guard != 0);
+#endif
 
     std::printf("tonic_native_test: ok\n");
     return 0;

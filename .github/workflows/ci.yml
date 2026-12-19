@@ -7,8 +7,37 @@ on:
 
 jobs:
   linux-cpu-container:
-    runs-on: ubuntu-24.04
+    name: linux-cpu-container (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
+      - name: Verify runner architecture (4 KB pages on arm64)
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          pagesize="$(getconf PAGESIZE)"
+          echo "runner arch=${arch} pagesize=${pagesize}"
+          case "${{ matrix.arch }}" in
+            x86_64)
+              test "$arch" = "x86_64"
+              ;;
+            arm64)
+              test "$arch" = "aarch64"
+              test "$pagesize" = "4096"
+              ;;
+            *)
+              echo "unsupported matrix arch: ${{ matrix.arch }}" >&2
+              exit 1
+              ;;
+          esac
+
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
         with:
@@ -22,9 +51,9 @@ jobs:
         with:
           context: .
           load: true
-          tags: tonic-ci:latest
-          cache-from: type=gha,scope=tonic-ci
-          cache-to: type=gha,scope=tonic-ci,mode=max
+          tags: tonic-ci:${{ matrix.arch }}
+          cache-from: type=gha,scope=tonic-ci-${{ matrix.arch }}
+          cache-to: type=gha,scope=tonic-ci-${{ matrix.arch }},mode=max
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
@@ -32,9 +61,9 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ matrix.arch }}-cargo-
 
       - name: Mesa CPU driver check (surfaceless EGL + Vulkan summary)
         run: |
@@ -48,8 +77,11 @@ jobs:
             -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            tonic-ci:latest \
+            tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
+              echo "=== Container toolchain ==="
+              uname -m
+              getconf PAGESIZE
               echo "=== Verify CPU-only / no /dev/dri ==="
               test ! -e /dev/dri
               LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless eglinfo -p surfaceless -B
@@ -65,7 +97,7 @@ jobs:
             -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            tonic-ci:latest \
+            tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
               cargo fmt --all -- --check
               cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -82,7 +114,7 @@ jobs:
             -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            tonic-ci:latest \
+            tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
               cmake -S native -B /tmp/build-native -G Ninja \
                 -DCMAKE_C_COMPILER=clang \
@@ -108,7 +140,7 @@ jobs:
             -v "${{ runner.temp }}/cargo-home:/cargo-home" \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            tonic-ci:latest \
+            tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
               cargo test --workspace --locked
               cargo run -p tonic-runtime --locked

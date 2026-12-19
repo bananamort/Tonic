@@ -35,6 +35,7 @@ fn main() {
         &[
             "0001-map-engine-text-read-only",
             "0005-parse-relr-dynamic-tags",
+            "0006-host-tls-aarch64",
         ],
     );
 

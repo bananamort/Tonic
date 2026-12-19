@@ -1060,4 +1060,104 @@ mod tests {
         assert!(!within(Path::new(""), Path::new("../libroblox.so")));
         assert!(!within(Path::new(""), Path::new("lib/../../elsewhere")));
     }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn arm64_v8a_apk_pipeline_uses_arm64_entry_versions_and_rejects_wrong_abi() {
+        assert_eq!(HOST_ABI, "arm64-v8a");
+        assert_eq!(host_abi(), "arm64-v8a");
+        assert_eq!(LIBRARY_IN_APK, "lib/arm64-v8a/libroblox.so");
+        assert_eq!(host_library_entry(), "lib/arm64-v8a/libroblox.so");
+        assert!(abi_matches_host("arm64-v8a"));
+        assert!(!abi_matches_host("x86_64"));
+
+        let apk = written(
+            "arm64",
+            &build(|w| {
+                w.start_file(
+                    "AndroidManifest.xml",
+                    SimpleFileOptions::default().unix_permissions(0o644),
+                )
+                .unwrap();
+                w.write_all(b"manifest").unwrap();
+                w.start_file(
+                    "lib/arm64-v8a/libroblox.so",
+                    SimpleFileOptions::default().unix_permissions(0o644),
+                )
+                .unwrap();
+                w.write_all(b"\x7fELF arm64 engine").unwrap();
+                w.start_file(
+                    "lib/x86_64/libroblox.so",
+                    SimpleFileOptions::default().unix_permissions(0o644),
+                )
+                .unwrap();
+                w.write_all(b"\x7fELF decoy x86_64").unwrap();
+            }),
+        );
+        assert!(holds(&apk, LIBRARY_IN_APK).unwrap());
+        // The decoy exists too, so `holds` for it is true; extraction still
+        // only ever reads the host ABI's fixed entry path.
+        assert!(holds(&apk, "lib/x86_64/libroblox.so").unwrap());
+
+        let cache = apk.parent().unwrap().join("cache");
+        assert!(matches!(
+            extract_versioned(&apk, "x86_64", "1.2.3", &cache),
+            Err(Refusal::WrongAbi { abi, host })
+                if abi == "x86_64" && host == "arm64-v8a"
+        ));
+        let out = extract_versioned(&apk, "arm64-v8a", "2.740.0.927", &cache).unwrap();
+        assert_eq!(
+            out,
+            cache
+                .join("arm64-v8a")
+                .join("2.740.0.927")
+                .join("libroblox.so")
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"\x7fELF arm64 engine");
+        assert!(
+            !cache.join("x86_64").exists(),
+            "nothing may land in the wrong ABI cache"
+        );
+
+        // A second version gets its own directory, while a same-named x86_64
+        // cache entry is left untouched: cache keys are (arch, version).
+        let foreign = cache.join("x86_64").join("2.740.0.927");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("libroblox.so"), b"foreign x86_64").unwrap();
+        let second = extract_versioned(&apk, "arm64-v8a", "2.741.0.1000", &cache).unwrap();
+        assert_ne!(out, second);
+        assert_eq!(std::fs::read(&second).unwrap(), b"\x7fELF arm64 engine");
+        assert_eq!(
+            std::fs::read(foreign.join("libroblox.so")).unwrap(),
+            b"foreign x86_64"
+        );
+        assert_eq!(
+            cache::recorded_version(out.parent().unwrap()).as_deref(),
+            Some("2.740.0.927")
+        );
+        assert_eq!(
+            cache::recorded_version(second.parent().unwrap()).as_deref(),
+            Some("2.741.0.1000")
+        );
+
+        // Signing verification is mandatory before extraction: the unsigned
+        // fixture is refused and no cache directory is created.
+        let verified_cache = apk.parent().unwrap().join("verified-cache");
+        let err = extract_versioned_verified(
+            &apk,
+            HOST_ABI,
+            "2.740.0.927",
+            &verified_cache,
+            &crate::apk_signature::pinned(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("sign") || err.contains("certificate") || err.contains("archive"),
+            "{err}"
+        );
+        assert!(
+            !verified_cache.join(HOST_ABI).exists(),
+            "unsigned APK must be refused before extraction"
+        );
+    }
 }

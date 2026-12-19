@@ -700,6 +700,17 @@ mod tests {
     }
 
     #[test]
+    fn epoll_event_matches_glibc_layout_for_this_architecture() {
+        // glibc's bits/epoll.h packs epoll_event only on x86_64 (12 bytes);
+        // aarch64 uses the natural 16-byte layout. Getting this wrong reads
+        // every event at the wrong stride/offset without failing to compile.
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(std::mem::size_of::<EpollEvent>(), 12);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(std::mem::size_of::<EpollEvent>(), 16);
+    }
+
+    #[test]
     fn a_readable_fd_is_reported_with_its_ident() {
         let looper = Looper::prepare().expect("looper");
         let mut fds = [0; 2];

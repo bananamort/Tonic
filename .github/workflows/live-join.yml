@@ -33,6 +33,14 @@ on:
         options:
           - minimal
           - cpu-render
+      arch:
+        description: "Runner architecture for live-join (x86_64 or arm64)"
+        required: false
+        type: choice
+        default: "x86_64"
+        options:
+          - x86_64
+          - arm64
       apk_url:
         description: "Optional HTTPS APK URL (otherwise use the APKPure mirror)"
         required: false
@@ -50,15 +58,16 @@ on:
       - '.github/workflows/live-join.yml'
 
 concurrency:
-  group: live-join-${{ github.ref }}
+  group: live-join-${{ github.event.inputs.arch || 'x86_64' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   live-join:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event.inputs.arch || 'x86_64') == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
+      LIVE_JOIN_ARCH: ${{ github.event.inputs.arch || 'x86_64' }}
       ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
       WG_CONF: ${{ secrets.WG_CONF }}
       # TONIC_PROXY only covers Rust's ureq HTTP fetches; libroblox.so needs
@@ -77,16 +86,36 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Verify live-join runner architecture and page size
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          pagesize="$(getconf PAGESIZE)"
+          echo "live-join arch=${LIVE_JOIN_ARCH} runner=${arch} pagesize=${pagesize}"
+          case "${LIVE_JOIN_ARCH}" in
+            x86_64)
+              test "$arch" = "x86_64"
+              ;;
+            arm64)
+              test "$arch" = "aarch64"
+              test "$pagesize" = "4096"
+              ;;
+            *)
+              echo "unsupported live-join arch: ${LIVE_JOIN_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
         with:
           path: |
             ${{ runner.temp }}/cargo-home
             target
-          key: ${{ runner.os }}-live-join-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-live-join-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-live-join-
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-live-join-
+            ${{ runner.os }}-${{ github.event.inputs.arch || 'x86_64' }}-cargo-
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -101,9 +130,9 @@ jobs:
           load: true
           tags: tonic-live:latest
           cache-from: |
-            type=gha,scope=tonic-ci
-            type=gha,scope=tonic-live
-          cache-to: type=gha,scope=tonic-live,mode=max
+            type=gha,scope=tonic-ci-${{ github.event.inputs.arch || 'x86_64' }}
+            type=gha,scope=tonic-live-${{ github.event.inputs.arch || 'x86_64' }}
+          cache-to: type=gha,scope=tonic-live-${{ github.event.inputs.arch || 'x86_64' }},mode=max
           provenance: false
 
       - name: Fetch verified APK, boot headless engine, print sanitized diagnostics
@@ -133,6 +162,7 @@ jobs:
             -e GRAPHICS_MODE \
             -e APK_URL \
             -e HOST_LIBC \
+            -e LIVE_JOIN_ARCH \
             -e ALL_PROXY="${TONIC_PROXY:-}" \
             -e HTTP_PROXY="${TONIC_PROXY:-}" \
             -e HTTPS_PROXY="${TONIC_PROXY:-}" \
@@ -144,6 +174,7 @@ jobs:
             -w /work \
             tonic-live:latest \
             bash -euo pipefail -c '
+              echo "[live] arch=${LIVE_JOIN_ARCH:-x86_64} pagesize=$(getconf PAGESIZE)"
               if [ -z "${ROBLOX_COOKIE:-}" ]; then
                 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
                   echo "[live] ROBLOX_COOKIE secret unavailable; skipping PR live-join check"

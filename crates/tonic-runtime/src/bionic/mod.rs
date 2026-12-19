@@ -18,6 +18,7 @@
 
 use crate::ffi_util::{borrow_request, lossy_or_null, write_response};
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod pthread;
 pub mod signal;
@@ -108,12 +109,27 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     // OpenSL ES. Data symbols, so a missing one fails the DT_NEEDED walk rather
     // than the first audio call — see `opensles_overrides`.
     v.extend(opensles_overrides());
+    // `pthread_create`, with the aarch64 bionic attr translation and guest TLS
+    // initialization in native/thread_trace.cpp.
+    v.extend(thread_overrides());
+    // Guest ELF TLS under the global-dynamic / traditional model. On aarch64
+    // the guest's `__tls_get_addr` import must reach the linker's per-thread
+    // host-TP TLS blocks, not glibc's unrelated DTV.
+    #[cfg(target_arch = "aarch64")]
+    v.push(f!("__tls_get_addr", bionic_tls_get_addr));
     if std::env::var_os("CORDIAL_TRACE_PATHS").is_some() {
         extern "C" {
             fn cordial_set_path_trace(on: c_int);
         }
         // SAFETY: sets one bool in system_paths.cpp.
         unsafe { cordial_set_path_trace(1) };
+    }
+    if std::env::var_os("CORDIAL_TRACE_THREADS").is_some() {
+        extern "C" {
+            fn cordial_set_thread_trace(on: c_int);
+        }
+        // SAFETY: sets one bool in thread_trace.cpp.
+        unsafe { cordial_set_thread_trace(1) };
     }
     // A silent abort costs more debugging time than these wrappers cost anything.
     v.extend(trace::always_on());
@@ -136,11 +152,13 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
 pub fn data_overrides() -> Vec<(&'static str, *mut c_void)> {
     static LINKER_SET_EMPTY: u8 = 0;
     let empty = std::ptr::addr_of!(LINKER_SET_EMPTY) as *mut c_void;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let host_guard = host_stack_chk_guard();
+        STACK_CHK_GUARD.store(host_guard, Ordering::Relaxed);
+    }
     vec![
-        (
-            "__stack_chk_guard",
-            std::ptr::addr_of!(STACK_CHK_GUARD) as *mut c_void,
-        ),
+        ("__stack_chk_guard", STACK_CHK_GUARD.as_ptr() as *mut c_void),
         ("__sF", std::ptr::addr_of!(LEGACY_SF) as *mut c_void),
         ("__start_ls_rbx_dyninit1", empty),
         ("__stop_ls_rbx_dyninit1", empty),
@@ -216,13 +234,40 @@ const LEGACY_FILE_SIZE: usize = 152;
 /// The stack canary. Its value is arbitrary as long as it is stable for the
 /// process: the function prologue and epilogue compare against the same word.
 /// Low byte zero is the usual convention — it terminates string copies.
-static STACK_CHK_GUARD: usize = 0x0011_2233_4455_6600usize.to_le();
+///
+/// On aarch64 host glibc keeps its process-wide stack guard at TPIDR_EL0 + 40,
+/// which is also bionic's TLS slot 5. `data_overrides()` copies that value
+/// here so guest code reading the import and guest code reading slot 5 agree;
+/// `stack_chk_guard()` reads slot 5 directly.
+static STACK_CHK_GUARD: AtomicUsize = AtomicUsize::new(0x0011_2233_4455_6600usize.to_le());
+
+#[cfg(target_arch = "aarch64")]
+fn host_stack_chk_guard() -> usize {
+    let tp: usize;
+    // SAFETY: reading TPIDR_EL0 has no memory side effects; `nostack` keeps the
+    // stack pointer untouched.
+    unsafe {
+        std::arch::asm!("mrs {tp}, tpidr_el0", tp = out(reg) tp, options(nostack, preserves_flags));
+    }
+    // SAFETY: TPIDR_EL0 points at the thread's TCB; bionic's arm64
+    // TLS_SLOT_STACK_GUARD (slot 5) and glibc's stack_guard both live at +40.
+    unsafe { std::ptr::read_volatile((tp + 5 * std::mem::size_of::<usize>()) as *const usize) }
+}
 
 /// The canary's value. An arm64 guest reads it from TLS slot 5 as well as
 /// through the `__stack_chk_guard` import, and bionic keeps the two equal;
 /// so does the translator, which is why it asks here.
 pub fn stack_chk_guard() -> u64 {
-    STACK_CHK_GUARD as u64
+    #[cfg(target_arch = "aarch64")]
+    {
+        let host = host_stack_chk_guard();
+        STACK_CHK_GUARD.store(host, Ordering::Relaxed);
+        host as u64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        STACK_CHK_GUARD.load(Ordering::Relaxed) as u64
+    }
 }
 
 extern "C" {
@@ -1296,6 +1341,30 @@ pub fn system_path_overrides() -> Vec<(&'static str, *mut c_void)> {
         fn cordial_system_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_system_symbols)
+}
+
+/// `pthread_create` — `native/thread_trace.cpp`.
+///
+/// On x86_64 this is a pass-through unless `CORDIAL_TRACE_THREADS=1`. On
+/// aarch64 it also translates bionic's 56-byte `pthread_attr_t` for glibc's
+/// 64-byte one and initializes the new thread's guest TLS blocks before the
+/// start routine runs.
+pub fn thread_overrides() -> Vec<(&'static str, *mut c_void)> {
+    extern "C" {
+        fn cordial_thread_symbols(count: *mut usize) -> *const Symbol;
+    }
+    symbol_table(cordial_thread_symbols)
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn bionic_tls_get_addr(index: *const c_void) -> *mut c_void {
+    extern "C" {
+        fn tonic_tls_get_addr(index: *const c_void) -> *mut c_void;
+    }
+    // SAFETY: `index` is the guest's TlsIndex pointer, preserved by the
+    // linker's host-TP TLS registry; the linker returns the current thread's
+    // block address plus offset.
+    unsafe { tonic_tls_get_addr(index) }
 }
 
 /// `libEGL.so` — Tonic's surfaceless EGL adapter (`native/egl_headless.cpp`).
