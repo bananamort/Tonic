@@ -189,6 +189,20 @@ mod tests {
     }
 
     #[test]
+    fn high_bit_response_bytes_round_trip_through_c_char_pointer() {
+        // The copy crosses *mut c_char; on aarch64 Linux c_char is u8 while on
+        // x86_64 it is i8, and every byte including 0x80..0xff must survive.
+        let bytes = [0x80u8, 0xC3, 0xA9, 0xFF, 0];
+        let mut out = [0u8; 5];
+        assert!(write_response(
+            &bytes,
+            out.as_mut_ptr() as *mut c_char,
+            out.len()
+        ));
+        assert_eq!(out, bytes);
+    }
+
+    #[test]
     fn a_response_too_large_for_the_buffer_is_refused_not_truncated() {
         let body = CString::new("this will not fit").unwrap();
         let bytes = body.as_bytes_with_nul();

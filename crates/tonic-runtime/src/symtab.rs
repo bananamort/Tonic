@@ -67,31 +67,60 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// host even when blanket `--host-libc` is off.
 ///
 /// The full bionic-to-glibc surface is larger than this list, and blanket
-/// `--host-libc` stays refused because types that really diverge (`struct sigaction`,
-/// `sigset_t`, `sem_t`, `statvfs`, `pthread_mutex_t` on aarch64) would silently
-/// overrun. These are the x86_64 LP64 calls whose scalar/pointer/string arguments
-/// or shared kernel layouts agree between the two libcs, measured against
-/// `third_party/mcpelauncher-linker/bionic/libc/include` and Ubuntu 24.04 glibc.
-/// Entries are unmasked: none is also in Tonic's override tables, the
-/// linker-provided `dl*` set, the path-redirect, signal, semaphore, netdb or
-/// allocator shims, or legacy stdio/FORTIFY wrappers. Keeping the list free of
-/// entries that only ordering currently hides means removing or disabling an
-/// override can never silently promote an ABI-divergent call to the host. On
-/// other architectures the list is empty until the same per-type check is done.
+/// `--host-libc` stays refused because types that really diverge (`struct
+/// sigaction`, `sigset_t`, `sem_t`, `pthread_mutex_t`/`pthread_attr_t` on
+/// aarch64, `struct termios`) would silently overrun. These are the LP64 calls
+/// whose scalar/pointer/string arguments or shared layouts agree between
+/// bionic (`third_party/mcpelauncher-linker/bionic/libc/include`) and Ubuntu
+/// 24.04 glibc 2.39 on both x86_64 and aarch64. Entries are unmasked: none is
+/// also in Tonic's override tables, the linker-provided `dl*` set, the
+/// path-redirect, signal, semaphore, netdb or allocator shims, or legacy
+/// stdio/FORTIFY wrappers. Keeping the list free of entries that only ordering
+/// currently hides means removing or disabling an override can never silently
+/// promote an ABI-divergent call to the host. On other architectures the list
+/// is empty until the same per-type check is done.
 ///
-/// Deliberately absent: the `__FD_*_chk`/`__sendto_chk` wrappers with no host
-/// symbol, signal-sets/sigaction (handled by `bionic::signal`), and non-libc
-/// hooks. `setjmp`/`longjmp` are mapped to glibc's `_setjmp`/`_longjmp`
-/// instead: glibc's full `jmp_buf` is 200 bytes against bionic's 88, while
-/// `_setjmp` stores its 64-byte register set plus the mask flag in 68 bytes.
-/// The host pair does not restore the signal mask bionic's `setjmp` saves, so
-/// that difference is recorded here rather than hidden behind the alias.
-#[cfg(target_arch = "x86_64")]
+/// Audited exclusions and aarch64 deltas (`cfg` below marks entries kept
+/// x86_64-only):
+/// * `tcgetattr`/`tcsetattr`: excluded on both `x86_64` and `aarch64`. Bionic's
+///   `struct termios` is 36 bytes on both (NCCS 19, no `c_ispeed`/`c_ospeed`);
+///   glibc 2.39's is 60 bytes on both (NCCS 32 plus the speed fields), so host
+///   forwarding would write or read 24 bytes past the guest's buffer.
+/// * `__fwrite_chk`: not exported by glibc 2.39 aarch64.
+/// * `pthread_atfork`, `pthread_attr_*`, `pthread_getattr_np`, and the five
+///   `pthread_mutex_*` entry points: overridden on aarch64 in
+///   `bionic/pthread.rs` for bionic's 40-byte mutex / 56-byte attr layouts.
+///
+/// Checked matching on aarch64: `struct stat` (128 B), `epoll_event` (16 B),
+/// `dirent` (280 B, `d_name` at 19), `sysinfo` (112 B), `utsname` (390 B),
+/// `passwd` (48 B), `msghdr` (56 B), `mmsghdr` (64 B), `sched_param` (4 B),
+/// `tm` (56 B), `lconv` (96 B), `utimbuf`/`timeval` (16 B), `option` (32 B),
+/// `flock` (32 B), `ldiv_t`/`in6_addr` (16 B), `mbstate_t` (8 B), `va_list`
+/// (32 B), and `pthread_rwlock_t` (56 B; bionic aligns 4 vs glibc 8, but
+/// `pthread_rwlock_init` uses only normal `q`/`x` zero stores within 56 B and
+/// all rwlock atomics/exclusives are 32-bit), plus 8-byte
+/// `pthread_mutexattr_t`/`pthread_condattr_t` (guest storage is at least as
+/// large and aligned as glibc's). Variadic calls (`printf` family, `ioctl`,
+/// `fcntl`, `prctl`, `syscall`, `syslog`) use the same AAPCS64/LP64 register
+/// and `va_list` conventions; bionic's `ioctl` int request zero-extends to
+/// glibc's unsigned long and `fcntl` shares the 32-byte `struct flock`.
+///
+/// `setjmp`/`longjmp` are mapped to glibc's `_setjmp`/`_longjmp` instead:
+/// glibc's full `jmp_buf` is 312 bytes on aarch64 (200 on x86_64) against
+/// bionic's 256 (88), while `_setjmp` writes only the 22-register set plus the
+/// 4-byte mask flag (180 bytes on aarch64; 68 on x86_64), within bionic's
+/// buffer; `_longjmp` reads only that prefix unless a mask was saved (never by
+/// `_setjmp`). The host pair does not restore the signal mask bionic's
+/// `setjmp` saves, so that difference is recorded here rather than hidden
+/// behind the alias.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SAFE_HOST_LIBC: &[&str] = &[
     "_Exit",
     "__ctype_get_mb_cur_max",
     "__cxa_atexit",
     "__cxa_finalize",
+    // Not exported by glibc 2.39 aarch64.
+    #[cfg(target_arch = "x86_64")]
     "__fwrite_chk",
     "__memcpy_chk",
     "__memmove_chk",
@@ -277,27 +306,41 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pread",
     "pread64",
     "printf",
+    // aarch64 overrides these in bionic/pthread.rs (bionic mutex/attr sizes).
+    #[cfg(target_arch = "x86_64")]
+    "pthread_atfork",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_destroy",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_getstack",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_init",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_setdetachstate",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_setschedparam",
+    #[cfg(target_arch = "x86_64")]
     "pthread_attr_setstacksize",
     "pthread_condattr_destroy",
     "pthread_condattr_init",
     "pthread_condattr_setclock",
-    "pthread_create",
     "pthread_detach",
     "pthread_equal",
     "pthread_exit",
+    #[cfg(target_arch = "x86_64")]
     "pthread_getattr_np",
     "pthread_getschedparam",
     "pthread_join",
     "pthread_kill",
+    #[cfg(target_arch = "x86_64")]
     "pthread_mutex_destroy",
+    #[cfg(target_arch = "x86_64")]
     "pthread_mutex_init",
+    #[cfg(target_arch = "x86_64")]
     "pthread_mutex_lock",
+    #[cfg(target_arch = "x86_64")]
     "pthread_mutex_trylock",
+    #[cfg(target_arch = "x86_64")]
     "pthread_mutex_unlock",
     "pthread_mutexattr_destroy",
     "pthread_mutexattr_init",
@@ -392,8 +435,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "tanf",
     "tanh",
     "tanhf",
-    "tcgetattr",
-    "tcsetattr",
     "time",
     "timerfd_create",
     "timerfd_settime",
@@ -427,7 +468,7 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "writev",
 ];
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SAFE_HOST_LIBC: &[&str] = &[];
 
 fn is_safe_host_libc(symbol: &str) -> bool {
@@ -435,7 +476,8 @@ fn is_safe_host_libc(symbol: &str) -> bool {
 }
 
 /// The host libc symbol to use when a bionic name differs. `setjmp`/`longjmp`
-/// must avoid glibc's 200-byte full `jmp_buf`; see [`SAFE_HOST_LIBC`].
+/// must avoid glibc's full `jmp_buf` (312 bytes aarch64, 200 x86_64) and use
+/// `_setjmp`/`_longjmp` instead; see [`SAFE_HOST_LIBC`].
 fn host_libc_symbol(symbol: &str) -> &str {
     match symbol {
         "setjmp" => "_setjmp",
@@ -1196,10 +1238,49 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
+    fn aarch64_pthread_imports_resolve_without_stubs() {
+        assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
+        let table = build(false, &Default::default());
+        for (symbol, _) in SYMBOLS
+            .iter()
+            .filter(|(symbol, _)| symbol.starts_with("pthread_"))
+        {
+            let entry = find_entry(&table, "libc.so", symbol)
+                .unwrap_or_else(|| panic!("{symbol} missing from libc.so"));
+            assert_ne!(
+                entry.source,
+                Source::Stub,
+                "{symbol} resolved to a generated stub on aarch64"
+            );
+            assert!(!entry.address.is_null(), "{symbol} has a null address");
+        }
+        for symbol in [
+            "pthread_create",
+            "pthread_mutex_lock",
+            "pthread_attr_init",
+            "pthread_getattr_np",
+            "pthread_once",
+            "pthread_atfork",
+        ] {
+            let entry = find_entry(&table, "libc.so", symbol).expect("pthread symbol");
+            assert_eq!(entry.source, Source::Tonic, "{symbol}");
+        }
+        for symbol in [
+            "pthread_rwlock_init",
+            "pthread_mutexattr_settype",
+            "pthread_join",
+        ] {
+            let entry = find_entry(&table, "libc.so", symbol).expect("pthread symbol");
+            assert_eq!(entry.source, Source::Host, "{symbol}");
+        }
+    }
+
+    #[test]
     fn safe_host_libc_is_disjoint_from_masked_overrides() {
         use std::collections::BTreeSet;
 
+        assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
         let names: BTreeSet<&str> = SAFE_HOST_LIBC.iter().copied().collect();
         assert_eq!(names.len(), SAFE_HOST_LIBC.len(), "duplicate entries");
         let check = |label: &str, entries: Vec<(&'static str, *mut c_void)>| {
@@ -1244,23 +1325,33 @@ mod tests {
                 "{name} belongs to the generated stubs, not SAFE_HOST_LIBC"
             );
         }
+        for name in ["tcgetattr", "tcsetattr"] {
+            assert!(
+                !names.contains(name),
+                "{name} has an ABI-divergent struct termios and must be excluded"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert!(
+            !names.contains("__fwrite_chk"),
+            "__fwrite_chk is missing on aarch64 and must be excluded"
+        );
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn safe_libc_symbols_forward_without_blanket_host_libc() {
         assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
         let table = build(false, &Default::default());
         for name in [
             "__cxa_atexit",
+            "getauxval",
+            "mbtowc",
+            "memcpy",
             "memset",
             "mmap",
             "mprotect",
             "newlocale",
             "uselocale",
-            "mbtowc",
-            "pthread_mutex_lock",
-            "pthread_mutex_unlock",
         ] {
             assert!(
                 is_safe_host_libc(name),
@@ -1270,6 +1361,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} missing from libc.so"));
             assert_eq!(entry.source, Source::Host, "{name}");
             assert!(!entry.address.is_null(), "{name}");
+        }
+        for name in ["pthread_mutex_lock", "pthread_mutex_unlock"] {
+            let entry = find_entry(&table, "libc.so", name)
+                .unwrap_or_else(|| panic!("{name} missing from libc.so"));
+            assert!(!entry.address.is_null(), "{name}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert!(is_safe_host_libc(name));
+                assert_eq!(entry.source, Source::Host, "{name}");
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                assert!(!is_safe_host_libc(name));
+                assert_eq!(entry.source, Source::Tonic, "{name}");
+            }
         }
         for name in ["setjmp", "longjmp"] {
             let entry = find_entry(&table, "libc.so", name)

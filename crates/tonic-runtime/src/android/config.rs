@@ -14,6 +14,11 @@
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 
+// Linux/aarch64 has unsigned char (`c_char = u8`); x86_64 has signed char.
+// 0xFF would not fit in i8, so this fails to compile if the assumption drifts.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const _: c_char = 0xFF;
+
 /// `ACONFIGURATION_SCREENSIZE_*` from `android/configuration.h`.
 const SCREENSIZE_XLARGE: i32 = 0x04;
 /// `ACONFIGURATION_NAVHIDDEN_*`. A desktop has no hidden nav bar to expose.
@@ -226,6 +231,34 @@ mod tests {
         assert_ne!(buf[1], 0x7F);
         assert_eq!(buf[2], 0x7F, "wrote past the two bytes the API specifies");
         config_delete(config);
+    }
+
+    #[test]
+    fn high_bit_bytes_round_trip_through_c_char_pointers() {
+        // c_char is u8 on aarch64 Linux and i8 on x86_64. Writing bytes above
+        // 0x7f through *mut c_char must preserve the raw bytes on both, not
+        // sign-extend or alter them. Build the handle directly instead of
+        // mutating the global locale so parallel tests cannot interleave.
+        let mut h = Handle {
+            config: Config {
+                language: [0xC3, 0xA9],
+                country: [0xE2, 0x82],
+                ..Config::default()
+            },
+        };
+        let mut language = [0x7Fu8; 3];
+        config_get_language(
+            &mut h as *mut Handle as *mut c_void,
+            language.as_mut_ptr() as *mut c_char,
+        );
+        assert_eq!(language, [0xC3, 0xA9, 0x7F]);
+
+        let mut country = [0x7Fu8; 3];
+        config_get_country(
+            &mut h as *mut Handle as *mut c_void,
+            country.as_mut_ptr() as *mut c_char,
+        );
+        assert_eq!(country, [0xE2, 0x82, 0x7F]);
     }
 
     #[test]

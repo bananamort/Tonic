@@ -26,8 +26,8 @@ list(REMOVE_ITEM _linker_defs "PATH_MAX=256")
 list(APPEND _linker_defs "PATH_MAX=4096")
 set_target_properties(linker PROPERTIES COMPILE_DEFINITIONS "${_linker_defs}")
 
-add_library(tonic_linker_shim STATIC shim.cpp)
-target_link_libraries(tonic_linker_shim PUBLIC linker)
+add_library(tonic_linker_shim STATIC shim.cpp thread_trace.cpp)
+target_link_libraries(tonic_linker_shim PUBLIC linker pthread)
 target_compile_options(tonic_linker_shim PRIVATE -Wall -Wextra)
 
 add_library(tonic_elf_probe STATIC elf_probe.cpp)

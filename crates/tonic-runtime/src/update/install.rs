@@ -221,4 +221,85 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn arm64_split_install_copies_arm64_split_and_extracts_versioned_engine() {
+        assert_eq!(SPLIT_APK, "split_config.arm64_v8a.apk");
+        let dir = std::env::temp_dir().join(format!(
+            "tonic-install-arm64-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let staging = dir.join("staging");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let base_path = staging.join("base.apk");
+        let mut base = zip::ZipWriter::new(std::fs::File::create(&base_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        base.start_file("assets/hello.txt", opts).unwrap();
+        base.write_all(b"hello").unwrap();
+        base.finish().unwrap();
+
+        let split_path = staging.join("split_config.arm64_v8a.apk");
+        let mut split = zip::ZipWriter::new(std::fs::File::create(&split_path).unwrap());
+        split
+            .start_file("lib/arm64-v8a/libroblox.so", opts)
+            .unwrap();
+        split.write_all(b"2.745.0.1234").unwrap();
+        split.finish().unwrap();
+
+        let archives = Archives {
+            base: base_path.clone(),
+            split: split_path.clone(),
+        };
+        let installed = install_verified_archives(&archives, "abc123", &dest)
+            .expect("arm64 split archive set installs");
+        assert_eq!(installed.apk, dest.join(BASE_APK));
+        assert_eq!(installed.split_apk, Some(dest.join(SPLIT_APK)));
+        assert_eq!(installed.lib_dir, dest.join("lib").join("arm64-v8a"));
+        assert_eq!(installed.library, dest.join("lib/arm64-v8a/libroblox.so"));
+        assert_eq!(installed.version, "2.745.0.1234");
+        assert_eq!(installed.certificate_sha256, "abc123");
+        assert_eq!(
+            std::fs::read(&installed.apk).unwrap(),
+            std::fs::read(&base_path).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(dest.join(SPLIT_APK)).unwrap(),
+            std::fs::read(&split_path).unwrap()
+        );
+        assert_eq!(
+            crate::update::cache::recorded_version(&installed.lib_dir).as_deref(),
+            Some("2.745.0.1234")
+        );
+        assert_eq!(
+            crate::update::cache::recorded_signer(&installed.lib_dir, &installed.apk).as_deref(),
+            Some("abc123")
+        );
+        assert!(crate::update::cache::is_current(
+            &installed.lib_dir,
+            &installed.apk
+        ));
+
+        // A split carrying only the wrong ABI is refused honestly by name.
+        let wrong_path = staging.join("wrong_split.apk");
+        let mut wrong = zip::ZipWriter::new(std::fs::File::create(&wrong_path).unwrap());
+        wrong.start_file("lib/x86_64/libroblox.so", opts).unwrap();
+        wrong.write_all(b"\x7fELF x86_64").unwrap();
+        wrong.finish().unwrap();
+        let wrong_archives = Archives {
+            base: base_path,
+            split: wrong_path,
+        };
+        let err = install_verified_archives(&wrong_archives, "abc123", &dir.join("wrong-dest"))
+            .unwrap_err();
+        assert!(matches!(err, Failed::NoEngine { .. }), "{err}");
+        assert!(!dir.join("wrong-dest").join("lib").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

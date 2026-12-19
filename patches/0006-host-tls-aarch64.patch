@@ -1,0 +1,599 @@
+diff --git a/linker/linker.cpp b/linker/linker.cpp
+index ea03059..5b55efb 100644
+--- a/linker/linker.cpp
++++ b/linker/linker.cpp
+@@ -366,6 +366,13 @@ static void soinfo_free(soinfo* si) {
+   // clear links to/from si
+   si->remove_all_links();
+ 
++#if defined(__aarch64__)
++  if (soinfo_tls* tls = si->get_tls();
++      tls != nullptr && tls->module_id != kTlsUninitializedModuleId) {
++    tonic_tls_unregister(tls->module_id);
++  }
++#endif
++
+   si->~soinfo();
+   g_soinfo_allocator.free(si);
+ }
+@@ -2412,19 +2419,18 @@ bool do_dlsym(void* handle,
+ 
+     if ((bind == STB_GLOBAL || bind == STB_WEAK) && sym->st_shndx != 0) {
+       if (type == STT_TLS) {
+-        DL_SYM_ERR("TLS symbol %s", sym_name);
+-        return false;
+-#if 0
+-        // For a TLS symbol, dlsym returns the address of the current thread's
+-        // copy of the symbol.
++#if defined(__aarch64__)
+         const soinfo_tls* tls_module = found->get_tls();
+         if (tls_module == nullptr) {
+           DL_SYM_ERR("TLS symbol \"%s\" in solib \"%s\" with no TLS segment",
+                      sym_name, found->get_realpath());
+           return false;
+         }
+-        void* tls_block = get_tls_block_for_this_thread(tls_module, /*should_alloc=*/true);
+-        *symbol = static_cast<char*>(tls_block) + sym->st_value;
++        const TlsIndex ti{tls_module->module_id, sym->st_value};
++        *symbol = tonic_tls_get_addr(&ti);
++#else
++        DL_SYM_ERR("TLS symbol %s", sym_name);
++        return false;
+ #endif
+       } else {
+         *symbol = reinterpret_cast<void*>(found->resolve_symbol_address(sym));
+@@ -2974,10 +2980,21 @@ bool soinfo::prelink_image() {
+                                   &ARM_exidx, &ARM_exidx_count);
+ #endif
+ 
+-#if 0
+-  TlsSegment tls_segment;
+-  if (__bionic_get_tls_segment(phdr, phnum, load_bias, &tls_segment)) {
+-    if (!__bionic_check_tls_alignment(&tls_segment.alignment)) {
++#if defined(__aarch64__)
++  for (size_t i = 0; i < phnum; ++i) {
++    const ElfW(Phdr)& tls_phdr = phdr[i];
++    if (tls_phdr.p_type != PT_TLS) continue;
++    if (tls_phdr.p_filesz > tls_phdr.p_memsz) {
++      DL_ERR("invalid TLS segment in \"%s\": p_filesz > p_memsz", get_realpath());
++      return false;
++    }
++    TlsSegment tls_segment;
++    tls_segment.size = tls_phdr.p_memsz;
++    tls_segment.alignment = tls_phdr.p_align == 0 ? 1 : tls_phdr.p_align;
++    tls_segment.init_ptr = reinterpret_cast<const void*>(load_bias + tls_phdr.p_vaddr);
++    tls_segment.init_size = tls_phdr.p_filesz;
++    if (tls_segment.alignment == 0 ||
++        (tls_segment.alignment & (tls_segment.alignment - 1)) != 0) {
+       if (!relocating_linker) {
+         DL_ERR("TLS segment alignment in \"%s\" is not a power of 2: %zu",
+                get_realpath(), tls_segment.alignment);
+@@ -2986,6 +3003,14 @@ bool soinfo::prelink_image() {
+     }
+     tls_ = std::make_unique<soinfo_tls>();
+     tls_->segment = tls_segment;
++    tls_->module_id = tonic_tls_register(tls_segment);
++    if (tls_->module_id == kTlsUninitializedModuleId) {
++      DL_ERR("TLS segment in \"%s\" does not fit Tonic's host TLS reserve "
++             "(max 256 KiB, max alignment 64 bytes)",
++             get_realpath());
++      return false;
++    }
++    break;
+   }
+ #endif
+ 
+diff --git a/linker/linker_relocate.cpp b/linker/linker_relocate.cpp
+index b9e88b2..83e38a6 100644
+--- a/linker/linker_relocate.cpp
++++ b/linker/linker_relocate.cpp
+@@ -26,6 +26,18 @@
+  * SUCH DAMAGE.
+  */
+ 
++#if defined(__aarch64__)
++// Keep C++ standard headers ahead of bionic's C11 stdatomic.h (pulled in via
++// linker_soinfo.h / private/bionic_elf_tls.h), whose macros collide with a
++// late <atomic> include on clang.
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <shared_mutex>
++#include <vector>
++#endif
++
+ #include "linker_relocate.h"
+ 
+ #include <elf.h>
+@@ -44,6 +56,308 @@
+ #include "linker_soinfo.h"
+ #include "private/bionic_globals.h"
+ 
++#if defined(__aarch64__)
++// ---------------------------------------------------------------------------
++// Host-TP ELF TLS for aarch64
++//
++// The guest runs natively on aarch64 Linux, where TPIDR_EL0 belongs to glibc.
++// Guest code still uses bionic's TLS ABI: TP + 40 is TLS_SLOT_STACK_GUARD,
++// and TLS variables are addressed via TP-relative offsets produced by
++// R_AARCH64_TLS_TPREL64 or TLSDESC resolvers. Host glibc keeps its stack
++// canary in the exported global __stack_chk_guard rather than at TP + 40, so
++// tonic_tls_init_thread mirrors that value into slot 5 for each thread.
++// A fixed thread_local reserve in this executable has the same TP-relative
++// offset on every host thread, so each loaded module gets a stable slot inside
++// it; a per-thread per-module flag records whether the init image has been
++// copied for that thread.
++// ---------------------------------------------------------------------------
++
++extern "C" uintptr_t __stack_chk_guard;
++
++namespace {
++
++constexpr size_t kTonicTlsReserveSize = 256 * 1024;
++constexpr size_t kTonicTlsMaxAlign = 64;
++
++alignas(kTonicTlsMaxAlign) thread_local unsigned char g_tonic_tls_reserve[kTonicTlsReserveSize];
++
++struct TonicTlsModule {
++  int alive{1};
++  size_t size = 0;
++  size_t alignment = 1;
++  size_t block_offset = 0;
++  size_t flag_offset = 0;
++  const void* init_ptr = nullptr;
++  size_t init_size = 0;
++  ptrdiff_t block_tp_offset = 0;
++  ptrdiff_t flag_tp_offset = 0;
++};
++
++std::shared_mutex g_tonic_tls_mutex;
++std::vector<std::shared_ptr<TonicTlsModule>> g_tonic_tls_modules;
++size_t g_tonic_tls_next = 0;
++bool g_tonic_tls_tp_ready = false;
++ptrdiff_t g_tonic_tls_reserve_tp_offset = 0;
++
++uintptr_t tonic_host_tp() {
++  uintptr_t tp = 0;
++  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
++  return tp;
++}
++
++size_t tonic_tls_align_up(size_t value, size_t alignment) {
++  return (value + alignment - 1) & ~(alignment - 1);
++}
++
++ptrdiff_t tonic_reserve_tp_offset_locked() {
++  if (!g_tonic_tls_tp_ready) {
++    g_tonic_tls_reserve_tp_offset = static_cast<ptrdiff_t>(
++        reinterpret_cast<uintptr_t>(g_tonic_tls_reserve) - tonic_host_tp());
++    g_tonic_tls_tp_ready = true;
++  }
++  return g_tonic_tls_reserve_tp_offset;
++}
++
++// Requires g_tonic_tls_mutex to be held (shared or exclusive).
++std::shared_ptr<TonicTlsModule> tonic_find_tls_module_locked(size_t module_id) {
++  if (module_id == 0) return nullptr;
++  if (module_id > g_tonic_tls_modules.size()) return nullptr;
++  return g_tonic_tls_modules[module_id - 1];
++}
++
++bool tonic_ensure_initialized(const std::shared_ptr<TonicTlsModule>& module) {
++  if (!module || !__atomic_load_n(&module->alive, __ATOMIC_ACQUIRE)) return false;
++  auto* flag_word = reinterpret_cast<uint64_t*>(g_tonic_tls_reserve + module->flag_offset);
++  if (__atomic_load_n(flag_word, __ATOMIC_ACQUIRE) != 0) return true;
++  unsigned char* block = g_tonic_tls_reserve + module->block_offset;
++  if (module->size > 0) std::memset(block, 0, module->size);
++  if (module->init_size > 0 && module->init_ptr != nullptr) {
++    std::memcpy(block, module->init_ptr, module->init_size);
++  }
++  __atomic_store_n(flag_word, uint64_t{1}, __ATOMIC_RELEASE);
++  return true;
++}
++
++}  // namespace
++
++extern "C" size_t tonic_tlsdesc_resolve_host(const TlsDynamicResolverArg* arg) {
++  if (arg == nullptr) return 0;
++  const size_t module_id = arg->index.offset;
++  // Keep the shared lock across initialization so tonic_tls_unregister cannot
++  // clear init_ptr while tonic_ensure_initialized copies the template.
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
++  if (module && __atomic_load_n(&module->alive, __ATOMIC_ACQUIRE)) {
++    tonic_ensure_initialized(module);
++  }
++  return arg->generation;
++}
++
++extern "C" void* tonic_tls_get_addr(const TlsIndex* ti) {
++  if (ti == nullptr) return nullptr;
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(ti->module_id);
++  if (!module || !tonic_ensure_initialized(module)) return nullptr;
++  return g_tonic_tls_reserve + module->block_offset + ti->offset;
++}
++
++extern "C" void tonic_tls_init_thread() {
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  for (const auto& module : g_tonic_tls_modules) {
++    if (module && __atomic_load_n(&module->alive, __ATOMIC_ACQUIRE)) {
++      tonic_ensure_initialized(module);
++    }
++  }
++  // Android arm64 clang's stack protector reads bionic's TLS_SLOT_STACK_GUARD
++  // (slot 5, TP + 40). The host glibc keeps that slot outside its own ABI;
++  // Tonic's main executable reserves it via the aligned guest-TLS reserve and
++  // static libstdc++ linkage, so mirror glibc's canary here for this thread.
++  volatile uintptr_t* slot5 =
++      reinterpret_cast<volatile uintptr_t*>(tonic_host_tp() + 5 * sizeof(uintptr_t));
++  *slot5 = __stack_chk_guard;
++}
++
++size_t tonic_tls_register(const TlsSegment& segment) {
++  if (segment.size > kTonicTlsReserveSize) return 0;
++  const size_t alignment = segment.alignment == 0 ? 1 : segment.alignment;
++  if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
++      alignment > kTonicTlsMaxAlign) {
++    return 0;
++  }
++  std::unique_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  const ptrdiff_t reserve_tp = tonic_reserve_tp_offset_locked();
++  const size_t flag_offset = tonic_tls_align_up(g_tonic_tls_next, alignof(uint64_t));
++  if (flag_offset + sizeof(uint64_t) > kTonicTlsReserveSize) return 0;
++  const size_t block_offset =
++      tonic_tls_align_up(flag_offset + sizeof(uint64_t), alignment);
++  if (block_offset > kTonicTlsReserveSize ||
++      segment.size > kTonicTlsReserveSize - block_offset) {
++    return 0;
++  }
++  auto module = std::make_shared<TonicTlsModule>();
++  module->size = segment.size;
++  module->alignment = alignment;
++  module->block_offset = block_offset;
++  module->flag_offset = flag_offset;
++  module->init_ptr = segment.init_ptr;
++  module->init_size = segment.init_size;
++  module->block_tp_offset = reserve_tp + static_cast<ptrdiff_t>(block_offset);
++  module->flag_tp_offset = reserve_tp + static_cast<ptrdiff_t>(flag_offset);
++  g_tonic_tls_next = block_offset + segment.size;
++  g_tonic_tls_modules.push_back(module);
++  return g_tonic_tls_modules.size();
++}
++
++void tonic_tls_unregister(size_t module_id) {
++  if (module_id == 0) return;
++  // The reserve is bump-allocated and space is not reclaimed on dlclose. That
++  // is fine for the long-lived libroblox.so, but repeated dlopen/dlclose of
++  // TLS-bearing modules will exhaust the 256 KiB reserve.
++  std::unique_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  if (module_id > g_tonic_tls_modules.size()) return;
++  auto& module = g_tonic_tls_modules[module_id - 1];
++  if (module) {
++    __atomic_store_n(&module->alive, 0, __ATOMIC_RELEASE);
++    module->init_ptr = nullptr;
++    module->init_size = 0;
++  }
++}
++
++size_t tonic_tls_tp_offset(size_t module_id, size_t offset) {
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
++  if (!module) return 0;
++  return static_cast<size_t>(module->block_tp_offset + static_cast<ptrdiff_t>(offset));
++}
++
++size_t tonic_tls_flag_tp_offset(size_t module_id) {
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
++  if (!module) return 0;
++  return static_cast<size_t>(module->flag_tp_offset);
++}
++
++void tonic_tls_init_module_for_current_thread(size_t module_id) {
++  std::shared_lock<std::shared_mutex> lock(g_tonic_tls_mutex);
++  auto module = tonic_find_tls_module_locked(module_id);
++  if (module && __atomic_load_n(&module->alive, __ATOMIC_ACQUIRE)) {
++    tonic_ensure_initialized(module);
++  }
++}
++
++extern "C" size_t tonic_tlsdesc_resolver_dynamic(size_t);
++extern "C" size_t tonic_tlsdesc_resolver_unresolved_weak(size_t);
++
++// TLSDESC resolver ABI: x0 is the descriptor address on entry and the
++// TP-relative offset on return; every register except x0 must be preserved.
++// Dynamic descriptors store TlsDynamicResolverArg* at descriptor+8, whose
++// layout here is {tpoff, flag_tpoff, module_id}. The fast path checks the
++// current thread's initialization flag directly; the slow path saves the full
++// volatile/FP register set, x18 and NZCV before calling C so guest state is
++// never clobbered.
++__asm__(
++    ".text\n"
++    ".align 2\n"
++    ".globl tonic_tlsdesc_resolver_dynamic\n"
++    ".type tonic_tlsdesc_resolver_dynamic, %function\n"
++    "tonic_tlsdesc_resolver_dynamic:\n"
++    "  ldr x0, [x0, #8]\n"
++    "  stp x1, x2, [sp, #-16]!\n"
++    "  ldr x1, [x0, #8]\n"
++    "  mrs x2, tpidr_el0\n"
++    "  ldr x1, [x2, x1]\n"
++    "  cbnz x1, .Ltonic_tlsdesc_fast\n"
++    "  ldp x1, x2, [sp], #16\n"
++    "  b .Ltonic_tlsdesc_slow\n"
++    ".Ltonic_tlsdesc_fast:\n"
++    "  ldr x0, [x0, #0]\n"
++    "  ldp x1, x2, [sp], #16\n"
++    "  ret\n"
++    ".Ltonic_tlsdesc_slow:\n"
++    "  sub sp, sp, #(8 * 86)\n"
++    "  stp x29, x30, [sp, #0]\n"
++    "  mov x29, sp\n"
++    "  stp x1, x2, [sp, #16]\n"
++    "  stp x3, x4, [sp, #32]\n"
++    "  stp x5, x6, [sp, #48]\n"
++    "  stp x7, x8, [sp, #64]\n"
++    "  stp x9, x10, [sp, #80]\n"
++    "  stp x11, x12, [sp, #96]\n"
++    "  stp x13, x14, [sp, #112]\n"
++    "  stp x15, x16, [sp, #128]\n"
++    "  str x17, [sp, #144]\n"
++    "  str x18, [sp, #672]\n"
++    "  mrs x1, nzcv\n"
++    "  str x1, [sp, #680]\n"
++    "  stp q0, q1, [sp, #160]\n"
++    "  stp q2, q3, [sp, #192]\n"
++    "  stp q4, q5, [sp, #224]\n"
++    "  stp q6, q7, [sp, #256]\n"
++    "  stp q8, q9, [sp, #288]\n"
++    "  stp q10, q11, [sp, #320]\n"
++    "  stp q12, q13, [sp, #352]\n"
++    "  stp q14, q15, [sp, #384]\n"
++    "  stp q16, q17, [sp, #416]\n"
++    "  stp q18, q19, [sp, #448]\n"
++    "  stp q20, q21, [sp, #480]\n"
++    "  stp q22, q23, [sp, #512]\n"
++    "  stp q24, q25, [sp, #544]\n"
++    "  stp q26, q27, [sp, #576]\n"
++    "  stp q28, q29, [sp, #608]\n"
++    "  stp q30, q31, [sp, #640]\n"
++    "  bl tonic_tlsdesc_resolve_host\n"
++    "  ldp q30, q31, [sp, #640]\n"
++    "  ldp q28, q29, [sp, #608]\n"
++    "  ldp q26, q27, [sp, #576]\n"
++    "  ldp q24, q25, [sp, #544]\n"
++    "  ldp q22, q23, [sp, #512]\n"
++    "  ldp q20, q21, [sp, #480]\n"
++    "  ldp q18, q19, [sp, #448]\n"
++    "  ldp q16, q17, [sp, #416]\n"
++    "  ldp q14, q15, [sp, #384]\n"
++    "  ldp q12, q13, [sp, #352]\n"
++    "  ldp q10, q11, [sp, #320]\n"
++    "  ldp q8, q9, [sp, #288]\n"
++    "  ldp q6, q7, [sp, #256]\n"
++    "  ldp q4, q5, [sp, #224]\n"
++    "  ldp q2, q3, [sp, #192]\n"
++    "  ldp q0, q1, [sp, #160]\n"
++    "  ldr x17, [sp, #144]\n"
++    "  ldp x15, x16, [sp, #128]\n"
++    "  ldp x13, x14, [sp, #112]\n"
++    "  ldp x11, x12, [sp, #96]\n"
++    "  ldp x9, x10, [sp, #80]\n"
++    "  ldp x7, x8, [sp, #64]\n"
++    "  ldp x5, x6, [sp, #48]\n"
++    "  ldp x3, x4, [sp, #32]\n"
++    "  ldr x1, [sp, #680]\n"
++    "  msr nzcv, x1\n"
++    "  ldr x18, [sp, #672]\n"
++    "  ldp x1, x2, [sp, #16]\n"
++    "  ldp x29, x30, [sp, #0]\n"
++    "  add sp, sp, #(8 * 86)\n"
++    "  ret\n"
++    ".size tonic_tlsdesc_resolver_dynamic, .-tonic_tlsdesc_resolver_dynamic\n"
++    ".align 2\n"
++    ".globl tonic_tlsdesc_resolver_static\n"
++    ".type tonic_tlsdesc_resolver_static, %function\n"
++    "tonic_tlsdesc_resolver_static:\n"
++    "  ldr x0, [x0, #8]\n"
++    "  ret\n"
++    ".size tonic_tlsdesc_resolver_static, .-tonic_tlsdesc_resolver_static\n"
++    ".align 2\n"
++    ".globl tonic_tlsdesc_resolver_unresolved_weak\n"
++    ".type tonic_tlsdesc_resolver_unresolved_weak, %function\n"
++    "tonic_tlsdesc_resolver_unresolved_weak:\n"
++    "  str x19, [sp, #-16]!\n"
++    "  ldr x19, [x0, #8]\n"
++    "  mrs x0, tpidr_el0\n"
++    "  sub x0, x19, x0\n"
++    "  ldr x19, [sp], #16\n"
++    "  ret\n"
++    ".size tonic_tlsdesc_resolver_unresolved_weak, .-tonic_tlsdesc_resolver_unresolved_weak\n");
++#endif  // defined(__aarch64__)
++
+ static bool is_tls_reloc(ElfW(Word) type) {
+   switch (type) {
+     case R_GENERIC_TLS_DTPMOD:
+@@ -380,26 +694,20 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+       // IHI0044F.
+       DL_ERR("%s COPY relocations are not supported", relocator.si->get_realpath());
+       return false;
+-#if 0
++#if defined(__aarch64__)
+     case R_GENERIC_TLS_TPREL:
+       count_relocation_if<IsGeneral>(kRelocRelative);
+       {
+         ElfW(Addr) tpoff = 0;
+-        if (found_in == nullptr) {
+-          // Unresolved weak relocation. Leave tpoff at 0 to resolve
+-          // &weak_tls_symbol to __get_tls().
+-        } else {
+-          CHECK(found_in->get_tls() != nullptr); // We rejected a missing TLS segment above.
+-          const TlsModule& mod = get_tls_module(found_in->get_tls()->module_id);
+-          if (mod.static_offset != SIZE_MAX) {
+-            tpoff += mod.static_offset - relocator.tls_tp_base;
+-          } else {
+-            DL_ERR("TLS symbol \"%s\" in dlopened \"%s\" referenced from \"%s\" using IE access model",
+-                   sym_name, found_in->get_realpath(), relocator.si->get_realpath());
++        if (found_in != nullptr) {
++          if (found_in->get_tls() == nullptr) {
++            DL_ERR("TLS symbol \"%s\" in solib \"%s\" with no TLS segment",
++                   sym_name, found_in->get_realpath());
+             return false;
+           }
++          tpoff = tonic_tls_tp_offset(found_in->get_tls()->module_id,
++                                      sym_addr + get_addend_rel());
+         }
+-        tpoff += sym_addr + get_addend_rel();
+         trace_reloc("RELO TLS_TPREL %16p <- %16p %s",
+                     rel_target, reinterpret_cast<void*>(tpoff), sym_name);
+         *static_cast<ElfW(Addr)*>(rel_target) = tpoff;
+@@ -409,10 +717,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+       count_relocation_if<IsGeneral>(kRelocRelative);
+       {
+         size_t module_id = 0;
+-        if (found_in == nullptr) {
+-          // Unresolved weak relocation. Evaluate the module ID to 0.
+-        } else {
+-          CHECK(found_in->get_tls() != nullptr); // We rejected a missing TLS segment above.
++        if (found_in != nullptr) {
++          if (found_in->get_tls() == nullptr) {
++            DL_ERR("TLS symbol \"%s\" in solib \"%s\" with no TLS segment",
++                   sym_name, found_in->get_realpath());
++            return false;
++          }
+           module_id = found_in->get_tls()->module_id;
+         }
+         trace_reloc("RELO TLS_DTPMOD %16p <- %zu %s",
+@@ -429,54 +739,36 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+         *static_cast<ElfW(Addr)*>(rel_target) = result;
+       }
+       break;
+-#endif
+-
+-#if defined(__aarch64__)
+-    // Bionic currently only implements TLSDESC for arm64. This implementation should work with
+-    // other architectures, as long as the resolver functions are implemented.
+     case R_GENERIC_TLSDESC:
+       count_relocation_if<IsGeneral>(kRelocRelative);
+       {
+-        abort();
+-// Not implemented yet aarch64
+-#if 0
+-        ElfW(Addr) addend = reloc.r_addend;
++        const ElfW(Addr) addend = reloc.r_addend;
+         TlsDescriptor* desc = static_cast<TlsDescriptor*>(rel_target);
+         if (found_in == nullptr) {
+-          // Unresolved weak relocation.
+-          desc->func = tlsdesc_resolver_unresolved_weak;
++          desc->func = &tonic_tlsdesc_resolver_unresolved_weak;
+           desc->arg = addend;
+           trace_reloc("RELO TLSDESC %16p <- unresolved weak, addend 0x%zx %s",
+                       rel_target, static_cast<size_t>(addend), sym_name);
+         } else {
+-          CHECK(found_in->get_tls() != nullptr); // We rejected a missing TLS segment above.
+-          size_t module_id = found_in->get_tls()->module_id;
+-          const TlsModule& mod = get_tls_module(module_id);
+-          if (mod.static_offset != SIZE_MAX) {
+-            desc->func = tlsdesc_resolver_static;
+-            desc->arg = mod.static_offset - relocator.tls_tp_base + sym_addr + addend;
+-            trace_reloc("RELO TLSDESC %16p <- static (0x%zx - 0x%zx + 0x%zx + 0x%zx) %s",
+-                        rel_target, mod.static_offset, relocator.tls_tp_base,
+-                        static_cast<size_t>(sym_addr), static_cast<size_t>(addend),
+-                        sym_name);
+-          } else {
+-            relocator.tlsdesc_args->push_back({
+-              .generation = mod.first_generation,
+-              .index.module_id = module_id,
+-              .index.offset = sym_addr + addend,
+-            });
+-            // Defer the TLSDESC relocation until the address of the TlsDynamicResolverArg object
+-            // is finalized.
+-            relocator.deferred_tlsdesc_relocs.push_back({
+-              desc, relocator.tlsdesc_args->size() - 1
+-            });
+-            const TlsDynamicResolverArg& desc_arg = relocator.tlsdesc_args->back();
+-            trace_reloc("RELO TLSDESC %16p <- dynamic (gen %zu, mod %zu, off %zu) %s",
+-                        rel_target, desc_arg.generation, desc_arg.index.module_id,
+-                        desc_arg.index.offset, sym_name);
++          if (found_in->get_tls() == nullptr) {
++            DL_ERR("TLS symbol \"%s\" in solib \"%s\" with no TLS segment",
++                   sym_name, found_in->get_realpath());
++            return false;
+           }
++          const size_t module_id = found_in->get_tls()->module_id;
++          const size_t tpoff =
++              tonic_tls_tp_offset(module_id, sym_addr + addend);
++          const size_t flag_tpoff = tonic_tls_flag_tp_offset(module_id);
++          relocator.tlsdesc_args->push_back(TlsDynamicResolverArg{
++            tpoff,
++            TlsIndex{flag_tpoff, module_id},
++          });
++          relocator.deferred_tlsdesc_relocs.push_back({
++            desc, relocator.tlsdesc_args->size() - 1
++          });
++          trace_reloc("RELO TLSDESC %16p <- dynamic (mod %zu, tpoff %zu) %s",
++                      rel_target, module_id, tpoff, sym_name);
+         }
+-#endif
+       }
+       break;
+ #endif  // defined(__aarch64__)
+@@ -598,9 +890,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+   relocator.si_strtab = strtab_;
+   relocator.si_strtab_size = has_min_version(1) ? strtab_size_ : SIZE_MAX;
+   relocator.si_symtab = symtab_;
+-#if 0
++#if defined(__aarch64__)
+   relocator.tlsdesc_args = &tlsdesc_args_;
+-  relocator.tls_tp_base = __libc_shared_globals()->static_tls_layout.offset_thread_pointer();
+ #endif
+ 
+   if (android_relocs_ != nullptr) {
+@@ -668,13 +959,16 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+ 
+   // Once the tlsdesc_args_ vector's size is finalized, we can write the addresses of its elements
+   // into the TLSDESC relocations.
+-#if 0 && defined(__aarch64__)
+-  // Bionic currently only implements TLSDESC for arm64.
++#if defined(__aarch64__)
+   for (const std::pair<TlsDescriptor*, size_t>& pair : relocator.deferred_tlsdesc_relocs) {
+     TlsDescriptor* desc = pair.first;
+-    desc->func = tlsdesc_resolver_dynamic;
++    desc->func = &tonic_tlsdesc_resolver_dynamic;
+     desc->arg = reinterpret_cast<size_t>(&tlsdesc_args_[pair.second]);
+   }
++  if (soinfo_tls* tls = get_tls();
++      tls != nullptr && tls->module_id != kTlsUninitializedModuleId) {
++    tonic_tls_init_module_for_current_thread(tls->module_id);
++  }
+ #endif
+ 
+   return true;
+diff --git a/linker/linker_soinfo.h b/linker/linker_soinfo.h
+index 4f556fb..2c88fc6 100644
+--- a/linker/linker_soinfo.h
++++ b/linker/linker_soinfo.h
+@@ -151,6 +151,21 @@ struct soinfo_tls {
+   size_t module_id = kTlsUninitializedModuleId;
+ };
+ 
++#if defined(__aarch64__)
++// Host-TP ELF TLS runtime implemented in linker_relocate.cpp. Guest TLS
++// variables live in a fixed per-thread backing block carved from a host
++// thread_local reserve, so TPREL/TLSDESC offsets are stable across threads
++// without disturbing glibc's own TPIDR_EL0 layout (slot 5 remains the shared
++// stack-canary slot on both bionic and glibc/aarch64).
++size_t tonic_tls_register(const TlsSegment& segment);
++void tonic_tls_unregister(size_t module_id);
++size_t tonic_tls_tp_offset(size_t module_id, size_t offset);
++size_t tonic_tls_flag_tp_offset(size_t module_id);
++void tonic_tls_init_module_for_current_thread(size_t module_id);
++extern "C" void tonic_tls_init_thread();
++extern "C" void* tonic_tls_get_addr(const TlsIndex* ti);
++#endif
++
+ #if defined(__work_around_b_24465209__)
+ #define SOINFO_NAME_LEN 128
+ #endif

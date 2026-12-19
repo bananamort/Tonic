@@ -35,6 +35,7 @@ fn main() {
         &[
             "0001-map-engine-text-read-only",
             "0005-parse-relr-dynamic-tags",
+            "0006-host-tls-aarch64",
         ],
     );
 
@@ -82,7 +83,41 @@ fn main() {
     println!("cargo:rustc-link-lib=static=tonic_audio_smoke");
     println!("cargo:rustc-link-lib=static=tonic_aaudio");
     println!("cargo:rustc-link-lib=static=tonic_opensl");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_arch == "aarch64" && target_os == "linux" {
+        // Host glibc's aarch64 TLS layout places small startup TLS blocks
+        // (libstdc++'s std::call_once pair, libgcc_s's word) in the gap
+        // between the TCB and Tonic's 64-byte-aligned guest TLS reserve.
+        // Slot 5 (TP+40) must stay free for bionic's stack canary, so link
+        // libstdc++ statically here; its TLS variables then live inside the
+        // main executable's aligned TLS block instead of occupying TP+40.
+        let mut archive_dir = None;
+        for compiler in ["g++", "c++", "clang++"] {
+            let Ok(output) = std::process::Command::new(compiler)
+                .arg("-print-file-name=libstdc++.a")
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if path.is_absolute() && path.is_file() {
+                archive_dir = path.parent().map(PathBuf::from);
+                break;
+            }
+        }
+        let archive_dir =
+            archive_dir.expect("aarch64 Linux needs static libstdc++.a (install g++)");
+        println!("cargo:rustc-link-search=native={}", archive_dir.display());
+        println!("cargo:rustc-link-lib=static=stdc++");
+        println!("cargo:rustc-link-lib=dylib=gcc_s");
+        println!("cargo:rustc-link-lib=dylib=m");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
     println!("cargo:rustc-link-lib=dylib=z");
     println!("cargo:rustc-link-lib=dylib=dl");
     println!("cargo:rustc-link-lib=dylib=pthread");

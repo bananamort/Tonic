@@ -104,6 +104,11 @@
 //! `PTHREAD_COND_INITIALIZER` is all zeroes, so a statically-initialised
 //! condition variable can reach `wait` without `init` ever being called.
 
+// The exported bionic pthread entry points are C ABI functions registered in
+// the linker symbol table; each validates null and object shape before use, so
+// clippy's safe-Rust raw-pointer heuristic does not apply at this boundary.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use crate::ffi_util::{overlay_ref, store_out};
 #[cfg(target_arch = "aarch64")]
 use std::ffi::c_ulong;
@@ -1180,6 +1185,30 @@ fn libc_einval() -> c_int {
     22 // EINVAL, identical in both libcs
 }
 
+/// aarch64 glibc exports `__register_atfork` from `libc.so.6` but not the
+/// `pthread_atfork` static wrapper (arm builds keep that in
+/// `libpthread_nonshared.a`), so guest imports of `pthread_atfork` have no
+/// host symbol to forward to. Register directly with glibc's entry point.
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn pthread_atfork(
+    prepare: Option<unsafe extern "C" fn()>,
+    parent: Option<unsafe extern "C" fn()>,
+    child: Option<unsafe extern "C" fn()>,
+) -> c_int {
+    unsafe extern "C" {
+        fn __register_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+            dso_handle: *mut c_void,
+        ) -> c_int;
+    }
+    // SAFETY: `__register_atfork` is glibc's exported implementation; a null
+    // `dso_handle` keeps the handlers registered for the process lifetime,
+    // matching bionic where `pthread_atfork` has no unregister counterpart.
+    unsafe { __register_atfork(prepare, parent, child, std::ptr::null_mut()) }
+}
+
 /// `CORDIAL_COND_PASSTHROUGH=1`: leave `pthread_cond_*` to the host on x86_64.
 ///
 /// **A diagnostic switch, off by default, and not a fix.** The condition
@@ -1207,6 +1236,12 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
         ($name:literal, $fn:expr) => {
             ($name, $fn as *const () as *mut c_void)
         };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // native/thread_trace.cpp references this exported attr resolver
+        // weakly; keep a strong reference here so the final binary retains it.
+        let _ = std::hint::black_box(cordial_pthread_attr_real as *const () as usize);
     }
     // `mut` is only needed for the aarch64 extension below; unused on x86_64.
     #[allow(unused_mut)]
@@ -1256,6 +1291,7 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
         f!("pthread_attr_setstack", attr_setstack),
         f!("pthread_attr_getstack", attr_getstack),
         f!("pthread_getattr_np", getattr_np),
+        f!("pthread_atfork", pthread_atfork),
     ]);
     if bypass_cond {
         v.retain(|(name, _)| !name.starts_with("pthread_cond_"));
@@ -1928,6 +1964,45 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    fn aarch64_wrappers_do_not_overrun_bionic_storage() {
+        // glibc's mutex is 48 bytes and its attr 64, while bionic's are 40 and
+        // 56. A canary immediately after each bionic-sized object catches any
+        // wrapper that hands glibc the caller's undersized storage directly.
+        const CANARY: u64 = 0x5A5A_A5A5_DEAD_BEEF;
+        #[repr(C)]
+        struct Guarded<const N: usize> {
+            storage: [u64; N],
+            canary: u64,
+        }
+
+        let mut mutex = Guarded::<5> {
+            storage: [0; 5],
+            canary: CANARY,
+        };
+        let m = mutex.storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(mutex_init(m, std::ptr::null()), 0);
+        assert_eq!(mutex_lock(m), 0);
+        assert_eq!(mutex_trylock(m), 16, "EBUSY on a held normal mutex");
+        assert_eq!(mutex_unlock(m), 0);
+        assert_eq!(mutex_destroy(m), 0);
+        assert_eq!(mutex.canary, CANARY);
+
+        let mut attr = Guarded::<7> {
+            storage: [0; 7],
+            canary: CANARY,
+        };
+        let a = attr.storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(attr_init(a), 0);
+        assert_eq!(attr_setstacksize(a, 1 << 20), 0);
+        let mut got = 0usize;
+        assert_eq!(attr_getstacksize(a, &mut got), 0);
+        assert_eq!(got, 1 << 20);
+        assert_eq!(attr_destroy(a), 0);
+        assert_eq!(attr.canary, CANARY);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
     fn the_mutex_inner_function_refuses_a_null_or_corrupt_mutex() {
         let einval = libc_einval();
         let null = std::ptr::null_mut::<c_void>();
@@ -2061,7 +2136,7 @@ mod tests {
         // more, so the bound above keeps that failure visible.
         let seen = SEEN_STACK.load(Ordering::SeqCst) as usize;
         assert!(
-            seen >= REQUESTED_STACK && seen <= 4 * REQUESTED_STACK,
+            (REQUESTED_STACK..=4 * REQUESTED_STACK).contains(&seen),
             "the new thread must see at least the stack size that was set on \
              the attr it was created with, round-tripped through \
              pthread_create and pthread_getattr_np (saw {seen})"
@@ -2080,5 +2155,15 @@ mod tests {
         // `pthread_create` passes null for "default attributes", and the
         // translation must hand that back as it is.
         assert!(cordial_pthread_attr_real(std::ptr::null()).is_null());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn atfork_registers_handlers_with_glibc() {
+        unsafe extern "C" fn noop() {}
+        // SAFETY: the function pointers are valid no-op C handlers and this
+        // calls glibc's real registration entry point.
+        let rc = unsafe { pthread_atfork(Some(noop), Some(noop), Some(noop)) };
+        assert_eq!(rc, 0, "pthread_atfork must reach __register_atfork");
     }
 }

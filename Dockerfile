@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     curl \
     g++ \
+    gcc \
     git \
     libclang-rt-18-dev \
     libegl-dev \
