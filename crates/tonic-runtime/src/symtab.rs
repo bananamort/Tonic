@@ -80,10 +80,12 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// promote an ABI-divergent call to the host. On other architectures the list
 /// is empty until the same per-type check is done.
 ///
-/// Audited aarch64 deltas (kept x86_64-only via `cfg` below):
-/// * `tcgetattr`/`tcsetattr`: bionic's `struct termios` is 36 bytes; glibc's is
-///   60 (NCCS 19 vs 32). Excluded on aarch64; the existing x86_64 entries are
-///   retained to preserve that target's behavior.
+/// Audited exclusions and aarch64 deltas (`cfg` below marks entries kept
+/// x86_64-only):
+/// * `tcgetattr`/`tcsetattr`: excluded on both `x86_64` and `aarch64`. Bionic's
+///   `struct termios` is 36 bytes on both (NCCS 19, no `c_ispeed`/`c_ospeed`);
+///   glibc 2.39's is 60 bytes on both (NCCS 32 plus the speed fields), so host
+///   forwarding would write or read 24 bytes past the guest's buffer.
 /// * `__fwrite_chk`: not exported by glibc 2.39 aarch64.
 /// * `pthread_atfork`, `pthread_attr_*`, `pthread_getattr_np`, and the five
 ///   `pthread_mutex_*` entry points: overridden on aarch64 in
@@ -95,7 +97,8 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// `tm` (56 B), `lconv` (96 B), `utimbuf`/`timeval` (16 B), `option` (32 B),
 /// `flock` (32 B), `ldiv_t`/`in6_addr` (16 B), `mbstate_t` (8 B), `va_list`
 /// (32 B), and `pthread_rwlock_t` (56 B; bionic aligns 4 vs glibc 8, but
-/// glibc's aarch64 rwlock only accesses 4-byte fields), plus 8-byte
+/// `pthread_rwlock_init` uses only normal `q`/`x` zero stores within 56 B and
+/// all rwlock atomics/exclusives are 32-bit), plus 8-byte
 /// `pthread_mutexattr_t`/`pthread_condattr_t` (guest storage is at least as
 /// large and aligned as glibc's). Variadic calls (`printf` family, `ioctl`,
 /// `fcntl`, `prctl`, `syscall`, `syslog`) use the same AAPCS64/LP64 register
@@ -432,11 +435,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "tanf",
     "tanh",
     "tanhf",
-    // bionic termios is 36 bytes, glibc's is 60; x86_64 entries kept as-is.
-    #[cfg(target_arch = "x86_64")]
-    "tcgetattr",
-    #[cfg(target_arch = "x86_64")]
-    "tcsetattr",
     "time",
     "timerfd_create",
     "timerfd_settime",
@@ -1327,11 +1325,17 @@ mod tests {
                 "{name} belongs to the generated stubs, not SAFE_HOST_LIBC"
             );
         }
-        #[cfg(target_arch = "aarch64")]
-        for name in ["__fwrite_chk", "tcgetattr", "tcsetattr"] {
+        for name in ["tcgetattr", "tcsetattr"] {
             assert!(
                 !names.contains(name),
-                "{name} is ABI-divergent or missing on aarch64 and must be excluded"
+                "{name} has an ABI-divergent struct termios and must be excluded"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        for name in ["__fwrite_chk"] {
+            assert!(
+                !names.contains(name),
+                "{name} is missing on aarch64 and must be excluded"
             );
         }
     }
