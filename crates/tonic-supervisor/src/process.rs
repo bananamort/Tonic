@@ -825,13 +825,7 @@ impl Supervisor {
             }
         }
         for (idx, pid_slot) in kill_now {
-            let guard = pid_slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let current = *guard;
-            if let Some(pid) = current {
-                signal_group(pid, Signal::SIGKILL);
-                drop(guard);
+            if signal_shared_pid(&pid_slot, Signal::SIGKILL) {
                 let log = Arc::clone(&self.instances[idx].log);
                 let redactor = self.redactor.clone();
                 append_log(
