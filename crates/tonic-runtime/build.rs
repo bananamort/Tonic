@@ -72,4 +72,13 @@ fn main() {
     std::fs::write(&dest, out).unwrap();
 
     let _ = symbols.len();
+
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if arch == "aarch64" && os == "linux" {
+        // Wrap host pthread_create so every thread Tonic creates (Rust
+        // std::thread, C++ std::thread, and guest pthread_create) initializes
+        // bionic's TLS slot 5 / guest TLS blocks before its start routine.
+        println!("cargo:rustc-link-arg=-Wl,--wrap=pthread_create");
+    }
 }

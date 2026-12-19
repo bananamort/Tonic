@@ -156,6 +156,10 @@ pub fn data_overrides() -> Vec<(&'static str, *mut c_void)> {
     {
         let host_guard = host_stack_chk_guard();
         STACK_CHK_GUARD.store(host_guard, Ordering::Relaxed);
+        // SAFETY: mirrors glibc's canary into bionic's TLS slot 5 for this
+        // thread and initializes loaded guest TLS blocks; touches no
+        // Rust-owned memory.
+        unsafe { cordial_tls_init_thread() };
     }
     vec![
         ("__stack_chk_guard", STACK_CHK_GUARD.as_ptr() as *mut c_void),
@@ -235,23 +239,24 @@ const LEGACY_FILE_SIZE: usize = 152;
 /// process: the function prologue and epilogue compare against the same word.
 /// Low byte zero is the usual convention — it terminates string copies.
 ///
-/// On aarch64 host glibc keeps its process-wide stack guard at TPIDR_EL0 + 40,
-/// which is also bionic's TLS slot 5. `data_overrides()` copies that value
-/// here so guest code reading the import and guest code reading slot 5 agree;
-/// `stack_chk_guard()` reads slot 5 directly.
+/// On aarch64 host glibc keeps its process-wide stack guard in the exported
+/// global `__stack_chk_guard`, not in a TCB slot. `data_overrides()` copies
+/// that value here and `tonic_tls_init_thread` mirrors it into bionic's
+/// TLS_SLOT_STACK_GUARD (slot 5, TP + 40) for each thread, so guest code
+/// reading either the import or slot 5 sees the same canary.
 static STACK_CHK_GUARD: AtomicUsize = AtomicUsize::new(0x0011_2233_4455_6600usize.to_le());
 
 #[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    static __stack_chk_guard: usize;
+    fn cordial_tls_init_thread();
+}
+
+#[cfg(target_arch = "aarch64")]
 fn host_stack_chk_guard() -> usize {
-    let tp: usize;
-    // SAFETY: reading TPIDR_EL0 has no memory side effects; `nostack` keeps the
-    // stack pointer untouched.
-    unsafe {
-        std::arch::asm!("mrs {tp}, tpidr_el0", tp = out(reg) tp, options(nostack, preserves_flags));
-    }
-    // SAFETY: TPIDR_EL0 points at the thread's TCB; bionic's arm64
-    // TLS_SLOT_STACK_GUARD (slot 5) and glibc's stack_guard both live at +40.
-    unsafe { std::ptr::read_volatile((tp + 5 * std::mem::size_of::<usize>()) as *const usize) }
+    // SAFETY: glibc exports __stack_chk_guard as a word in libc.so.6 on
+    // aarch64 Linux; reading it has no side effects.
+    unsafe { std::ptr::read_volatile(std::ptr::addr_of!(__stack_chk_guard)) }
 }
 
 /// The canary's value. An arm64 guest reads it from TLS slot 5 as well as

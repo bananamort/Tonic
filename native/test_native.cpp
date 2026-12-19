@@ -202,13 +202,12 @@ int main() {
                1, TONIC_DRAW_SKIP_OFF, 1, 5) < 0);
 
 #if defined(__aarch64__)
-    // bionic's TLS_SLOT_STACK_GUARD is slot 5; glibc/aarch64 keeps its
-    // stack canary at the same TPIDR_EL0 + 40 offset.
+    // Host glibc keeps its stack canary in a global (not TP+40), so slot 5 is
+    // only guaranteed to hold bionic's canary once the patched Tonic linker
+    // runtime mirrors it; that end-to-end check lives in phase5_arm64.rs.
     uintptr_t tp = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     assert(tp != 0);
-    const uintptr_t guard = reinterpret_cast<const uintptr_t*>(tp)[5];
-    assert(guard != 0);
 #endif
 
     std::printf("tonic_native_test: ok\n");

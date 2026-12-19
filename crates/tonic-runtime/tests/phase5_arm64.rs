@@ -361,8 +361,13 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
         .expect("__stack_chk_guard override registered");
     assert!(!guard_entry.address.is_null());
 
+    // symtab::build -> data_overrides mirrors glibc's global stack canary
+    // into bionic's TP+40 slot (slot 5) for this thread.
     let host_guard = read_slot5();
-    assert_ne!(host_guard, 0, "glibc stack guard slot 5 must be populated");
+    assert_ne!(
+        host_guard, 0,
+        "bionic stack canary slot 5 must be populated"
+    );
     assert_eq!(
         tonic_runtime::bionic::stack_chk_guard(),
         host_guard,
@@ -371,8 +376,23 @@ int* tonic_tls_gnu_addr(void) { return &tonic_tls_gnu_var; }
     let exported_guard = guard_entry.address as *const usize;
     // SAFETY: the override points at Tonic's stable AtomicUsize stack guard.
     assert_eq!(unsafe { std::ptr::read(exported_guard) } as u64, host_guard);
+
+    extern "C" {
+        fn cordial_host_once_probe() -> usize;
+    }
+    // SAFETY: calls std::call_once on a no-op and reads the calling thread's
+    // TP+40 word, proving host libstdc++ TLS no longer aliases bionic slot 5.
+    assert_eq!(
+        unsafe { cordial_host_once_probe() } as u64,
+        host_guard,
+        "std::call_once must not clobber bionic slot 5"
+    );
+
     let thread_guard = std::thread::spawn(read_slot5).join().unwrap();
-    assert_eq!(thread_guard, host_guard, "glibc canary is process-wide");
+    assert_eq!(
+        thread_guard, host_guard,
+        "host threads created through wrapped pthread_create must get bionic slot 5"
+    );
 
     let relocs =
         tonic_linker_sys::dlopen(&relocs_so.display().to_string(), tonic_linker_sys::RTLD_NOW)

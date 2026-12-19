@@ -83,7 +83,21 @@ fn main() {
     println!("cargo:rustc-link-lib=static=tonic_audio_smoke");
     println!("cargo:rustc-link-lib=static=tonic_aaudio");
     println!("cargo:rustc-link-lib=static=tonic_opensl");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_arch == "aarch64" && target_os == "linux" {
+        // Host glibc's aarch64 TLS layout places small startup TLS blocks
+        // (libstdc++'s std::call_once pair, libgcc_s's word) in the gap
+        // between the TCB and Tonic's 64-byte-aligned guest TLS reserve.
+        // Slot 5 (TP+40) must stay free for bionic's stack canary, so link
+        // libstdc++ statically here; its TLS variables then live inside the
+        // main executable's aligned TLS block instead of occupying TP+40.
+        println!("cargo:rustc-link-lib=static=stdc++");
+        println!("cargo:rustc-link-lib=dylib=gcc_s");
+        println!("cargo:rustc-link-lib=dylib=m");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
     println!("cargo:rustc-link-lib=dylib=z");
     println!("cargo:rustc-link-lib=dylib=dl");
     println!("cargo:rustc-link-lib=dylib=pthread");

@@ -83,7 +83,7 @@ index ea03059..f7ca8fa 100644
  #endif
  
 diff --git a/linker/linker_relocate.cpp b/linker/linker_relocate.cpp
-index b9e88b2..b66e48a 100644
+index b9e88b2..a8c1c85 100644
 --- a/linker/linker_relocate.cpp
 +++ b/linker/linker_relocate.cpp
 @@ -26,6 +26,18 @@
@@ -105,7 +105,7 @@ index b9e88b2..b66e48a 100644
  #include "linker_relocate.h"
  
  #include <elf.h>
-@@ -44,6 +56,279 @@
+@@ -44,6 +56,290 @@
  #include "linker_soinfo.h"
  #include "private/bionic_globals.h"
  
@@ -114,14 +114,18 @@ index b9e88b2..b66e48a 100644
 +// Host-TP ELF TLS for aarch64
 +//
 +// The guest runs natively on aarch64 Linux, where TPIDR_EL0 belongs to glibc.
-+// Guest code still uses bionic's TLS ABI: TP + 40 is TLS_SLOT_STACK_GUARD
-+// (also glibc's stack_guard on aarch64), and TLS variables are addressed via
-+// TP-relative offsets produced by R_AARCH64_TLS_TPREL64 or TLSDESC resolvers.
++// Guest code still uses bionic's TLS ABI: TP + 40 is TLS_SLOT_STACK_GUARD,
++// and TLS variables are addressed via TP-relative offsets produced by
++// R_AARCH64_TLS_TPREL64 or TLSDESC resolvers. Host glibc keeps its stack
++// canary in the exported global __stack_chk_guard rather than at TP + 40, so
++// tonic_tls_init_thread mirrors that value into slot 5 for each thread.
 +// A fixed thread_local reserve in this executable has the same TP-relative
 +// offset on every host thread, so each loaded module gets a stable slot inside
 +// it; a per-thread per-module flag records whether the init image has been
 +// copied for that thread.
 +// ---------------------------------------------------------------------------
++
++extern "C" uintptr_t __stack_chk_guard;
 +
 +namespace {
 +
@@ -212,6 +216,13 @@ index b9e88b2..b66e48a 100644
 +      tonic_ensure_initialized(module);
 +    }
 +  }
++  // Android arm64 clang's stack protector reads bionic's TLS_SLOT_STACK_GUARD
++  // (slot 5, TP + 40). The host glibc keeps that slot outside its own ABI;
++  // Tonic's main executable reserves it via the aligned guest-TLS reserve and
++  // static libstdc++ linkage, so mirror glibc's canary here for this thread.
++  volatile uintptr_t* slot5 =
++      reinterpret_cast<volatile uintptr_t*>(tonic_host_tp() + 5 * sizeof(uintptr_t));
++  *slot5 = __stack_chk_guard;
 +}
 +
 +size_t tonic_tls_register(const TlsSegment& segment) {
@@ -385,7 +396,7 @@ index b9e88b2..b66e48a 100644
  static bool is_tls_reloc(ElfW(Word) type) {
    switch (type) {
      case R_GENERIC_TLS_DTPMOD:
-@@ -380,26 +665,20 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -380,26 +676,20 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
        // IHI0044F.
        DL_ERR("%s COPY relocations are not supported", relocator.si->get_realpath());
        return false;
@@ -419,7 +430,7 @@ index b9e88b2..b66e48a 100644
          trace_reloc("RELO TLS_TPREL %16p <- %16p %s",
                      rel_target, reinterpret_cast<void*>(tpoff), sym_name);
          *static_cast<ElfW(Addr)*>(rel_target) = tpoff;
-@@ -409,10 +688,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -409,10 +699,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
        count_relocation_if<IsGeneral>(kRelocRelative);
        {
          size_t module_id = 0;
@@ -436,7 +447,7 @@ index b9e88b2..b66e48a 100644
            module_id = found_in->get_tls()->module_id;
          }
          trace_reloc("RELO TLS_DTPMOD %16p <- %zu %s",
-@@ -429,54 +710,36 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
+@@ -429,54 +721,36 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
          *static_cast<ElfW(Addr)*>(rel_target) = result;
        }
        break;
@@ -510,7 +521,7 @@ index b9e88b2..b66e48a 100644
        }
        break;
  #endif  // defined(__aarch64__)
-@@ -598,9 +861,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+@@ -598,9 +872,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
    relocator.si_strtab = strtab_;
    relocator.si_strtab_size = has_min_version(1) ? strtab_size_ : SIZE_MAX;
    relocator.si_symtab = symtab_;
@@ -521,7 +532,7 @@ index b9e88b2..b66e48a 100644
  #endif
  
    if (android_relocs_ != nullptr) {
-@@ -668,13 +930,16 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
+@@ -668,13 +941,16 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
  
    // Once the tlsdesc_args_ vector's size is finalized, we can write the addresses of its elements
    // into the TLSDESC relocations.
