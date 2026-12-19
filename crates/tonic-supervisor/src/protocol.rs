@@ -22,6 +22,8 @@ pub struct InstanceSummary {
     pub desired_running: bool,
     pub proxy_configured: bool,
     #[serde(default)]
+    pub device_profile: String,
+    #[serde(default)]
     pub netns: Option<String>,
     #[serde(default)]
     pub last_exit_code: Option<i32>,
@@ -169,6 +171,7 @@ mod tests {
             max_retries: Some(3),
             desired_running: true,
             proxy_configured: true,
+            device_profile: "galaxy-s23".into(),
             netns: Some("ns-a".into()),
             last_exit_code: Some(0),
             last_exit_signal: None,

@@ -3,14 +3,23 @@
 //! Adapted from Cordial's `crates/cordial-update/src/http.rs`
 //! (GPL-3.0-or-later): status codes are not transport errors, redirects are
 //! followed by `url_policy` with every hop re-checked against the original
-//! host, and the user agent identifies Tonic truthfully.
+//! host. Roblox-facing requests carry the active Android device profile's
+//! User-Agent; the APKPure mirror keeps its own separate client identity.
 
 use super::url_policy;
 use super::Unreachable;
 use std::io::Read as _;
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!("Tonic/", env!("CARGO_PKG_VERSION"), " (Linux)");
+/// User-Agent sent to the APKPure mirror and its download CDN, which are not
+/// Roblox services and should not see a Roblox Android client identity.
+pub const MIRROR_USER_AGENT: &str = concat!("Tonic/", env!("CARGO_PKG_VERSION"), " (Linux)");
+
+/// User-Agent for Roblox-facing requests: the active device profile's Android
+/// client string, matching the engine's `InitParams.userAgent`.
+pub fn active_user_agent() -> String {
+    crate::device_profile::active_user_agent()
+}
 
 const CONNECT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(20);

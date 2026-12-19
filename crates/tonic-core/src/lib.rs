@@ -6,6 +6,7 @@
 
 pub mod cookies;
 pub mod deeplink;
+pub mod device_profile;
 pub mod fflags;
 pub mod ipc;
 pub mod png;

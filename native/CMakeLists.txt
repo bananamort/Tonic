@@ -28,10 +28,10 @@ set_target_properties(linker PROPERTIES COMPILE_DEFINITIONS "${_linker_defs}")
 
 add_library(tonic_linker_shim STATIC shim.cpp thread_trace.cpp)
 target_link_libraries(tonic_linker_shim PUBLIC linker pthread)
-target_compile_options(tonic_linker_shim PRIVATE -Wall -Wextra)
+target_compile_options(tonic_linker_shim PRIVATE -Wall -Wextra -Werror)
 
 add_library(tonic_elf_probe STATIC elf_probe.cpp)
-target_compile_options(tonic_elf_probe PRIVATE -Wall -Wextra)
+target_compile_options(tonic_elf_probe PRIVATE -Wall -Wextra -Werror)
 
 set(JNIVM_ENABLE_DEBUG ON CACHE BOOL "" FORCE)
 option(TONIC_JNI_TRACE "Log every JNI call libjnivm handles (very slow)" OFF)
@@ -41,25 +41,26 @@ set(JNIVM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 
 add_library(logger STATIC jnivm_logger/log.cpp)
 target_include_directories(logger PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/jnivm_logger)
-target_compile_options(logger PRIVATE -Wall -Wextra)
+target_compile_options(logger PRIVATE -Wall -Wextra -Werror)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
                  ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
 
 add_library(tonic_egl_headless STATIC egl_headless.cpp egl_window.cpp)
 target_link_libraries(tonic_egl_headless PUBLIC ${CMAKE_DL_LIBS} pthread)
-target_compile_options(tonic_egl_headless PRIVATE -Wall -Wextra)
+target_compile_options(tonic_egl_headless PRIVATE -Wall -Wextra -Werror)
 
 add_library(tonic_aaudio STATIC aaudio.cpp)
-target_compile_options(tonic_aaudio PRIVATE -Wall -Wextra)
+target_compile_options(tonic_aaudio PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(tonic_aaudio PUBLIC pthread)
 
 add_library(tonic_opensl STATIC opensles.cpp)
-target_compile_options(tonic_opensl PRIVATE -Wall -Wextra)
+target_compile_options(tonic_opensl PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(tonic_opensl PUBLIC pthread)
 
 add_library(tonic_audio_smoke STATIC audio_smoke.cpp)
 target_link_libraries(tonic_audio_smoke PUBLIC tonic_aaudio tonic_opensl)
+target_compile_options(tonic_audio_smoke PRIVATE -Wall -Wextra -Werror)
 
 # Non-audio, non-desktop Bionic/glibc boundary shims adapted from Cordial.
 # legacy_stdio.cpp calls back into Rust's `cordial_legacy_sf_base/stride`,
@@ -71,13 +72,14 @@ add_library(tonic_liblog STATIC
   netdb_compat.cpp
   foreign_alloc.cpp
   legacy_stdio.cpp)
-target_compile_options(tonic_liblog PRIVATE -Wall -Wextra)
+target_compile_options(tonic_liblog PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(tonic_liblog PUBLIC pthread)
 
 # libjnivm Android framework + virtual GameActivity bridge.
 add_library(tonic_jni_shim STATIC
   jni_shim.cpp
   android_classes.cpp
+  device_profile.cpp
   game_activity.cpp
   init_params.cpp
   cookies.cpp
@@ -90,7 +92,7 @@ add_library(tonic_jni_shim STATIC
   unanswered_classes.cpp
   desktop_stubs.cpp)
 target_link_libraries(tonic_jni_shim PUBLIC jnivm logger tonic_aaudio)
-target_compile_options(tonic_jni_shim PRIVATE -Wall -Wextra)
+target_compile_options(tonic_jni_shim PRIVATE -Wall -Wextra -Werror)
 
 install(TARGETS tonic_linker_shim tonic_jni_shim tonic_elf_probe
         tonic_egl_headless tonic_aaudio tonic_opensl tonic_audio_smoke
@@ -109,7 +111,7 @@ if(TONIC_BUILD_NATIVE_TESTS)
     z
     dl
     pthread)
-  target_compile_options(tonic_native_test PRIVATE -Wall -Wextra -UNDEBUG)
+  target_compile_options(tonic_native_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
   add_test(NAME tonic_native_test COMMAND tonic_native_test)
 
   add_executable(tonic_headless_test test_headless.cpp)
@@ -120,11 +122,11 @@ if(TONIC_BUILD_NATIVE_TESTS)
     tonic_jni_shim
     ${CMAKE_DL_LIBS}
     pthread)
-  target_compile_options(tonic_headless_test PRIVATE -Wall -Wextra -UNDEBUG)
+  target_compile_options(tonic_headless_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
   add_test(NAME tonic_headless_test COMMAND tonic_headless_test)
 
   add_executable(tonic_foreign_alloc_test foreign_alloc_test.cpp foreign_alloc.cpp)
-  target_compile_options(tonic_foreign_alloc_test PRIVATE -Wall -Wextra -UNDEBUG)
+  target_compile_options(tonic_foreign_alloc_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
   add_test(NAME tonic_foreign_alloc_test COMMAND tonic_foreign_alloc_test)
 
   add_executable(tonic_x11_test test_x11_window.cpp)
@@ -132,6 +134,6 @@ if(TONIC_BUILD_NATIVE_TESTS)
     tonic_egl_headless
     ${CMAKE_DL_LIBS}
     pthread)
-  target_compile_options(tonic_x11_test PRIVATE -Wall -Wextra -UNDEBUG)
+  target_compile_options(tonic_x11_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
   add_test(NAME tonic_x11_test COMMAND tonic_x11_test)
 endif()

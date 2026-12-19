@@ -323,6 +323,14 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
 
     let _claim = profile::claim_profile(&opt.profile)?;
     println!("[engine] profile: {}", profile::active().display());
+    let device_profile = crate::device_profile::resolve_and_activate(
+        &profile::active(),
+        opt.device_profile.as_deref(),
+    )?;
+    println!(
+        "[engine] device profile: {}",
+        crate::device_profile::describe(device_profile)
+    );
     let graphics_config = opt.graphics;
     let viewport_width = graphics_config.viewport_width;
     let viewport_height = graphics_config.viewport_height;

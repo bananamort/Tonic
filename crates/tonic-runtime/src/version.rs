@@ -145,6 +145,14 @@ pub fn major_of(version: &str) -> Option<u32> {
     version.split('.').nth(1)?.parse().ok()
 }
 
+/// Fetch the version endpoint for `binary_type` through the shared Roblox HTTP
+/// client, which sends the active Android device profile's User-Agent.
+pub fn fetch(binary_type: &str) -> Result<ClientVersion, String> {
+    let url = format!("{ENDPOINT}{binary_type}");
+    let body = crate::update::http::get_text(&url).map_err(|e| e.to_string())?;
+    parse(&body)
+}
+
 /// Read the version endpoint's success body.
 ///
 /// Separate from the request so the shape can be tested against observed

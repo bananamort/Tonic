@@ -268,12 +268,22 @@ pub fn host_of(url: &str) -> Result<String, Unreachable> {
 /// built with the `socks-proxy` feature. Proxy URLs may carry credentials;
 /// nothing here logs the proxy configuration or its environment variables.
 pub fn agent(connect: Duration, transfer: Duration) -> ureq::Agent {
+    agent_with_user_agent(connect, transfer, &super::http::active_user_agent())
+}
+
+/// Like [`agent`], with an explicit User-Agent. The APKPure mirror passes its
+/// own Tonic client string so Roblox-facing Android identity stays separate.
+pub fn agent_with_user_agent(
+    connect: Duration,
+    transfer: Duration,
+    user_agent: &str,
+) -> ureq::Agent {
     let config = ureq::config::Config::builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .https_only(true)
         .proxy(ureq::Proxy::try_from_env())
-        .user_agent(super::http::USER_AGENT)
+        .user_agent(user_agent)
         .timeout_connect(Some(connect))
         .timeout_global(Some(transfer))
         .build();

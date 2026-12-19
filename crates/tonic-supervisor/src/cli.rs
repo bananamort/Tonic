@@ -58,7 +58,8 @@ manifest (JSON) fields:
     \"backoff_ms\": 250,           // bounded exponential backoff start
     \"max_backoff_ms\": 10000,     // backoff cap
     \"flags\": { \"DFIntTaskSchedulerTargetFps\": \"5\" },
-    \"cookie_env\": \"ROBLOX_COOKIE\"
+    \"cookie_env\": \"ROBLOX_COOKIE\",
+    \"device_profile\": \"pixel-8\" // optional: pixel-8 | pixel-7a | galaxy-s23 | galaxy-tab-s9 | oneplus-11
   }]
 
 isolation:
@@ -281,9 +282,13 @@ fn cmd_validate(parsed: Parsed) -> Result<i32, String> {
             names.push(instance.name.clone());
         } else {
             println!(
-                "{}: profile={} data={} flags={} log={} control={} lock={}",
+                "{}: profile={} device_profile={} data={} flags={} log={} control={} lock={}",
                 instance.name,
                 paths.dir.display(),
+                instance
+                    .device_profile
+                    .as_deref()
+                    .unwrap_or(tonic_core::device_profile::DEFAULT_ID),
                 paths.data_dir.display(),
                 paths.flags_path.display(),
                 paths.log_path.display(),
@@ -472,7 +477,7 @@ fn print_response(response: &AdminResponse, json: bool) -> i32 {
             }
             for inst in instances {
                 println!(
-                    "{}\tstate={}\tpid={}\trestarts={}\tpolicy={}\tmax_retries={}\tdesired={}\tproxy_configured={}\tnetns={}\tlast_exit_code={}\tlast_exit_signal={}",
+                    "{}\tstate={}\tpid={}\trestarts={}\tpolicy={}\tmax_retries={}\tdesired={}\tproxy_configured={}\tdevice_profile={}\tnetns={}\tlast_exit_code={}\tlast_exit_signal={}",
                     inst.name,
                     inst.state,
                     inst.pid.map_or_else(|| "-".into(), |p| p.to_string()),
@@ -482,6 +487,7 @@ fn print_response(response: &AdminResponse, json: bool) -> i32 {
                         .map_or_else(|| "unlimited".into(), |m| m.to_string()),
                     inst.desired_running,
                     inst.proxy_configured,
+                    inst.device_profile,
                     inst.netns.as_deref().unwrap_or("-"),
                     inst.last_exit_code
                         .map_or_else(|| "-".into(), |c| c.to_string()),
@@ -493,12 +499,13 @@ fn print_response(response: &AdminResponse, json: bool) -> i32 {
         }
         AdminResponse::Status { instance, worker } => {
             println!(
-                "{} state={} pid={} restarts={} policy={}",
+                "{} state={} pid={} restarts={} policy={} device_profile={}",
                 instance.name,
                 instance.state,
                 instance.pid.map_or_else(|| "-".into(), |p| p.to_string()),
                 instance.restarts,
-                instance.restart_policy.label()
+                instance.restart_policy.label(),
+                instance.device_profile
             );
             match worker {
                 Some(worker) => print_control_response(worker),
@@ -591,6 +598,8 @@ mod tests {
             "on-failure",
             "always",
             "screenshot",
+            "device_profile",
+            "pixel-8",
         ] {
             assert!(USAGE.contains(needle), "usage missing {needle:?}");
         }

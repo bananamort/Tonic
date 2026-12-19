@@ -13,6 +13,8 @@
 
 #include <jnivm.h>
 
+#include "device_profile.h"
+
 #include <cstdio>
 #include <sys/stat.h>
 #include <atomic>
@@ -621,29 +623,17 @@ public:
     jboolean cpu64Bit = true;
 
     static std::shared_ptr<DeviceStaticParams> Create() {
+        const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<DeviceStaticParams>();
-        // Desktop values, deliberately, with one exception below. Roblox reads
-        // this once and believes it for the session, so it is the single most
-        // load-bearing place to be honest about what Cordial is. Claiming to be
-        // a particular phone would invite device-specific workarounds that do
-        // not apply here.
-        //
-        // `osVersion` is the exception: it is a compatibility gate, not a
-        // description, which is why `DeviceParams`' copy (`init_params.cpp`)
-        // is already "33". With "15" here, a startup path that reads this
-        // object's field logged `Mode 6 failed: Android version is too old to
-        // activate Vulkan` and never presented (5/5, 2026-09-23). 33 is the API
-        // level a real device reports, `docs/traces/waydroid-roblox-startup.log.gz`:
-        // `OS Ver. = 13, Lvl = 33`. The default path reached Vulkan with either
-        // value in two control runs.
-        p->osVersion       = str("33");
-        p->deviceName      = str("Cordial");
-        p->manufacturer    = str("Cordial");
-        p->deviceSku       = str("cordial");
-        p->socModel        = str("cordial");
+        // Every field comes from the active Android device profile Rust pushed
+        // over FFI before engine init, so this object cannot disagree with
+        // bionic properties, InitParams or the User-Agent.
+        p->osVersion       = str(tonic::device_sdk_version().c_str());
+        p->deviceName      = str(profile.model);
+        p->manufacturer    = str(profile.manufacturer);
+        p->deviceSku       = str(profile.device_sku);
+        p->socModel        = str(profile.soc_model);
         p->appBuildVariant = str("release");
-        // Left as the client's own version until Cordial reads it from the APK
-        // manifest; a wrong value here shows up in telemetry and support threads.
         p->appVersion      = str("");
         p->cpu64Bit        = true;
         return p;
@@ -901,42 +891,11 @@ void trace_identity(const char* field) {
             identity_known() ? "signed in" : "nobody");
 }
 
-/// What Cordial answers when the engine asks which platform it is running on.
+/// What Tonic answers when the engine asks which platform it is running on.
 ///
-/// It follows the profile's device identity (`CORDIAL_DEVICE_PROFILE`, see
-/// `device_identity()` in `native/init_params.cpp`): `pc-windows-11`, the
-/// default, answers `Windows`; `android-tablet` and `roblox-app` answer
-/// `Android`. All of those are the engine's own `Enum.Platform` tokens from
-/// libroblox.so's string table.
-///
-/// **This used to answer `Linux` for every profile, and the reason given was
-/// that anything else would be a stub lying.** That argument was about this one
-/// string in isolation, and the identity it sat in had already stopped being
-/// the host: the default profile sends a Windows 11 PC User-Agent and
-/// `BuildInfo` model, so `Linux` was the one field contradicting the rest, and
-/// Cordial was the only host on this machine reporting it (mocktail's
-/// `pc-windows-11` answers `Windows`). The profile is the claim the user chose;
-/// every field of it should say the same thing.
-///
-/// **What this is not.** It is not established as the fix for Settings >
-/// Device Preferences lacking the theme selector: neither
-/// `CORDIAL_PLATFORM_NAME=Android` nor `=Windows` brought it back on 2026-09-14,
-/// signed in, same page, override confirmed in the process environment. See
-/// docs/analysis/platform-identity.md for what was measured about the platform
-/// name and what was not.
-///
-/// It is also not settled whether `getPlatformName` means "the platform this
-/// client runs on" or "the platform this *user* is on", the console-gamertag
-/// sense that `FFlagAddPlatformNameToProfileHeader` and
-/// `DFFlagConsumePlatformNameOverAlternateName` both read as. The two senses
-/// give the same answer on a Linux desktop, which is why the value stands either
-/// way — but do not build anything on the assumption that this is
-/// `Enum.Platform` until someone has printed `UserInputService:GetPlatform()`
-/// inside a running experience.
-///
-/// `CORDIAL_PLATFORM_NAME=<name>` still overrides it, which is also the control:
-/// `CORDIAL_PLATFORM_NAME=Linux` is the previous client in the same session and
-/// the same binary, differing in exactly this string.
+/// Every selectable device profile is a real Android device, so this answers
+/// `Android` (the engine's own `Enum.Platform` token). `CORDIAL_PLATFORM_NAME`
+/// remains an explicit diagnostic override.
 const char* device_platform_name();  // native/init_params.cpp
 
 const char* platform_name() {
@@ -1632,7 +1591,11 @@ public:
     }
 };
 
-jint BuildVersion::SDK_INT = 33;
+jint BuildVersion::SDK_INT = 34;
+
+extern "C" void cordial_refresh_build_version(void) {
+    BuildVersion::SDK_INT = tonic::device_profile().sdk_int;
+}
 
 } // namespace cordial
 

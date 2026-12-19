@@ -26,6 +26,7 @@
 
 #include <jnivm.h>
 
+#include "device_profile.h"
 #include "insets.h"
 #include <vector>
 #include <sys/statvfs.h>
@@ -137,214 +138,13 @@ std::shared_ptr<Object> make_display_metrics(ENV* env);
 /// return one without duplicating the class.
 std::shared_ptr<Insets> cordial_make_zero_insets(ENV* env);
 
-/// Which device identity Cordial presents to the engine and to roblox.com.
+/// The Android platform name reported to the engine.
 ///
-/// Three, not two. **The default is unchanged: `pc-windows-11`.** The third
-/// identity is shipped as a choice, not as a new default -- a tablet identity
-/// was tried by a user and reported breaking PC features, `roblox-app` has no
-/// number behind it either way, and the position this project takes when
-/// nothing has been measured is that the working default keeps working while
-/// the alternatives become things somebody can choose. See the closing
-/// paragraph for what would justify moving it.
-///
-/// **What was measured, on 2026-08-22, before any of this moved.** roblox.com
-/// was fetched four times with four `User-Agent` strings and nothing else
-/// different, and the served HTML compared. The site's own attributes, off
-/// `https://www.roblox.com/games/1818`:
-///
-/// ```text
-/// User-Agent shape             data-app-type  data-device-type  data-is-desktop  site nav bar
-/// ROBLOX Windows App .. Desktop uwp            computer          true             absent
-/// ROBLOX Android App .. Tablet  android        tablet            false            absent
-/// RobloxApp/<v>(GlobalDist;..)  universalapp   computer          true             absent
-/// an ordinary browser           unknown        computer          true             PRESENT
-/// ```
-///
-/// That settles the thing this switch was previously afraid of. The
-/// in-experience web view gets the site's embedded layout for **every**
-/// identity here, and the full desktop site with its own navigation bar only
-/// for a browser `User-Agent` -- the branch roblox.com makes is app against
-/// browser, not PC against Android. `crates/cordial-shell/src/webview.rs` said
-/// the right thing about the browser case and was read as though the *PC*
-/// identity were what preserved the in-app layout; it is not, and nothing here
-/// trades the web view for a graphics tier.
-///
-/// [`RobloxApp`] is the bare app token, the shape Sober sends. Read out of
-/// Sober's own `appData/LocalStorage/appStorage.json`, key `WebViewUserAgent`,
-/// on this machine, rather than inferred:
-///
-/// ```text
-/// Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko)  ROBLOX Android App
-/// 2.730.790 Tablet Hybrid()  GooglePlayStore RobloxApp/2.730.790(GlobalDist;
-/// GooglePlayStore)
-/// ```
-///
-/// **Worth being exact about, because a shorter reading of that same file
-/// caused a wrong brief:** Sober does send `ROBLOX Android App` and `Tablet
-/// Hybrid()`. What it does *not* send is the parenthesised device block --
-/// no memory, no resolution, no DPI, no API level -- and its WebKit token is
-/// WebKitGTK's own. Only the trailing `RobloxApp/...(GlobalDist; ...)` clause
-/// is what "the bare token" means, and that clause alone is enough for
-/// roblox.com to serve the app layout, which the table above is the control
-/// for.
-///
-/// So `roblox-app` claims to be the Roblox app and declines to claim a form
-/// factor at all: no phone, no tablet, no Windows PC, and no device block full
-/// of numbers whose only purpose is to look like hardware Cordial is not. The
-/// channel stays `Cordial` rather than borrowing `GooglePlayStore`, on the same
-/// rule every other identity field in this file follows.
-///
-/// **What this does not do, and must not be read as doing.** It is an identity,
-/// not a graphics-quality request. Nothing here has established that Roblox
-/// tiers its graphics defaults off the `User-Agent` at all -- the engine builds
-/// its picture of the machine from `InitParams` (memory, resolution, density,
-/// `isTablet`), which is a different set of values reaching it by a different
-/// route. [`AndroidTablet`] is the only identity that asserts a mobile form
-/// factor, through `InitParams.isTablet`, and it is the one to reach for if
-/// mobile-tier defaults are what is wanted.
-///
-/// Worth knowing before changing this: the engine being loaded is Roblox's
-/// **Android** build whatever this says. `osVersion` stays "33" in all three
-/// profiles -- see the comment at that field, which records the engine
-/// refusing Vulkan when it was lowered -- so the identity is not internally
-/// uniform and nobody should read it as a complete disguise.
-///
-/// The accepted spellings match `crates/cordial-runtime/src/flags.rs`'s
-/// `DeviceProfile::parse` exactly, **including what an unrecognised value
-/// does**. That agreement is new. This function used to treat anything it did
-/// not recognise as `pc-windows-11` while `flags.rs` treated the same string
-/// as `android-tablet` -- not even its own default -- so
-/// `CORDIAL_DEVICE_PROFILE=tablett` produced a client reporting one identity
-/// in its log while sending the other to the engine, silently. Both sides now
-/// fall back to `pc-windows-11` and both say so.
-/// `MetaQuest` is the Quest build behind an OpenXR session (`cordial-run
-/// --guest-arm64` chooses it unless `CORDIAL_DEVICE_PROFILE` says otherwise).
-/// Under the PC identity the Quest engine was told it ran on Windows with a
-/// keyboard and mouse beside `isVrDevice`, and a game asking whether VR was
-/// on (`UserInputService.VREnabled`) got false while the headset rendered.
-enum class DeviceIdentity { RobloxApp, AndroidTablet, PcWindows11, MetaQuest };
-
-static DeviceIdentity device_identity() {
-    static const DeviceIdentity v = [] {
-        const char* e = getenv("CORDIAL_DEVICE_PROFILE");
-        if (!e) return DeviceIdentity::PcWindows11;
-        std::string s(e);
-        for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-        while (!s.empty() && isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-        while (!s.empty() && isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        if (s.empty()) return DeviceIdentity::PcWindows11;
-        if (s == "roblox-app" || s == "app" || s == "roblox") {
-            return DeviceIdentity::RobloxApp;
-        }
-        if (s == "android-tablet" || s == "android" || s == "tablet") {
-            return DeviceIdentity::AndroidTablet;
-        }
-        if (s == "pc" || s == "pc-windows-11" || s == "windows" || s == "windows-11") {
-            return DeviceIdentity::PcWindows11;
-        }
-        if (s == "meta-quest" || s == "quest" || s == "metaos") {
-            return DeviceIdentity::MetaQuest;
-        }
-        // Reported rather than guessed at, and reported here rather than only
-        // in `flags.rs`: this translation unit is the one that actually
-        // reaches the engine, so a value it did not understand has to be
-        // visible from a run of the client alone.
-        fprintf(stderr,
-                "[cordial] CORDIAL_DEVICE_PROFILE=\"%s\" is not a device profile; using "
-                "pc-windows-11. Known: roblox-app, android-tablet, pc-windows-11, meta-quest\n",
-                e);
-        return DeviceIdentity::PcWindows11;
-    }();
-    return v;
-}
-
-static const char* device_identity_label() {
-    switch (device_identity()) {
-        case DeviceIdentity::AndroidTablet: return "android-tablet";
-        case DeviceIdentity::PcWindows11:   return "pc-windows-11";
-        case DeviceIdentity::MetaQuest:     return "meta-quest";
-        case DeviceIdentity::RobloxApp:     break;
-    }
-    return "roblox-app";
-}
-
-/// The `getPlatformName()` answer that goes with the device identity.
-///
-/// Exposed for `android_classes.cpp` so the platform name cannot disagree with
-/// the rest of the identity. It used to answer `"Linux"` whatever this file
-/// said, so the default `pc-windows-11` profile sent a Windows 11 PC User-Agent
-/// and `BuildInfo` model beside a Linux platform name -- the only one of the
-/// three hosts on this machine to report Linux, while mocktail's matching
-/// profile reports Windows.
-const char* device_platform_name() {
-    switch (device_identity()) {
-        case DeviceIdentity::PcWindows11:   return "Windows";
-        case DeviceIdentity::AndroidTablet: return "Android";
-        // One of the engine's own platform names, and the one Roblox's Quest
-        // app runs as.
-        case DeviceIdentity::MetaQuest:     return "MetaOS";
-        case DeviceIdentity::RobloxApp:     break;
-    }
-    return "Android";
-}
-
-/// Device-identity strings for surfaces that need brand/model/build fields
-/// without inventing a second `device_identity()` switch.
-///
-/// Exposed (non-static) the same way `S_pub` is: other translation units link
-/// against one accessor rather than copy the profile table. `BuildInfo` in
-/// `unanswered_classes.cpp` is the first consumer — hooking those getters
-/// against a local table would make `CORDIAL_DEVICE_PROFILE` change InitParams
-/// and the User-Agent while leaving WebRTC's BuildInfo on a stale answer.
-///
-/// Values stay inside Cordial's own honest vocabulary (manufacturer/device
-/// name already report `"Cordial"`). Only the fields that legitimately differ
-/// by profile — model/device/product form factor, and the Android release
-/// string — change with the switch. `sdk_version` stays `"33"` for every
-/// profile: `DeviceParams.osVersion` is load-bearing for Vulkan and is not
-/// varied by profile either.
-struct DeviceProfile {
-    const char* brand;
-    const char* manufacturer;
-    const char* model;
-    const char* device;
-    const char* product;
-    const char* build_id;
-    const char* build_type;
-    const char* build_release;
-    const char* sdk_version;
-};
-
-const DeviceProfile& device_profile() {
-    static const DeviceProfile v = []() -> DeviceProfile {
-        switch (device_identity()) {
-            case DeviceIdentity::PcWindows11:
-                // model matches mocktail's `class=pc model="Windows 11 PC"`
-                // line; device/product keep the PC form factor distinct from
-                // the tablet identity so a BuildInfo read can see the switch.
-                return DeviceProfile{"Cordial", "Cordial", "Windows 11 PC",
-                                     "cordial_pc", "cordial_pc", "cordial", "user",
-                                     "11", "33"};
-            case DeviceIdentity::AndroidTablet:
-                return DeviceProfile{"Cordial", "Cordial", "Cordial", "cordial",
-                                     "cordial", "cordial", "user", "13", "33"};
-            case DeviceIdentity::MetaQuest:
-                // Cordial's own name, not a headset model: the platform name
-                // says what kind of device this is, and nothing here can say
-                // which headset is on the other end of the runtime.
-                return DeviceProfile{"Cordial", "Cordial", "Cordial VR", "cordial_vr",
-                                     "cordial_vr", "cordial", "user", "13", "33"};
-            case DeviceIdentity::RobloxApp:
-                // Bare app token: no form-factor claim beyond Cordial's own
-                // name, matching the User-Agent arm that drops the device block.
-                return DeviceProfile{"Cordial", "Cordial", "Cordial", "cordial",
-                                     "cordial", "cordial", "user", "13", "33"};
-        }
-        return DeviceProfile{"Cordial", "Cordial", "Cordial", "cordial", "cordial",
-                             "cordial", "user", "13", "33"};
-    }();
-    return v;
-}
+/// Every selectable profile is a real Android device, so `getPlatformName()`
+/// answers "Android" (still overridable by `CORDIAL_PLATFORM_NAME` for
+/// diagnostics). Device identity fields come from `native/device_profile.cpp`,
+/// which Rust populates before engine initialisation.
+const char* device_platform_name() { return "Android"; }
 
 /// The base URL `InitParams` hands the engine. A constant of its own so the
 /// value can be read back out (`cordial_base_url`) and pinned by a test against
@@ -353,83 +153,16 @@ static constexpr const char kBaseUrl[] = "https://www.roblox.com/";
 
 /// The `User-Agent` the engine puts on every HTTP request it makes.
 ///
-/// **This was `"Roblox/Android"`, and the comment above it was wrong in the most
-/// expensive way available.** It said the string was "Roblox's own client
-/// string, not Cordial's: the service routes and gates on it, and a fabricated
-/// one would be both untrue and likely rejected". `Roblox/Android` appears
-/// **zero times** in `libroblox.so`. It was fabricated, by us, and the comment
-/// stated the exact risk of doing so while doing it.
-///
-/// The real client's is in `docs/traces/waydroid-roblox-startup.log.gz` — the
-/// capture AGENTS.md says to grep before investigating anything — and is about
-/// 230 characters of structured device data:
-///
-/// ```text
-/// Mozilla/5.0 (15701MB; 3440x1330; 180x180; 2584x999; Waydroid WayDroid x86_64 Device; 13)
-///  AppleWebKit/537.36 (KHTML, like Gecko)  ROBLOX Android App 2.732.1043 Tablet Hybrid()
-///  GooglePlayStore RobloxApp/2.732.1043 (GlobalDist; GooglePlayStore)
-/// ```
-///
-/// Built here with the same **shape** and Cordial's own **honest values**: real
-/// installed memory, the real window size, the density `DisplayMetrics` already
-/// reports, the API level `Build.VERSION.SDK_INT` already answers, and the
-/// engine version already read out of the binary. The device name stays
-/// `Cordial` rather than borrowing a phone's — matching the format is not the
-/// same as claiming to be hardware we are not, and every other identity field
-/// in this file makes the same choice for the same reason.
-///
-/// **INFERRED that this matters to the server.** It is a candidate for the 304
-/// disconnect because the previous value could not have come from any real
-/// client, not because a server-side check has been observed. If it turns out
-/// to be inert, the string is still right and the old one was still invented.
-///
-/// **[`device_identity`] chooses between three shapes**, and that function's
-/// own doc carries the measurement that says what each one makes roblox.com
-/// serve. Summarised here, because this is where the strings actually are:
-///
-/// `PcWindows11` swaps exactly the two words that would otherwise contradict
-/// `isTablet` below (`Android` and `Tablet`, for `Windows` and `Desktop`),
-/// drops the trailing Android API-level slot rather than filling it with a
-/// guess, and replaces the two `GooglePlayStore` tokens with `Cordial`. Nobody
-/// here has captured what Roblox's actual Windows client sends — only
-/// mocktail's own `class=pc model="Windows 11 PC"` line
-/// (`docs/analysis/flag-init.md` §13) — so it invents no Windows build number,
-/// no NT version, and no other syntax nothing here has seen. **It is also the
-/// one identity roblox.com reads as `data-app-type="uwp"`**, i.e. a Microsoft
-/// Store app, which Cordial is not; that is a cost of the shape rather than
-/// something chosen, and it is part of why it is no longer the default.
-///
-/// `RobloxApp` is the bare app token and nothing else: no `Mozilla`, no WebKit
-/// clause, no `Windows App`/`Android App`, no `Desktop Hybrid`/`Tablet Hybrid`,
-/// and **no parenthesised device block at all** — no memory, no resolution, no
-/// density, no API level. That last omission is the substantive one. Every
-/// number in the other two arms is a description of this machine that Roblox
-/// may tier on, and none of it is information the server needs from a
-/// `User-Agent` when `InitParams` already carries the same facts on a route the
-/// engine actually reads. Dropping it is the smaller claim, not the larger one.
-///
-/// Everything shared between the arms — memory, resolution, density, engine
-/// version, where those appear at all — is unchanged, because none of it is
-/// Android- or Windows-specific in the first place.
+/// Built from the active Android device profile pushed over FFI before engine
+/// init, with the same shape as the captured real client. The app version is
+/// derived from `CORDIAL_ENGINE_VERSION` (`2.734.0.917` -> `2.734.917`).
 static std::string build_user_agent() {
-    long ram_mb = 0;
-    if (FILE* f = fopen("/proc/meminfo", "re")) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            long kb = 0;
-            if (sscanf(line, "MemTotal: %ld kB", &kb) == 1) {
-                ram_mb = kb / 1024;
-                break;
-            }
-        }
-        fclose(f);
-    }
+    const TonicDeviceProfile& profile = tonic::device_profile();
 
     // The engine build is four parts (2.730.0.790); the app version the real
     // client puts in its User-Agent is three (2.732.1043 for engine
     // 2.732.0.1043), dropping the third. Derived rather than hardcoded, so it
-    // cannot go stale across an APK update the way `nativeSetRobloxVersion`'s
-    // literal silently did.
+    // cannot go stale across an APK update.
     std::string app = "0.0.0";
     if (const char* v = getenv("CORDIAL_ENGINE_VERSION")) {
         std::string ver(v);
@@ -446,45 +179,28 @@ static std::string build_user_agent() {
         }
     }
 
-    char buf[512];
-    switch (device_identity()) {
-        case DeviceIdentity::PcWindows11:
-            snprintf(buf, sizeof buf,
-                     "Mozilla/5.0 (%ldMB; %dx%d; 160x160; %dx%d; Cordial) "
-                     "AppleWebKit/537.36 (KHTML, like Gecko)  ROBLOX Windows App %s Desktop "
-                     "Hybrid()  Cordial RobloxApp/%s (GlobalDist; Cordial)",
-                     ram_mb, g_width, g_height, g_width, g_height, app.c_str(), app.c_str());
-            break;
-        case DeviceIdentity::AndroidTablet:
-            snprintf(buf, sizeof buf,
-                     "Mozilla/5.0 (%ldMB; %dx%d; 160x160; %dx%d; Cordial; 33) "
-                     "AppleWebKit/537.36 (KHTML, like Gecko)  ROBLOX Android App %s Tablet "
-                     "Hybrid()  GooglePlayStore RobloxApp/%s (GlobalDist; GooglePlayStore)",
-                     ram_mb, g_width, g_height, g_width, g_height, app.c_str(), app.c_str());
-            break;
-        // The Quest identity sends the bare app token too. What the real
-        // Quest app puts in its User-Agent has not been captured here, and a
-        // guessed device clause would be a claim nothing supports.
-        case DeviceIdentity::MetaQuest:
-        case DeviceIdentity::RobloxApp:
-            // No space before the parenthesis, matching the clause Sober's
-            // own `WebViewUserAgent` carries verbatim. The real Android
-            // client's capture in `docs/traces/` has a space there and the
-            // other two arms above keep it; this arm copies the shape that
-            // was read off a working client on this machine rather than
-            // normalising it to the other one, because which of the two
-            // roblox.com's parser prefers is not something anybody here has
-            // established, and the one with a live client behind it is the
-            // safer copy.
-            //
-            // `ram_mb`, `g_width` and `g_height` are deliberately unused
-            // here; see the doc above on why the device block is the part
-            // worth dropping.
-            (void)ram_mb;
-            snprintf(buf, sizeof buf, "RobloxApp/%s(GlobalDist; Cordial)", app.c_str());
-            break;
-    }
-    return std::string(buf);
+    const std::string width = std::to_string(g_width);
+    const std::string height = std::to_string(g_height);
+    std::string ua = "Mozilla/5.0 (";
+    ua += std::to_string(profile.default_ram_mb);
+    ua += "MB; ";
+    ua += width + "x" + height + "; ";
+    ua += std::to_string(profile.default_dpi) + "x" +
+          std::to_string(profile.default_dpi) + "; ";
+    ua += width + "x" + height + "; ";
+    ua += profile.manufacturer;
+    ua += " ";
+    ua += profile.model;
+    ua += "; ";
+    ua += profile.android_release;
+    ua += ") AppleWebKit/537.36 (KHTML, like Gecko) ROBLOX Android App ";
+    ua += app;
+    ua += " ";
+    ua += tonic::device_profile_form_factor();
+    ua += " Hybrid() GooglePlayStore RobloxApp/";
+    ua += app;
+    ua += " (GlobalDist; GooglePlayStore)";
+    return ua;
 }
 
 } // namespace cordial
@@ -501,7 +217,7 @@ static std::string build_user_agent() {
 /// the failure mode `docs/analysis/platform-identity.md` and this file's own
 /// history warn about: two computations of "what device are we" drifting the
 /// moment one changes and the other does not — a stale window size in one, a
-/// device profile switch (`device_identity`) forgotten in the other. This
+/// device profile switch forgotten in the other. This
 /// is a getter, not a reimplementation: it calls the same function and
 /// copies the same bytes out.
 ///
@@ -1605,34 +1321,19 @@ public:
     jlong lowMemoryKillerForegroundAppThreshold = 0;
 
     static std::shared_ptr<DeviceParams> Create(ENV* env, int width, int height) {
+        const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<DeviceParams>();
         p->appBuildVariant = S("release");
         p->appVersion = S("");
         p->country = S("US");
-        p->deviceName = S("Cordial");
-        p->deviceSku = S("cordial");
-        p->manufacturer = S("Cordial");
-        p->socModel = S("cordial");
+        p->deviceName = S(profile.model);
+        p->deviceSku = S(profile.device_sku);
+        p->manufacturer = S(profile.manufacturer);
+        p->socModel = S(profile.soc_model);
         // The API *level*, not the release name. The engine echoes this field
-        // straight into `[FLog::Graphics] Android API <n>` and gates on it: at
-        // 15 it refused Vulkan with "Android version is too old". 33 is what the
-        // Waydroid capture reports the real client running at (`Lvl = 33`).
-        //
-        // Established by experiment, not inference: setting
-        // `ro.build.version.sdk` and implementing
-        // `android_get_device_api_level()` both left the log saying 15, and only
-        // this field moved it.
-        //
-        // Left at "33" whatever `device_identity()` says -- unlike the
-        // User-Agent and `InitParams.isTablet`, this field is a gate the
-        // engine has been measured refusing Vulkan over, not just a
-        // description, and there is no captured value for what a PC-presenting
-        // client should send here. Changing a load-bearing compatibility
-        // check on a guess is a worse experiment than leaving one field
-        // pointing at Android while the presentational ones point at PC; this
-        // whole switch does not claim to have closed every seam, only the two
-        // that visibly contradicted each other.
-        p->osVersion = S("33");
+        // straight into `[FLog::Graphics] Android API <n>` and gates on it.
+        p->osVersion = S(tonic::device_sdk_version().c_str());
+        p->deviceTotalMemoryMB = profile.default_ram_mb;
         p->testDeviceName = S("");
         // Reported as "not on a metered mobile connection". The engine uses this
         // to decide how aggressively to stream assets.
@@ -1655,7 +1356,7 @@ public:
         if (trace_param_reads()) {
             // The control. `deviceName` is the one parameter field with a
             // standing, independent proof that it reaches the engine — it comes
-            // back out in `[FLog::Graphics] Vulkan Android Device: Cordial` —
+            // back out in `[FLog::Graphics] Vulkan Android Device: <model>` —
             // so if this getter does not fire either, the probe is broken and
             // the run says nothing about PlatformParams.
             c->HookInstanceGetterFunction(env, "deviceName",
@@ -1701,56 +1402,33 @@ public:
     jint viewportHeightMm = 190;
 
     static std::shared_ptr<PlatformParams> Create(ENV* env, const char* assets, int width, int height) {
+        const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<PlatformParams>();
         p->assetFolderPath = S(assets);
-        // Only one third of this is load-bearing. `isTouchDevice` is read —
-        // twice per cold start, measured — so it is the one the engine
-        // genuinely learns from. `isKeyboardDevice` and `isMouseDevice` are
-        // **never read at all**, so they are documentation rather than
-        // configuration: true is what is honest about a host with a keyboard
-        // and a mouse on its seat, and the engine has never asked. Do not reach
-        // for these two when input misbehaves; they cannot be the cause.
         p->isKeyboardDevice = true;
         p->isMouseDevice = true;
-        // The headset is the input device under the Quest identity: its
-        // controllers, through OpenXR. Never read either way (above), so this
-        // keeps the identity's fields agreeing rather than changing input.
-        if (device_identity() == DeviceIdentity::MetaQuest) {
-            p->isKeyboardDevice = false;
-            p->isMouseDevice = false;
-        }
-        // Was a hardcoded `false`, which was true of every machine this has
-        // been developed on and false of the ones the client is for. It now
-        // reports what the display backend found on the seat, with
-        // `CORDIAL_INPUT_TOUCH` overriding it either way — see
-        // `android::input::report_touchscreen`, which resolves both into the
-        // single answer stored here.
+        // Reports what the display backend found on the seat, with
+        // `CORDIAL_INPUT_TOUCH` overriding it either way.
         p->isTouchDevice = cordial::host_has_touchscreen() ? JNI_TRUE : JNI_FALSE;
         // Roblox lays its UI out in dp and picks image-asset resolutions from
-        // this. At 1.0 it builds the interface for a low-density phone, which
-        // is why the app shell looks coarse on a desktop panel. Overridable
-        // because the right value depends on the display, and nothing here can
-        // measure the display's physical size reliably.
-        {
-            const char* v = getenv("CORDIAL_DPI_SCALE");
-            float scale = 1.0f;
-            if (v && *v) {
-                float parsed = strtof(v, nullptr);
-                if (parsed > 0.0f && parsed <= 8.0f) {
-                    scale = parsed;
-                } else {
-                    fprintf(stderr,
-                            "[android] CORDIAL_DPI_SCALE=%s is not a scale between 0 and 8;"
-                            " using 1.0\n", v);
-                }
+        // this. Default to the profile's density against Android's 160 dpi
+        // baseline; `CORDIAL_DPI_SCALE` remains an explicit override.
+        float scale = static_cast<float>(profile.default_dpi) / 160.0f;
+        if (const char* v = getenv("CORDIAL_DPI_SCALE"); v && *v) {
+            float parsed = strtof(v, nullptr);
+            if (parsed > 0.0f && parsed <= 8.0f) {
+                scale = parsed;
+            } else {
+                fprintf(stderr,
+                        "[android] CORDIAL_DPI_SCALE=%s is not a scale between 0 and 8;"
+                        " using profile density\n", v);
             }
-            p->dpiScale = scale;
         }
-        // Physical size at roughly 96 DPI, which is what a desktop display is.
-        // A phone's 400+ DPI here would make the engine scale its UI for a
-        // screen held at arm's length.
-        p->viewportWidthMm = static_cast<jint>(width * 25.4 / 96.0);
-        p->viewportHeightMm = static_cast<jint>(height * 25.4 / 96.0);
+        p->dpiScale = scale;
+        // Physical size derived from the profile's density.
+        const double dpi = static_cast<double>(profile.default_dpi);
+        p->viewportWidthMm = static_cast<jint>(width * 25.4 / dpi);
+        p->viewportHeightMm = static_cast<jint>(height * 25.4 / dpi);
         to_jni(env, p);
         return p;
     }
@@ -1839,37 +1517,18 @@ public:
         // The platform name is printed with the rest because it is answered
         // from `android_classes.cpp`, and a run is the only place the two can
         // be seen to agree; `CORDIAL_PLATFORM_NAME` shows up here too.
+        const TonicDeviceProfile& profile = tonic::device_profile();
         std::string ua = build_user_agent();
         fprintf(stderr,
                 "[cordial] device identity: %s (isTablet=%s, platform=%s, User-Agent: %s)\n",
-                device_identity_label(),
-                device_identity() == DeviceIdentity::AndroidTablet ? "true" : "false",
+                profile.id, profile.form_factor == 1 ? "true" : "false",
                 platform_name(), ua.c_str());
         p->userAgent = S(ua.c_str());
         p->deviceParams = DeviceParams::Create(env, width, height);
         p->platformParams = PlatformParams::Create(env, assets, width, height);
         // "Potato" is Roblox's own name for a device below the quality floor.
         p->isPotato = false;
-        // **True only under `android-tablet`, and that makes it the one field
-        // in this file that asserts a mobile form factor.**
-        //
-        // Tablet rather than phone, when it is claimed at all: a desktop window
-        // is a large screen and that agrees with the XLARGE reported through
-        // AConfiguration. It is false under `pc-windows-11` because a
-        // User-Agent saying `Windows` and `Desktop` beside a field saying
-        // tablet is a worse story than either half told alone, and false under
-        // the default `roblox-app` for the plainer reason that Cordial is a
-        // window on a desktop with a keyboard and a mouse, and the bare app
-        // token deliberately claims no form factor at all.
-        //
-        // Worth stating because it is the thing most likely to be assumed the
-        // other way: **`roblox-app` is not a request for mobile-tier
-        // graphics.** Nothing here has established that Roblox tiers graphics
-        // defaults off the User-Agent, and this field -- which the engine does
-        // read -- says the same under `roblox-app` as it did under
-        // `pc-windows-11`. Anyone chasing mobile-tier defaults wants
-        // `android-tablet`, and wants to measure it rather than assume it.
-        p->isTablet = device_identity() == DeviceIdentity::AndroidTablet;
+        p->isTablet = profile.form_factor == 1;
         // True for the Quest build, which only ever runs here behind an
         // OpenXR session (`cordial-run --guest-arm64` sets CORDIAL_VR_DEVICE).
         // It is what picks the app shell's place: false loads

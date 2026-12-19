@@ -40,6 +40,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 struct Args {
     profile: String,
+    device_profile: Option<String>,
     control_socket: Option<PathBuf>,
     report: Option<PathBuf>,
     exit_after_ms: Option<u64>,
@@ -53,6 +54,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             profile: "default".into(),
+            device_profile: None,
             control_socket: None,
             report: None,
             exit_after_ms: None,
@@ -77,6 +79,17 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match args[i].as_str() {
             "--profile" => {
                 parsed.profile = take(&mut i, "--profile")?;
+                i += 1;
+            }
+            "--device-profile" => {
+                let id = take(&mut i, "--device-profile")?;
+                if tonic_core::device_profile::get(&id).is_none() {
+                    return Err(format!(
+                        "unknown --device-profile {id:?}; known: {}",
+                        tonic_core::device_profile::id_list()
+                    ));
+                }
+                parsed.device_profile = Some(id);
                 i += 1;
             }
             "--control-socket" => {
@@ -409,6 +422,7 @@ struct ProxyVarReport {
 #[derive(Serialize)]
 struct EnvReport {
     profile: String,
+    device_profile: Option<String>,
     profile_root: Option<String>,
     profile_dir: String,
     files_dir: Option<String>,
@@ -617,6 +631,7 @@ fn run() -> Result<i32, String> {
         }
         let report = EnvReport {
             profile: args.profile.clone(),
+            device_profile: args.device_profile.clone(),
             profile_root: std::env::var("TONIC_PROFILE_ROOT").ok(),
             profile_dir: profile_dir.display().to_string(),
             files_dir: std::env::var("TONIC_FILES_DIR").ok(),

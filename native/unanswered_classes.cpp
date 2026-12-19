@@ -44,6 +44,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include "device_profile.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -62,22 +64,6 @@ using jnivm::Class;
 using jnivm::ENV;
 using jnivm::Object;
 using jnivm::String;
-
-/// Device profile from `init_params.cpp` — one source of truth for brand /
-/// model / build fields. Declared rather than shared through a header because
-/// the framework layer's cross-file surface is declarations like `S_pub`.
-struct DeviceProfile {
-    const char* brand;
-    const char* manufacturer;
-    const char* model;
-    const char* device;
-    const char* product;
-    const char* build_id;
-    const char* build_type;
-    const char* build_release;
-    const char* sdk_version;
-};
-const DeviceProfile& device_profile();
 
 namespace {
 
@@ -283,17 +269,16 @@ public:
 /// static-vs-instance, and a mismatch fails silently — the same failure that
 /// hit `NetworkUtils.getPublicIPv4Addresseses` above.
 ///
-/// Answers come from `device_profile()` in `init_params.cpp` (declared just
-/// outside this anonymous namespace), so `CORDIAL_DEVICE_PROFILE=pc-windows-11`
-/// changes BuildInfo in the same run as InitParams and the User-Agent. Nothing
-/// has been observed calling these yet (the engine resolves the class and
-/// stops); they are hooked so a future call cannot invent a second device
+/// Answers come from `tonic::device_profile()` in `device_profile.cpp`, the
+/// same active profile InitParams, bionic properties and the User-Agent use.
+/// Nothing has been observed calling these yet (the engine resolves the class
+/// and stops); they are hooked so a future call cannot invent a second device
 /// identity.
 class WebRtcBuildInfo : public Object {
 public:
 #define BUILDINFO_GETTER(name, field)                                          \
     static std::shared_ptr<String> name(ENV*, Class*) {                        \
-        return S(device_profile().field);                                      \
+        return S(tonic::device_profile().field);                               \
     }
     BUILDINFO_GETTER(getBrand, brand)
     BUILDINFO_GETTER(getDeviceManufacturer, manufacturer)
@@ -302,8 +287,10 @@ public:
     BUILDINFO_GETTER(getDeviceProduct, product)
     BUILDINFO_GETTER(getAndroidBuildId, build_id)
     BUILDINFO_GETTER(getBuildType, build_type)
-    BUILDINFO_GETTER(getBuildRelease, build_release)
-    BUILDINFO_GETTER(getSdkVersion, sdk_version)
+    BUILDINFO_GETTER(getBuildRelease, android_release)
+    static std::shared_ptr<String> getSdkVersion(ENV*, Class*) {
+        return S(tonic::device_sdk_version().c_str());
+    }
 #undef BUILDINFO_GETTER
 
     static void Register(ENV* env) {

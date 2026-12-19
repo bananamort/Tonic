@@ -175,6 +175,7 @@ mod tests {
                 max_backoff_ms: 1000,
                 flags: BTreeMap::new(),
                 cookie_env: None,
+                device_profile: None,
             }],
         }
     }

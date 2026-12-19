@@ -466,6 +466,7 @@ impl Supervisor {
             max_retries: inst.config.max_retries,
             desired_running: inst.desired_running,
             proxy_configured: inst.config.proxy.is_some(),
+            device_profile: effective_device_profile(&inst.config, &inst.paths.dir),
             netns: self
                 .options
                 .netns_override
@@ -1037,6 +1038,9 @@ fn build_worker_command(
     if let Some(var) = &instance.cookie_env {
         command.arg("--cookie-env").arg(var);
     }
+    if let Some(id) = &instance.device_profile {
+        command.arg("--device-profile").arg(id);
+    }
     for key in PROXY_ENV_VARS {
         command.env_remove(key);
     }
@@ -1065,6 +1069,19 @@ fn signal_group(pid: u32, signal: Signal) {
     if killpg(pid, signal).is_err() {
         let _ = kill(pid, signal);
     }
+}
+
+fn effective_device_profile(config: &InstanceConfig, dir: &Path) -> String {
+    if let Some(id) = &config.device_profile {
+        return id.clone();
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("device-profile")) {
+        let id = text.trim();
+        if tonic_core::device_profile::get(id).is_some() {
+            return id.to_string();
+        }
+    }
+    tonic_core::device_profile::DEFAULT_ID.to_string()
 }
 
 fn unknown_instance(name: &str) -> AdminResponse {
@@ -1097,6 +1114,7 @@ mod tests {
             max_backoff_ms: 100,
             flags: BTreeMap::new(),
             cookie_env: None,
+            device_profile: None,
         }
     }
 
@@ -1206,6 +1224,32 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|arg| arg == "--cookie-env"));
+    }
+
+    #[test]
+    fn command_passes_device_profile_from_config_when_configured() {
+        let root = PathBuf::from("/tmp/tonic-root");
+        let paths = InstancePaths::resolve(&root, "alpha").unwrap();
+        let mut cfg = instance("alpha", None);
+        cfg.device_profile = Some("galaxy-tab-s9".into());
+        let command = build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--device-profile" && w[1] == "galaxy-tab-s9"));
+        assert_eq!(effective_device_profile(&cfg, &paths.dir), "galaxy-tab-s9");
+
+        let plain = instance("alpha", None);
+        assert_eq!(effective_device_profile(&plain, &paths.dir), "pixel-8");
+        let command = build_worker_command(&WorkerSpec::default(), &plain, &paths, &root, None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "--device-profile"));
     }
 
     #[test]
