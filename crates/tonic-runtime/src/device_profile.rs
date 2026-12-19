@@ -44,7 +44,6 @@ struct RawDeviceProfile {
 
 extern "C" {
     fn tonic_set_device_profile(profile: *const RawDeviceProfile) -> c_int;
-    fn tonic_get_device_profile() -> *const RawDeviceProfile;
     fn cordial_build_user_agent(buf: *mut c_char, n: usize) -> usize;
 }
 
@@ -54,10 +53,7 @@ pub fn active() -> &'static DeviceProfile {
     let guard = ACTIVE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match *guard {
-        Some(profile) => profile,
-        None => default_profile(),
-    }
+    (*guard).unwrap_or_else(default_profile)
 }
 
 /// Resolve the profile for `profile_dir`, persisting it owner-only, then make
@@ -214,6 +210,10 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
     use std::os::unix::fs::PermissionsExt;
+
+    extern "C" {
+        fn tonic_get_device_profile() -> *const RawDeviceProfile;
+    }
 
     fn restore_default() {
         activate(default_profile()).unwrap();
