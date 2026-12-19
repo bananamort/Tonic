@@ -545,8 +545,6 @@ pub struct HeadlessEgl {
     mode: HeadlessMode,
     virtual_width: i32,
     virtual_height: i32,
-    target_width: i32,
-    target_height: i32,
 }
 
 impl HeadlessEgl {
@@ -577,8 +575,6 @@ impl HeadlessEgl {
         let mode = config.mode;
         let virtual_width = config.virtual_width;
         let virtual_height = config.virtual_height;
-        let target_width = config.target_width;
-        let target_height = config.target_height;
         configure(config)?;
 
         // SAFETY: EGL_DEFAULT_DISPLAY is null; the shim maps it to Mesa's
@@ -680,8 +676,6 @@ impl HeadlessEgl {
             mode,
             virtual_width,
             virtual_height,
-            target_width,
-            target_height,
         })
     }
 
@@ -769,41 +763,10 @@ impl HeadlessEgl {
                 last_error()
             ));
         }
-        let width_usize = usize::try_from(self.target_width)
-            .map_err(|_| "invalid render target width".to_string())?;
-        let height_usize = usize::try_from(self.target_height)
-            .map_err(|_| "invalid render target height".to_string())?;
-        let len = width_usize
-            .checked_mul(height_usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "invalid render target dimensions".to_string())?;
-        let mut rgba = vec![0u8; len];
-        let mut out_width = 0;
-        let mut out_height = 0;
-        // SAFETY: `rgba` is valid for `rgba.len()` bytes, out pointers are stack
-        // locals, and the current context belongs to this session.
-        let rc = unsafe {
-            tonic_headless_egl_read_frame_rgba(
-                rgba.as_mut_ptr(),
-                rgba.len(),
-                &mut out_width,
-                &mut out_height,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("read_frame_rgba failed ({rc}): {}", last_error()));
-        }
-        if out_width != self.target_width || out_height != self.target_height {
-            return Err(format!(
-                "read_frame_rgba size mismatch: got {out_width}x{out_height}, expected {}x{}",
-                self.target_width, self.target_height
-            ));
-        }
-        Ok(HeadlessFrame {
-            width: out_width,
-            height: out_height,
-            rgba,
-        })
+        // Query the currently bound surface dimensions each time: a window
+        // resize or live SetMode target change updates the native record after
+        // construction.
+        read_current_frame_rgba()
     }
 
     pub fn stats(&self) -> HeadlessEglStats {
