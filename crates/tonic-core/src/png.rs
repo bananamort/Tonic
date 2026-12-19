@@ -143,7 +143,7 @@ mod tests {
     fn flips_bottom_up_rows_to_top_down() {
         // 2x3 image, bottom-up: row 0 = bottom (C), row 1 = middle (B), row 2 = top (A).
         let mut bottom_up = Vec::new();
-        for tag in [b'C', b'B', b'A'] {
+        for tag in *b"CBA" {
             for _ in 0..2 {
                 bottom_up.extend_from_slice(&[tag, tag, tag, 0xff]);
             }
