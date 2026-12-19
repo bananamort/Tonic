@@ -674,11 +674,11 @@ fn cmd_send_mouse(parsed: Parsed) -> Result<i32, String> {
 
 fn cmd_send_text(parsed: Parsed) -> Result<i32, String> {
     let name = require_one_name(&parsed)?;
+    let socket = client_socket(&parsed)?;
     let text = parsed
         .text
         .ok_or_else(|| "send-text needs --text <string>".to_string())?;
     validate_send_text(&text)?;
-    let socket = client_socket(&parsed)?;
     let response = send_admin(
         &socket,
         &AdminRequest::SendText {
