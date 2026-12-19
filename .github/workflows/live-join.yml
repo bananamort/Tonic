@@ -517,7 +517,7 @@ jobs:
               STATUS=0
               TIMEOUT_SECONDS=$((RUN_SECONDS + 45))
               if [ "$VERIFY_SHOT" = "true" ]; then
-                bash .github/scripts/live-join-screenshot.sh "${TIMEOUT_SECONDS}s" \
+                bash .github/scripts/live-join-screenshot.sh "${TIMEOUT_SECONDS}" \
                   cargo run -q -p tonic-runtime --locked -- "${ENGINE_ARGS[@]}" || STATUS=$?
               else
                 timeout --kill-after=5s "${TIMEOUT_SECONDS}s" \

@@ -135,6 +135,11 @@ pub fn encode_rgba_png(
 /// Inspect an RGBA8 PNG: verify the signature, every chunk CRC, IHDR
 /// dimensions/format, zlib inflation and unfiltered scanline layout, and
 /// report pixel/colour statistics.
+///
+/// This is intended for Tonic's own local owner-only screenshots, not
+/// untrusted input. Inflated output is capped at the expected scanline size,
+/// but callers must not treat this parser as a hardened decoder for
+/// arbitrary files.
 pub fn inspect_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
     if !bytes.starts_with(&PNG_SIGNATURE) {
         return Err("not a PNG: signature mismatch".into());
@@ -238,8 +243,8 @@ pub fn inspect_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
         .checked_add(1)
         .and_then(|row| (height as usize).checked_mul(row))
         .ok_or_else(|| "PNG scanline buffer size overflow".to_string())?;
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat)
-        .map_err(|_| "PNG IDAT zlib inflate failed".to_string())?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, scanline_len)
+        .map_err(|_| "PNG IDAT zlib inflate failed or exceeded scanline size".to_string())?;
     if raw.len() != scanline_len {
         return Err(format!(
             "PNG scanline data is {} bytes, expected {scanline_len}",
@@ -277,6 +282,9 @@ pub fn inspect_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
 }
 
 /// Validate a Tonic RGBA8 PNG screenshot and reject blank or solid images.
+///
+/// Intended for Tonic's own local owner-only screenshots (not untrusted
+/// input); see [`inspect_rgba_png`] for the parser's limits.
 pub fn validate_rgba_png(bytes: &[u8]) -> Result<PngStats, String> {
     let stats = inspect_rgba_png(bytes)?;
     if stats.non_zero_pixels == 0 {
@@ -421,5 +429,29 @@ mod tests {
         let mut trailing = png.clone();
         trailing.push(0);
         assert!(inspect_rgba_png(&trailing).is_err());
+    }
+
+    #[test]
+    fn inflate_limit_rejects_data_larger_than_scanlines() {
+        // A valid 2x2 PNG relabelled as 1x1: the IDAT stream inflates to more
+        // bytes than a 1x1 RGBA scanline needs, so the capped inflater rejects it.
+        let mut png = encode_rgba_png(
+            2,
+            2,
+            &[
+                0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff, 0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0,
+                0xc0, 0xff,
+            ],
+        )
+        .unwrap();
+        png[16..20].copy_from_slice(&1u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1u32.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        let err = inspect_rgba_png(&png).unwrap_err();
+        assert!(
+            err.contains("exceeded scanline size"),
+            "unexpected error: {err}"
+        );
     }
 }

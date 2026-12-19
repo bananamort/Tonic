@@ -10,6 +10,11 @@ set -euo pipefail
 TIMEOUT_SECONDS="$1"
 shift
 
+if [[ ! "$TIMEOUT_SECONDS" =~ ^[0-9]+$ ]]; then
+  echo "live-join-screenshot.sh: timeout seconds must be a bare integer, got: $TIMEOUT_SECONDS" >&2
+  exit 2
+fi
+
 ENGINE_LOG=/tmp/tonic-engine.log
 DEADLINE=$(( $(date +%s) + TIMEOUT_SECONDS ))
 timeout --kill-after=5s "${TIMEOUT_SECONDS}s" "$@" > "$ENGINE_LOG" 2>&1 &
@@ -31,9 +36,18 @@ done
 
 if [ "$JOIN_OBSERVED" -eq 1 ]; then
   echo "[live] join evidence observed; verifying cpu-render screenshot"
+  # Give llvmpipe a few seconds to render a real frame before sampling pixels.
+  WAITED=0
+  while [ "$WAITED" -lt 5 ] \
+    && kill -0 "$ENGINE_PID" 2>/dev/null \
+    && [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    sleep 1
+    WAITED=$((WAITED + 1))
+  done
   if ! ./target/debug/tonic-runtime verify-screenshot \
     --socket /tmp/tonic-profiles/live/control.sock; then
     kill "$ENGINE_PID" 2>/dev/null || true
+    wait "$ENGINE_PID" 2>/dev/null || true
     exit 1
   fi
 fi

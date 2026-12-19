@@ -99,6 +99,8 @@ jobs:
             -w /work \
             tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
+              bash -n .github/scripts/live-join-screenshot.sh
+              echo "live-join-screenshot.sh syntax ok"
               cargo fmt --all -- --check
               cargo clippy --workspace --all-targets --locked -- -D warnings
             '
