@@ -104,6 +104,11 @@
 //! `PTHREAD_COND_INITIALIZER` is all zeroes, so a statically-initialised
 //! condition variable can reach `wait` without `init` ever being called.
 
+// The exported bionic pthread entry points are C ABI functions registered in
+// the linker symbol table; each validates null and object shape before use, so
+// clippy's safe-Rust raw-pointer heuristic does not apply at this boundary.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use crate::ffi_util::{overlay_ref, store_out};
 #[cfg(target_arch = "aarch64")]
 use std::ffi::c_ulong;
@@ -1212,7 +1217,7 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
     {
         // native/thread_trace.cpp references this exported attr resolver
         // weakly; keep a strong reference here so the final binary retains it.
-        let _ = std::hint::black_box(cordial_pthread_attr_real as usize);
+        let _ = std::hint::black_box(cordial_pthread_attr_real as *const () as usize);
     }
     // `mut` is only needed for the aarch64 extension below; unused on x86_64.
     #[allow(unused_mut)]
@@ -2106,7 +2111,7 @@ mod tests {
         // more, so the bound above keeps that failure visible.
         let seen = SEEN_STACK.load(Ordering::SeqCst) as usize;
         assert!(
-            seen >= REQUESTED_STACK && seen <= 4 * REQUESTED_STACK,
+            (REQUESTED_STACK..=4 * REQUESTED_STACK).contains(&seen),
             "the new thread must see at least the stack size that was set on \
              the attr it was created with, round-tripped through \
              pthread_create and pthread_getattr_np (saw {seen})"
