@@ -1185,6 +1185,30 @@ fn libc_einval() -> c_int {
     22 // EINVAL, identical in both libcs
 }
 
+/// aarch64 glibc exports `__register_atfork` from `libc.so.6` but not the
+/// `pthread_atfork` static wrapper (arm builds keep that in
+/// `libpthread_nonshared.a`), so guest imports of `pthread_atfork` have no
+/// host symbol to forward to. Register directly with glibc's entry point.
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn pthread_atfork(
+    prepare: Option<unsafe extern "C" fn()>,
+    parent: Option<unsafe extern "C" fn()>,
+    child: Option<unsafe extern "C" fn()>,
+) -> c_int {
+    unsafe extern "C" {
+        fn __register_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+            dso_handle: *mut c_void,
+        ) -> c_int;
+    }
+    // SAFETY: `__register_atfork` is glibc's exported implementation; a null
+    // `dso_handle` keeps the handlers registered for the process lifetime,
+    // matching bionic where `pthread_atfork` has no unregister counterpart.
+    unsafe { __register_atfork(prepare, parent, child, std::ptr::null_mut()) }
+}
+
 /// `CORDIAL_COND_PASSTHROUGH=1`: leave `pthread_cond_*` to the host on x86_64.
 ///
 /// **A diagnostic switch, off by default, and not a fix.** The condition
@@ -1267,6 +1291,7 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
         f!("pthread_attr_setstack", attr_setstack),
         f!("pthread_attr_getstack", attr_getstack),
         f!("pthread_getattr_np", getattr_np),
+        f!("pthread_atfork", pthread_atfork),
     ]);
     if bypass_cond {
         v.retain(|(name, _)| !name.starts_with("pthread_cond_"));
@@ -2130,5 +2155,15 @@ mod tests {
         // `pthread_create` passes null for "default attributes", and the
         // translation must hand that back as it is.
         assert!(cordial_pthread_attr_real(std::ptr::null()).is_null());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn atfork_registers_handlers_with_glibc() {
+        unsafe extern "C" fn noop() {}
+        // SAFETY: the function pointers are valid no-op C handlers and this
+        // calls glibc's real registration entry point.
+        let rc = unsafe { pthread_atfork(Some(noop), Some(noop), Some(noop)) };
+        assert_eq!(rc, 0, "pthread_atfork must reach __register_atfork");
     }
 }

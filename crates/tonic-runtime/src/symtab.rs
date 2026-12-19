@@ -429,7 +429,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
 
 #[cfg(target_arch = "aarch64")]
 const SAFE_HOST_LIBC: &[&str] = &[
-    "pthread_atfork",
     "pthread_condattr_destroy",
     "pthread_condattr_init",
     "pthread_condattr_setclock",
@@ -1244,12 +1243,12 @@ mod tests {
             "pthread_attr_init",
             "pthread_getattr_np",
             "pthread_once",
+            "pthread_atfork",
         ] {
             let entry = find_entry(&table, "libc.so", symbol).expect("pthread symbol");
             assert_eq!(entry.source, Source::Tonic, "{symbol}");
         }
         for symbol in [
-            "pthread_atfork",
             "pthread_rwlock_init",
             "pthread_mutexattr_settype",
             "pthread_join",
