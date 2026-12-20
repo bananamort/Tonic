@@ -304,7 +304,7 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// Boot the headless engine and pump until `--run` expires. Exits via `_exit`
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
-    let metrics = crate::perf::start(opt.metrics_interval);
+    let metrics = crate::perf::start(opt.metrics_interval, opt.perf_threads);
     match run_inner(opt) {
         Ok(()) => {
             metrics.finish();

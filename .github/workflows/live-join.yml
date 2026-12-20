@@ -56,6 +56,11 @@ on:
         required: false
         type: boolean
         default: false
+      perf_threads:
+        description: "Pass --perf-threads for per-thread CPU, memory, and asset [perf] breakdown"
+        required: false
+        type: boolean
+        default: true
   pull_request:
     paths:
       - 'crates/**'
@@ -92,6 +97,7 @@ jobs:
       VERIFY_SCREENSHOT: ${{ github.event.inputs.verify_screenshot || 'false' }}
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
+      PERF_THREADS: ${{ github.event.inputs.perf_threads || 'true' }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
     steps:
       - name: Checkout repository and submodules
@@ -176,6 +182,7 @@ jobs:
             -e VERIFY_SCREENSHOT \
             -e APK_URL \
             -e HOST_LIBC \
+            -e PERF_THREADS \
             -e LIVE_JOIN_ARCH \
             -e ALL_PROXY="${TONIC_PROXY:-}" \
             -e HTTP_PROXY="${TONIC_PROXY:-}" \
@@ -199,6 +206,7 @@ jobs:
               fi
 
               VERIFY_SHOT=$(printf "%s" "${VERIFY_SCREENSHOT:-false}" | tr "A-Z" "a-z")
+              PERF_THREADS_LC=$(printf "%s" "${PERF_THREADS:-true}" | tr "A-Z" "a-z")
               if [ "$VERIFY_SHOT" = "true" ] && [ "${GRAPHICS_MODE:-minimal}" != "cpu-render" ]; then
                 echo "[live] verify_screenshot requires graphics_mode=cpu-render" >&2
                 exit 2
@@ -513,6 +521,9 @@ jobs:
               )
               if [ "${HOST_LIBC:-false}" = "true" ]; then
                 ENGINE_ARGS+=(--host-libc)
+              fi
+              if [ "$PERF_THREADS_LC" = "true" ]; then
+                ENGINE_ARGS+=(--perf-threads)
               fi
               STATUS=0
               TIMEOUT_SECONDS=$((RUN_SECONDS + 45))
