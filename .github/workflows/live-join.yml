@@ -231,6 +231,7 @@ jobs:
                 echo "[live] ROBLOX_COOKIE repository secret is required" >&2
                 exit 2
               fi
+              ROBLOX_COOKIE_ORIG="${ROBLOX_COOKIE:-}"
 
               VERIFY_SHOT=$(printf "%s" "${VERIFY_SCREENSHOT:-false}" | tr "A-Z" "a-z")
               PERF_THREADS_LC=$(printf "%s" "${PERF_THREADS:-true}" | tr "A-Z" "a-z")
@@ -337,7 +338,7 @@ jobs:
                 # WG_CONF was unset above; wg0.conf is already torn down by the
                 # EXIT trap, so WG_CONF is no longer in the environment and
                 # cannot appear in the runtime log. Only these two need redaction.
-                for secret in "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
+                for secret in "${ROBLOX_COOKIE_ORIG:-}" "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
                   if [ -n "$secret" ]; then
                     line="${line//"$secret"/[REDACTED]}"
                   fi
@@ -407,8 +408,37 @@ jobs:
                 fi
               }
 
+              rotated_roblosecurity() {
+                local headers="$1"
+                [ -f "$headers" ] || return 0
+                tr -d "\r" < "$headers" 2>/dev/null \
+                  | sed -n "s/^[Ss][Ee][Tt]-[Cc][Oo][Oo][Kk][Ii][Ee]:[[:space:]]*\.ROBLOSECURITY=\([^;]*\).*/\1/p" \
+                  | grep -v "^[[:space:]]*$" \
+                  | tail -n 1
+              }
+
+              preflight_set_cookie_present() {
+                local headers="$1"
+                local rotated
+                rotated=$(rotated_roblosecurity "$headers" || true)
+                [ -n "$rotated" ]
+              }
+
+              apply_preflight_cookie_update() {
+                local headers="$1"
+                local new_cookie
+                new_cookie=$(rotated_roblosecurity "$headers" || true)
+                if [ -n "$new_cookie" ] && [ "$new_cookie" != "${ROBLOX_COOKIE:-}" ]; then
+                  ROBLOX_COOKIE="$new_cookie"
+                  export ROBLOX_COOKIE
+                  echo "[live] preflight cookie rotation applied (value not logged)"
+                fi
+              }
+
               # Fast preflight before downloading the APK or booting the
-              # engine. It separates an expired/invalidated cookie (HTTP 401)
+              # engine. Roblox may rotate .ROBLOSECURITY via Set-Cookie;
+              # passively apply any rotated value from the auth response before
+              # engine boot. It separates an expired/invalidated cookie (HTTP 401)
               # from other non-200/Cloudflare failures (403/429/settings
               # non-200) and local network/DNS/TLS/proxy failures (HTTP 000),
               # without printing the cookie or any authenticated identity JSON.
@@ -471,7 +501,12 @@ jobs:
                   echo "[live] preflight failure: Roblox returned a Cloudflare challenge during preflight auth (HTTP 200)" >&2
                   exit 1
                 fi
-                echo "[live] preflight auth: HTTP 200 (cookie valid)"
+                AUTH_SET_COOKIE=no
+                if preflight_set_cookie_present /tmp/preflight-auth.headers; then
+                  AUTH_SET_COOKIE=yes
+                fi
+                echo "[live] preflight auth: HTTP 200 (cookie valid; set_cookie=${AUTH_SET_COOKIE})"
+                apply_preflight_cookie_update /tmp/preflight-auth.headers
                 rm -f /tmp/preflight-settings.json /tmp/preflight-settings.headers /tmp/preflight-auth.json /tmp/preflight-auth.headers
               elif [ "$AUTH_STATUS" = "401" ]; then
                 log_preflight_error "auth" "$AUTH_STATUS" /tmp/preflight-auth.headers /tmp/preflight-auth.json

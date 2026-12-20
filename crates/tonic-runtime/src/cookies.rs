@@ -85,6 +85,30 @@ pub fn set_injected_cookie(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Find the last non-empty, shape-valid `.ROBLOSECURITY` value in `Set-Cookie`
+/// response headers. Roblox rotates the cookie this way; values are never
+/// logged.
+pub fn rotated_cookie_from_set_cookies(set_cookies: &[String]) -> Option<String> {
+    let mut rotated = None;
+    for header in set_cookies {
+        let Some(first) = header.split(';').next() else {
+            continue;
+        };
+        let Some((name, raw_value)) = first.split_once('=') else {
+            continue;
+        };
+        if name.trim() != ".ROBLOSECURITY" {
+            continue;
+        }
+        let value = raw_value.trim();
+        if value.is_empty() || validate_cookie_value(value).is_err() {
+            continue;
+        }
+        rotated = Some(value.to_string());
+    }
+    rotated
+}
+
 /// # Safety
 /// `host`, if non-null, must be a NUL-terminated C string valid for this call.
 pub unsafe extern "C" fn observe_host(host: *const std::ffi::c_char) {
@@ -481,5 +505,31 @@ mod tests {
             ".roblox.com\tTRUE\t/\tTRUE\t2147483647\t.ROBLOSECURITY\tDUMMY".into(),
         );
         assert_eq!(to_settable(&jar), ".ROBLOSECURITY=DUMMY");
+    }
+
+    #[test]
+    fn extracts_rotated_cookie_from_set_cookie_headers() {
+        let headers = vec![
+            "RBXEventTrackerV2=CreateDate=1; Path=/; Domain=.roblox.com".to_string(),
+            ".ROBLOSECURITY=_|WARNING:-TEST|_NEW_TOKEN; Path=/; Domain=.roblox.com; HttpOnly; Secure"
+                .to_string(),
+        ];
+        assert_eq!(
+            rotated_cookie_from_set_cookies(&headers).as_deref(),
+            Some("_|WARNING:-TEST|_NEW_TOKEN")
+        );
+
+        let deletion = vec![
+            ".ROBLOSECURITY=FIRST; Path=/".to_string(),
+            ".ROBLOSECURITY=; Max-Age=0; Path=/".to_string(),
+        ];
+        assert_eq!(
+            rotated_cookie_from_set_cookies(&deletion).as_deref(),
+            Some("FIRST")
+        );
+
+        let invalid = vec![".ROBLOSECURITY=bad value; Path=/".to_string()];
+        assert_eq!(rotated_cookie_from_set_cookies(&invalid), None);
+        assert_eq!(rotated_cookie_from_set_cookies(&[]), None);
     }
 }

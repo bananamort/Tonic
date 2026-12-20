@@ -380,7 +380,7 @@ fn run_inner(
     let _ = crate::android::system::install();
     let (asset_folder, asset_root) = resolve_asset_folder(opt.apk.as_deref())?;
 
-    let cookie_value = match opt.cookie_env.as_deref() {
+    let mut cookie_value = match opt.cookie_env.as_deref() {
         Some(var) => {
             let raw = std::env::var(var)
                 .map_err(|_| format!("--cookie-env {var}: environment variable is not set"))?;
@@ -394,7 +394,11 @@ fn run_inner(
     crate::identity::listen();
     if !crate::identity::restore() {
         if let Some(cookie) = cookie_value.as_deref() {
-            let _ = crate::identity::adopt_from_cookie(cookie);
+            let (_, rotated) = crate::identity::adopt_from_cookie_with_rotation(cookie);
+            if let Some(updated) = rotated {
+                println!("[identity] rotated .ROBLOSECURITY from response (value not logged)");
+                cookie_value = Some(updated);
+            }
         }
     }
     if let Some(cookie) = cookie_value.as_deref() {
