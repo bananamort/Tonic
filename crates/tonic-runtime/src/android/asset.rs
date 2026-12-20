@@ -92,13 +92,7 @@ impl Asset {
     }
 
     fn bytes(&self) -> Option<&'static [u8]> {
-        *self.bytes.get_or_init(|| {
-            let loaded = self.manager.read(&self.name);
-            if loaded.is_some() {
-                STAT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
-            }
-            loaded
-        })
+        *self.bytes.get_or_init(|| self.manager.read(&self.name))
     }
 
     fn length(&self) -> u64 {
@@ -327,6 +321,7 @@ impl Manager {
                 let leaked: &'static [u8] = Vec::leak(bytes);
                 let previous = self.cache.lock().ok()?.insert(name.to_string(), leaked);
                 if previous.is_none() {
+                    STAT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
                     STAT_CACHED_BYTES.fetch_add(leaked.len() as u64, Ordering::Relaxed);
                 }
                 return Some(leaked);
@@ -362,6 +357,7 @@ impl Manager {
         let leaked: &'static [u8] = Vec::leak(bytes);
         let previous = self.cache.lock().ok()?.insert(name.to_string(), leaked);
         if previous.is_none() {
+            STAT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
             STAT_CACHED_BYTES.fetch_add(leaked.len() as u64, Ordering::Relaxed);
         }
         Some(leaked)
@@ -1459,7 +1455,7 @@ fn open_asset(manager: &Arc<Manager>, name: &str) -> Option<Asset> {
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.is_file() {
                 if trace_assets_enabled() {
-                    eprintln!("[asset] hit (overlay): {name} from {}", source.describe());
+                    eprintln!("[asset] open (overlay): {name} from {}", source.describe());
                 }
                 record(name, Served::Overlay(source));
                 STAT_OPENS.fetch_add(1, Ordering::Relaxed);
@@ -1473,7 +1469,7 @@ fn open_asset(manager: &Arc<Manager>, name: &str) -> Option<Asset> {
             if let Ok(entry) = zip.by_index_raw(idx) {
                 let len = entry.size();
                 if trace_assets_enabled() {
-                    eprintln!("[asset] hit (apk): {name}");
+                    eprintln!("[asset] open (apk): {name}");
                 }
                 record(name, Served::Apk);
                 STAT_OPENS.fetch_add(1, Ordering::Relaxed);
@@ -2780,6 +2776,65 @@ mod overlay_tests {
         asset_close(one_handle);
         asset_close(two_handle);
         asset_close(cached_handle);
+    }
+
+    #[test]
+    fn two_lazy_handles_materialize_one_cache_entry() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-two-handles");
+        let payload: Vec<u8> = b"shared deferred asset payload"
+            .iter()
+            .cycle()
+            .take(512)
+            .copied()
+            .collect();
+        let zip = apk_with_compression(
+            &[("assets/shared.bin", payload.as_slice())],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-two-handles-apk", &zip);
+        let before = stats();
+
+        let first = open_asset(&manager, "shared.bin").expect("first handle");
+        let second = open_asset(&manager, "shared.bin").expect("second handle");
+        assert!(
+            manager.cache.lock().unwrap().is_empty(),
+            "opening two handles must not materialize either one"
+        );
+        assert_eq!(stats().materialized, before.materialized);
+
+        let first_handle = into_handle(first);
+        let second_handle = into_handle(second);
+        let first_ptr = asset_get_buffer(first_handle);
+        let second_ptr = asset_get_buffer(second_handle);
+        assert!(!first_ptr.is_null());
+        assert!(!second_ptr.is_null());
+        // SAFETY: both pointers address the shared, leaked cache slice for the
+        // still-open handles.
+        let first_bytes =
+            unsafe { std::slice::from_raw_parts(first_ptr as *const u8, payload.len()) };
+        // SAFETY: as above.
+        let second_bytes =
+            unsafe { std::slice::from_raw_parts(second_ptr as *const u8, payload.len()) };
+        assert_eq!(first_bytes, payload.as_slice());
+        assert_eq!(second_bytes, payload.as_slice());
+        assert_eq!(first_ptr, second_ptr, "both handles share the cached bytes");
+
+        let after = stats();
+        assert_eq!(after.opens, before.opens + 2);
+        assert_eq!(
+            after.materialized,
+            before.materialized + 1,
+            "the second handle must reuse the cache entry, not materialize again"
+        );
+        assert_eq!(
+            after.cached_bytes,
+            before.cached_bytes + payload.len() as u64,
+            "cached bytes are counted once for the shared entry"
+        );
+
+        asset_close(first_handle);
+        asset_close(second_handle);
     }
 
     #[test]
