@@ -99,6 +99,7 @@ jobs:
             -w /work \
             tonic-ci:${{ matrix.arch }} \
             bash -euo pipefail -c '
+              bash -n .github/scripts/live-join-run.sh
               bash -n .github/scripts/live-join-screenshot.sh
               bash -n .github/scripts/live-join-supervisor.sh
               echo "live-join scripts syntax ok"
