@@ -304,8 +304,11 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// Boot the headless engine and pump until `--run` expires. Exits via `_exit`
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
+    // Apply Mesa/allocator knobs before `perf::start` or any other thread can
+    // spawn, and before Mesa is dlopened.
+    let process_tuning = opt.graphics.apply_process_tuning();
     let metrics = crate::perf::start(opt.metrics_interval, opt.perf_threads);
-    match run_inner(opt) {
+    match run_inner(opt, &process_tuning) {
         Ok(()) => {
             metrics.finish();
             crate::exit_process(0)
@@ -318,7 +321,10 @@ pub fn run(opt: EngineOptions) -> ! {
     }
 }
 
-fn run_inner(opt: EngineOptions) -> Result<(), String> {
+fn run_inner(
+    opt: EngineOptions,
+    process_tuning: &crate::graphics::ProcessTuning,
+) -> Result<(), String> {
     crate::post_gate::note_start();
 
     let _claim = profile::claim_profile(&opt.profile)?;
@@ -334,10 +340,7 @@ fn run_inner(opt: EngineOptions) -> Result<(), String> {
     let graphics_config = opt.graphics;
     let viewport_width = graphics_config.viewport_width;
     let viewport_height = graphics_config.viewport_height;
-    crate::flags::set_fps(graphics_config.fps);
-    crate::flags::set_preset(opt.flags_preset);
-    crate::flags::report_preset();
-    graphics_config.report(opt.flags_preset, opt.metrics_interval);
+    graphics_config.report(process_tuning, opt.metrics_interval);
     crate::graphics::install_render_services();
 
     let lib_dir = std::fs::canonicalize(&opt.lib_dir)

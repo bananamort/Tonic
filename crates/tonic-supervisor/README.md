@@ -96,6 +96,26 @@ Workers run in their own process group; clean stop sends the worker control
 socket `Shutdown`, falls back to `SIGTERM`, and escalates to `SIGKILL` after
 `--stop-timeout-ms` so no children are orphaned.
 
+## Tuning knobs
+
+Tonic injects no built-in Roblox FastFlags; only the user-provided
+`flags.json` / `TONIC_FLAGS` layer is applied. The Linux/Mesa/allocator knobs
+below can be appended to `worker.args` or an instance's `args` and work in
+either graphics mode:
+
+- `--llvmpipe-threads <1..=64|auto>` sets `LP_NUM_THREADS` before Mesa
+  loads. Default: `1` in `minimal` (only when `LP_NUM_THREADS` is unset) and
+  `auto` in `cpu-render`. An explicit count overrides the environment; an
+  explicit `auto` clears `LP_NUM_THREADS`.
+- `--malloc-arena-max <1..=64|auto>` caps glibc malloc arenas with
+  `mallopt(M_ARENA_MAX, n)` before threads start. Default: `2` in `minimal`
+  (unless `MALLOC_ARENA_MAX` is already set) and `auto` in `cpu-render`.
+  An explicit `auto` calls `mallopt(M_ARENA_MAX, 0)` to restore glibc's
+  automatic arena policy even when `MALLOC_ARENA_MAX` was inherited.
+
+The resolved values are reported as `llvmpipe-threads=...` and
+`malloc-arena-max=...` on the worker's `[tuning]` startup line.
+
 ## Proxy and egress note (important)
 
 The per-instance `proxy` field sets `TONIC_PROXY`, `ALL_PROXY`, `HTTP_PROXY`,

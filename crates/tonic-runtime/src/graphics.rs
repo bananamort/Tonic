@@ -1,12 +1,12 @@
 //! Safe Rust wrapper around the Phase 1A headless EGL/GLES3 adapter and the
-//! Phase 2 CPU tuning configuration.
+//! CPU tuning configuration.
 //!
 //! Defaults keep Phase 1's behavior: `minimal` uses a `64x64` render target,
 //! skips `eglSwapBuffers`, paces at `5` FPS and reports a `1280x720` virtual
 //! viewport. Every lever is overridable from the CLI and logged at startup as a
-//! single resolved `[tuning]` line.
+//! single resolved `[tuning]` line. Linux/Mesa/allocator knobs default to
+//! conservative values in `minimal` and full quality in `cpu-render`.
 
-use tonic_core::fflags::FlagsPreset;
 use tonic_core::ipc::GraphicsMode;
 use tonic_linker_sys::headless::{
     self, HeadlessConfig, HeadlessEgl, DRAW_SKIP_ALL, DRAW_SKIP_EVERY_N, DRAW_SKIP_OFF,
@@ -145,6 +145,143 @@ impl DrawSkip {
     }
 }
 
+pub const MIN_LLVMPIPE_THREADS: u16 = 1;
+pub const MAX_LLVMPIPE_THREADS: u16 = 64;
+pub const MIN_MALLOC_ARENA_MAX: u16 = 1;
+pub const MAX_MALLOC_ARENA_MAX: u16 = 64;
+
+/// Mesa llvmpipe worker-thread selection (`LP_NUM_THREADS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlvmpipeThreads {
+    /// Leave the choice to Mesa / the inherited environment.
+    Auto,
+    /// Restrict llvmpipe to this many worker threads.
+    Count(u16),
+}
+
+impl LlvmpipeThreads {
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        let count: u16 = trimmed.parse().ok()?;
+        (MIN_LLVMPIPE_THREADS..=MAX_LLVMPIPE_THREADS)
+            .contains(&count)
+            .then_some(Self::Count(count))
+    }
+
+    pub fn default_for(mode: GraphicsMode) -> Self {
+        match mode {
+            GraphicsMode::Minimal => Self::Count(1),
+            GraphicsMode::CpuRender => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Count(count) => count.to_string(),
+        }
+    }
+}
+
+/// glibc malloc arena cap (`M_ARENA_MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MallocArenaMax {
+    /// Leave the allocator default / inherited environment alone when omitted;
+    /// when explicitly selected, reset `M_ARENA_MAX` to glibc's automatic policy.
+    Auto,
+    /// Cap arenas with `mallopt(M_ARENA_MAX, n)`.
+    Count(u16),
+}
+
+impl MallocArenaMax {
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        let count: u16 = trimmed.parse().ok()?;
+        (MIN_MALLOC_ARENA_MAX..=MAX_MALLOC_ARENA_MAX)
+            .contains(&count)
+            .then_some(Self::Count(count))
+    }
+
+    pub fn default_for(mode: GraphicsMode) -> Self {
+        match mode {
+            GraphicsMode::Minimal => Self::Count(2),
+            GraphicsMode::CpuRender => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Count(count) => count.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlvmpipeEnvAction {
+    Set(u16),
+    Remove,
+    Keep,
+}
+
+/// Effective process-level Linux/Mesa/allocator settings, resolved before any
+/// threads are spawned and printed in `[tuning]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTuning {
+    pub llvmpipe_threads: String,
+    pub malloc_arena_max: String,
+    llvmpipe_env: LlvmpipeEnvAction,
+    malloc_arena_max_count: Option<u16>,
+}
+
+fn env_override(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Keep an inherited environment value on a single bounded `[tuning]` field.
+fn sanitize_env_label(value: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 32;
+    value
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .map(|ch| {
+            if ch.is_whitespace() || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+impl ProcessTuning {
+    fn apply(&self) {
+        match self.llvmpipe_env {
+            LlvmpipeEnvAction::Set(count) => {
+                std::env::set_var("LP_NUM_THREADS", count.to_string());
+            }
+            LlvmpipeEnvAction::Remove => std::env::remove_var("LP_NUM_THREADS"),
+            LlvmpipeEnvAction::Keep => {}
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(count) = self.malloc_arena_max_count {
+            const M_ARENA_MAX: libc::c_int = -8;
+            // SAFETY: `mallopt` is a process-wide glibc tuning call. This runs at
+            // the very top of `engine::run`, single-threaded and before Mesa or
+            // any worker thread is started.
+            let _ = unsafe { libc::mallopt(M_ARENA_MAX, libc::c_int::from(count)) };
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = self.malloc_arena_max_count;
+    }
+}
+
 /// Resolved graphics/tuning configuration for one engine run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphicsConfig {
@@ -156,6 +293,10 @@ pub struct GraphicsConfig {
     pub target_height: i32,
     pub skip_swaps: bool,
     pub draw_skip: DrawSkip,
+    pub llvmpipe_threads: LlvmpipeThreads,
+    pub malloc_arena_max: MallocArenaMax,
+    pub llvmpipe_threads_explicit: bool,
+    pub malloc_arena_max_explicit: bool,
 }
 
 impl GraphicsConfig {
@@ -176,10 +317,15 @@ impl GraphicsConfig {
             target_height,
             skip_swaps: mode == GraphicsMode::Minimal,
             draw_skip: DrawSkip::Off,
+            llvmpipe_threads: LlvmpipeThreads::default_for(mode),
+            malloc_arena_max: MallocArenaMax::default_for(mode),
+            llvmpipe_threads_explicit: false,
+            malloc_arena_max_explicit: false,
         }
     }
 
     /// Resolve explicit CLI overrides against a mode's defaults.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         mode: GraphicsMode,
         fps: u16,
@@ -188,6 +334,8 @@ impl GraphicsConfig {
         render_scale: Option<f64>,
         skip_swaps: Option<bool>,
         draw_skip: DrawSkip,
+        llvmpipe_threads: Option<LlvmpipeThreads>,
+        malloc_arena_max: Option<MallocArenaMax>,
     ) -> Result<Self, String> {
         if !(MIN_FPS..=MAX_FPS).contains(&fps) {
             return Err(format!(
@@ -206,12 +354,93 @@ impl GraphicsConfig {
             target_height,
             skip_swaps: skip_swaps.unwrap_or(mode == GraphicsMode::Minimal),
             draw_skip,
+            llvmpipe_threads: llvmpipe_threads
+                .unwrap_or_else(|| LlvmpipeThreads::default_for(mode)),
+            malloc_arena_max: malloc_arena_max.unwrap_or_else(|| MallocArenaMax::default_for(mode)),
+            llvmpipe_threads_explicit: llvmpipe_threads.is_some(),
+            malloc_arena_max_explicit: malloc_arena_max.is_some(),
         })
     }
 
-    pub fn tuning_line(&self, preset: FlagsPreset, metrics_interval: u64) -> String {
+    /// Resolve the effective Linux/Mesa/allocator settings for this config and
+    /// apply them at process scope. Call this at the very top of
+    /// `engine::run`, before `perf::start` or any other thread spawns.
+    pub fn apply_process_tuning(&self) -> ProcessTuning {
+        let lp_num_threads = std::env::var("LP_NUM_THREADS").ok();
+        let malloc_arena_max = std::env::var("MALLOC_ARENA_MAX").ok();
+        let tuning =
+            self.resolve_process_tuning(lp_num_threads.as_deref(), malloc_arena_max.as_deref());
+        tuning.apply();
+        tuning
+    }
+
+    /// Pure environment-precedence resolver used by tests:
+    /// - Explicit CLI values always win. Explicit `Count(n)` applies `n`;
+    ///   explicit `Auto` clears `LP_NUM_THREADS` and resets `M_ARENA_MAX` to
+    ///   `0` (glibc's automatic arena policy).
+    /// - Omitted CLI respects an existing environment override. In `minimal`,
+    ///   when no override exists, defaults apply (`LP_NUM_THREADS=1`,
+    ///   `M_ARENA_MAX=2`); in `cpu-render`, the default is `auto`.
+    pub fn resolve_process_tuning(
+        &self,
+        lp_num_threads: Option<&str>,
+        malloc_arena_max_env: Option<&str>,
+    ) -> ProcessTuning {
+        let lp_env = env_override(lp_num_threads);
+        let llvmpipe_env = if self.llvmpipe_threads_explicit {
+            match self.llvmpipe_threads {
+                LlvmpipeThreads::Auto => LlvmpipeEnvAction::Remove,
+                LlvmpipeThreads::Count(count) => LlvmpipeEnvAction::Set(count),
+            }
+        } else if lp_env.is_some() {
+            LlvmpipeEnvAction::Keep
+        } else {
+            match self.llvmpipe_threads {
+                LlvmpipeThreads::Auto => LlvmpipeEnvAction::Keep,
+                LlvmpipeThreads::Count(count) => LlvmpipeEnvAction::Set(count),
+            }
+        };
+        let llvmpipe_label = match llvmpipe_env {
+            LlvmpipeEnvAction::Set(count) => count.to_string(),
+            LlvmpipeEnvAction::Remove => "auto".to_string(),
+            LlvmpipeEnvAction::Keep => lp_env
+                .map(sanitize_env_label)
+                .unwrap_or_else(|| self.llvmpipe_threads.label()),
+        };
+
+        let malloc_env = env_override(malloc_arena_max_env);
+        let malloc_arena_max_count = if self.malloc_arena_max_explicit {
+            match self.malloc_arena_max {
+                MallocArenaMax::Auto => Some(0),
+                MallocArenaMax::Count(count) => Some(count),
+            }
+        } else if malloc_env.is_some() {
+            None
+        } else {
+            match self.malloc_arena_max {
+                MallocArenaMax::Auto => None,
+                MallocArenaMax::Count(count) => Some(count),
+            }
+        };
+        let malloc_arena_max_label = if self.malloc_arena_max_explicit {
+            self.malloc_arena_max.label()
+        } else {
+            malloc_env
+                .map(sanitize_env_label)
+                .unwrap_or_else(|| self.malloc_arena_max.label())
+        };
+
+        ProcessTuning {
+            llvmpipe_threads: llvmpipe_label,
+            malloc_arena_max: malloc_arena_max_label,
+            llvmpipe_env,
+            malloc_arena_max_count,
+        }
+    }
+
+    pub fn tuning_line(&self, process: &ProcessTuning, metrics_interval: u64) -> String {
         format!(
-            "[tuning] graphics-mode={} fps={} viewport={}x{} render-target={}x{} skip-swaps={} skip-draws={} flags-preset={} metrics-interval={}s",
+            "[tuning] graphics-mode={} fps={} viewport={}x{} render-target={}x{} skip-swaps={} skip-draws={} llvmpipe-threads={} malloc-arena-max={} metrics-interval={}s",
             mode_label(self.mode),
             self.fps,
             self.viewport_width,
@@ -220,14 +449,15 @@ impl GraphicsConfig {
             self.target_height,
             if self.skip_swaps { "on" } else { "off" },
             self.draw_skip.label(),
-            preset.label(),
+            process.llvmpipe_threads,
+            process.malloc_arena_max,
             metrics_interval
         )
     }
 
     /// Log the resolved tuning configuration cleanly at startup.
-    pub fn report(&self, preset: FlagsPreset, metrics_interval: u64) {
-        println!("{}", self.tuning_line(preset, metrics_interval));
+    pub fn report(&self, process: &ProcessTuning, metrics_interval: u64) {
+        println!("{}", self.tuning_line(process, metrics_interval));
         println!(
             "[graphics] mode: {} (llvmpipe CPU, {}x{} target, swaps {}, draws {}; virtual {}x{}, {} fps; cpu-render uses DISPLAY/WAYLAND_DISPLAY when set, otherwise offscreen)",
             mode_label(self.mode),
@@ -553,11 +783,42 @@ mod tests {
         assert!(minimal.skip_swaps);
         assert_eq!(minimal.fps, 5);
         assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert_eq!(minimal.llvmpipe_threads, LlvmpipeThreads::Count(1));
+        assert_eq!(minimal.malloc_arena_max, MallocArenaMax::Count(2));
+        assert!(!minimal.llvmpipe_threads_explicit);
+        assert!(!minimal.malloc_arena_max_explicit);
 
         let render = GraphicsConfig::for_mode(GraphicsMode::CpuRender);
         assert_eq!((render.viewport_width, render.viewport_height), (1280, 720));
         assert_eq!((render.target_width, render.target_height), (1280, 720));
         assert!(!render.skip_swaps);
+        assert_eq!(render.llvmpipe_threads, LlvmpipeThreads::Auto);
+        assert_eq!(render.malloc_arena_max, MallocArenaMax::Auto);
+        assert!(!render.llvmpipe_threads_explicit);
+        assert!(!render.malloc_arena_max_explicit);
+    }
+
+    #[test]
+    fn parsing_and_bounds_cover_linux_knobs() {
+        assert_eq!(LlvmpipeThreads::parse("auto"), Some(LlvmpipeThreads::Auto));
+        assert_eq!(
+            LlvmpipeThreads::parse(" AUTO "),
+            Some(LlvmpipeThreads::Auto)
+        );
+        assert_eq!(LlvmpipeThreads::parse("1"), Some(LlvmpipeThreads::Count(1)));
+        assert_eq!(
+            LlvmpipeThreads::parse("64"),
+            Some(LlvmpipeThreads::Count(64))
+        );
+        for bad in ["0", "65", "-1", "", "many", "1.5"] {
+            assert_eq!(LlvmpipeThreads::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(MallocArenaMax::parse("auto"), Some(MallocArenaMax::Auto));
+        assert_eq!(MallocArenaMax::parse("1"), Some(MallocArenaMax::Count(1)));
+        assert_eq!(MallocArenaMax::parse("64"), Some(MallocArenaMax::Count(64)));
+        for bad in ["0", "65", "-1", "", "many", "1.5"] {
+            assert_eq!(MallocArenaMax::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -613,6 +874,8 @@ mod tests {
             None,
             None,
             DrawSkip::Off,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(default, GraphicsConfig::for_mode(GraphicsMode::Minimal));
@@ -625,6 +888,8 @@ mod tests {
             Some(0.5),
             Some(true),
             DrawSkip::EveryN(3),
+            Some(LlvmpipeThreads::Count(4)),
+            Some(MallocArenaMax::Count(6)),
         )
         .unwrap();
         assert_eq!(custom.viewport_width, 1024);
@@ -633,6 +898,27 @@ mod tests {
         assert!(custom.skip_swaps);
         assert_eq!(custom.fps, 12);
         assert_eq!(custom.draw_skip, DrawSkip::EveryN(3));
+        assert_eq!(custom.llvmpipe_threads, LlvmpipeThreads::Count(4));
+        assert_eq!(custom.malloc_arena_max, MallocArenaMax::Count(6));
+        assert!(custom.llvmpipe_threads_explicit);
+        assert!(custom.malloc_arena_max_explicit);
+
+        let explicit_auto = GraphicsConfig::resolve(
+            GraphicsMode::Minimal,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            DrawSkip::Off,
+            Some(LlvmpipeThreads::Auto),
+            Some(MallocArenaMax::Auto),
+        )
+        .unwrap();
+        assert_eq!(explicit_auto.llvmpipe_threads, LlvmpipeThreads::Auto);
+        assert_eq!(explicit_auto.malloc_arena_max, MallocArenaMax::Auto);
+        assert!(explicit_auto.llvmpipe_threads_explicit);
+        assert!(explicit_auto.malloc_arena_max_explicit);
 
         for bad in [0, 241] {
             assert!(GraphicsConfig::resolve(
@@ -643,6 +929,8 @@ mod tests {
                 None,
                 None,
                 DrawSkip::Off,
+                None,
+                None,
             )
             .is_err());
         }
@@ -654,8 +942,108 @@ mod tests {
             None,
             None,
             DrawSkip::Off,
+            None,
+            None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn process_tuning_defaults_are_mode_aware() {
+        let minimal =
+            GraphicsConfig::for_mode(GraphicsMode::Minimal).resolve_process_tuning(None, None);
+        assert_eq!(minimal.llvmpipe_threads, "1");
+        assert_eq!(minimal.malloc_arena_max, "2");
+        assert_eq!(minimal.llvmpipe_env, LlvmpipeEnvAction::Set(1));
+        assert_eq!(minimal.malloc_arena_max_count, Some(2));
+
+        let render =
+            GraphicsConfig::for_mode(GraphicsMode::CpuRender).resolve_process_tuning(None, None);
+        assert_eq!(render.llvmpipe_threads, "auto");
+        assert_eq!(render.malloc_arena_max, "auto");
+        assert_eq!(render.llvmpipe_env, LlvmpipeEnvAction::Keep);
+        assert_eq!(render.malloc_arena_max_count, None);
+    }
+
+    #[test]
+    fn explicit_knobs_override_env_and_explicit_auto_clears_llvmpipe_env() {
+        let minimal = GraphicsConfig::resolve(
+            GraphicsMode::Minimal,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            DrawSkip::Off,
+            Some(LlvmpipeThreads::Count(4)),
+            Some(MallocArenaMax::Count(6)),
+        )
+        .unwrap();
+        let tuning = minimal.resolve_process_tuning(Some("8"), Some("8"));
+        assert_eq!(tuning.llvmpipe_threads, "4");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Set(4));
+        assert_eq!(tuning.malloc_arena_max, "6");
+        assert_eq!(tuning.malloc_arena_max_count, Some(6));
+
+        let render_count = GraphicsConfig::resolve(
+            GraphicsMode::CpuRender,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            DrawSkip::Off,
+            Some(LlvmpipeThreads::Count(5)),
+            Some(MallocArenaMax::Count(3)),
+        )
+        .unwrap();
+        let tuning = render_count.resolve_process_tuning(Some("8"), Some("8"));
+        assert_eq!(tuning.llvmpipe_threads, "5");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Set(5));
+        assert_eq!(tuning.malloc_arena_max, "3");
+        assert_eq!(tuning.malloc_arena_max_count, Some(3));
+
+        let render = GraphicsConfig::resolve(
+            GraphicsMode::CpuRender,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            DrawSkip::Off,
+            Some(LlvmpipeThreads::Auto),
+            Some(MallocArenaMax::Auto),
+        )
+        .unwrap();
+        let tuning = render.resolve_process_tuning(Some("8"), Some("8"));
+        assert_eq!(tuning.llvmpipe_threads, "auto");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Remove);
+        assert_eq!(tuning.malloc_arena_max, "auto");
+        assert_eq!(tuning.malloc_arena_max_count, Some(0));
+    }
+
+    #[test]
+    fn omitted_knobs_respect_existing_environment_overrides() {
+        let tuning = GraphicsConfig::for_mode(GraphicsMode::Minimal)
+            .resolve_process_tuning(Some("4"), Some("3"));
+        assert_eq!(tuning.llvmpipe_threads, "4");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Keep);
+        assert_eq!(tuning.malloc_arena_max, "3");
+        assert_eq!(tuning.malloc_arena_max_count, None);
+
+        let tuning = GraphicsConfig::for_mode(GraphicsMode::CpuRender)
+            .resolve_process_tuning(Some("5"), Some(" 6 "));
+        assert_eq!(tuning.llvmpipe_threads, "5");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Keep);
+        assert_eq!(tuning.malloc_arena_max, "6");
+        assert_eq!(tuning.malloc_arena_max_count, None);
+
+        let tuning = GraphicsConfig::for_mode(GraphicsMode::Minimal)
+            .resolve_process_tuning(Some("  "), Some(""));
+        assert_eq!(tuning.llvmpipe_threads, "1");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Set(1));
+        assert_eq!(tuning.malloc_arena_max, "2");
+        assert_eq!(tuning.malloc_arena_max_count, Some(2));
     }
 
     #[test]
@@ -668,9 +1056,12 @@ mod tests {
             None,
             Some(false),
             DrawSkip::EveryN(2),
+            Some(LlvmpipeThreads::Count(3)),
+            Some(MallocArenaMax::Count(4)),
         )
         .unwrap();
-        let line = config.tuning_line(FlagsPreset::LowDetail, 30);
+        let process = config.resolve_process_tuning(None, None);
+        let line = config.tuning_line(&process, 30);
         for needle in [
             "[tuning]",
             "graphics-mode=minimal",
@@ -679,10 +1070,47 @@ mod tests {
             "render-target=160x90",
             "skip-swaps=off",
             "skip-draws=every-2",
-            "flags-preset=low-detail",
+            "llvmpipe-threads=3",
+            "malloc-arena-max=4",
             "metrics-interval=30s",
         ] {
             assert!(line.contains(needle), "missing {needle:?} in {line}");
         }
+        assert!(!line.contains("flags-preset="), "{line}");
+        let minimal_config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let minimal = minimal_config.resolve_process_tuning(None, None);
+        let line = minimal_config.tuning_line(&minimal, 0);
+        assert!(line.contains("llvmpipe-threads=1"), "{line}");
+        assert!(line.contains("malloc-arena-max=2"), "{line}");
+    }
+
+    #[test]
+    fn inherited_env_labels_are_sanitized_for_the_tuning_line() {
+        let config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let tuning = config
+            .resolve_process_tuning(Some(" 4 \n\tbad value\r\x1b "), Some(" 9 \nother\tvalue "));
+        assert!(tuning.llvmpipe_threads.starts_with("4"));
+        assert!(tuning.malloc_arena_max.starts_with("9"));
+        for label in [&tuning.llvmpipe_threads, &tuning.malloc_arena_max] {
+            assert!(
+                label
+                    .chars()
+                    .all(|ch| !ch.is_whitespace() && !ch.is_control()),
+                "{label:?}"
+            );
+            assert!(label.chars().count() <= 32, "{label:?}");
+        }
+
+        let line = config.tuning_line(&tuning, 30);
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert!(!line.chars().any(|ch| ch.is_control()));
+        assert!(line.contains("llvmpipe-threads=4"), "{line}");
+        assert!(line.contains("malloc-arena-max=9"), "{line}");
+
+        let long = "x".repeat(64);
+        let tuning = config.resolve_process_tuning(Some(&long), Some(&long));
+        assert_eq!(tuning.llvmpipe_threads.chars().count(), 32);
+        assert_eq!(tuning.malloc_arena_max.chars().count(), 32);
     }
 }

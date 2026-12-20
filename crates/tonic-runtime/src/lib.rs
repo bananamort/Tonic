@@ -47,7 +47,6 @@ pub mod update;
 pub mod version;
 pub mod window;
 
-use tonic_core::fflags;
 use tonic_core::ipc::GraphicsMode;
 
 /// Terminate without running Roblox's Android atexit handlers or destructors.
@@ -63,7 +62,6 @@ pub fn bootstrap_smoke() -> Result<(), &'static str> {
     if !tonic_linker_sys::ensure_jni_vm_ready() {
         return Err("failed to initialize libjnivm JavaVM");
     }
-    let _preset = fflags::low_detail_headless_preset(3);
     let _mode = GraphicsMode::Minimal;
     let _graphics = graphics::HeadlessGraphics::start(GraphicsMode::Minimal)
         .map_err(|_| "failed to initialize headless EGL/GLES3 context")?;

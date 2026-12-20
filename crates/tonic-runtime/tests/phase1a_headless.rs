@@ -144,6 +144,8 @@ fn custom_tuning_config_downscales_and_overrides_swaps() {
         Some(0.5),
         Some(true),
         DrawSkip::EveryN(3),
+        None,
+        None,
     )
     .expect("custom tuning config resolves");
     let graphics =

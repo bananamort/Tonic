@@ -61,6 +61,18 @@ on:
         required: false
         type: boolean
         default: true
+      llvmpipe_threads:
+        description: "Optional --llvmpipe-threads value (1..=64 or auto)"
+        required: false
+        default: ""
+      malloc_arena_max:
+        description: "Optional --malloc-arena-max value (1..=64 or auto)"
+        required: false
+        default: ""
+      skip_draws:
+        description: "Optional --skip-draws value (off, all, or every-<N>)"
+        required: false
+        default: ""
   pull_request:
     paths:
       - 'crates/**'
@@ -98,6 +110,9 @@ jobs:
       APK_URL: ${{ github.event.inputs.apk_url }}
       HOST_LIBC: ${{ github.event.inputs.host_libc }}
       PERF_THREADS: ${{ github.event.inputs.perf_threads || 'true' }}
+      LLVMPIPE_THREADS_INPUT: ${{ github.event.inputs.llvmpipe_threads }}
+      MALLOC_ARENA_MAX_INPUT: ${{ github.event.inputs.malloc_arena_max }}
+      SKIP_DRAWS_INPUT: ${{ github.event.inputs.skip_draws }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
     steps:
       - name: Checkout repository and submodules
@@ -183,6 +198,9 @@ jobs:
             -e APK_URL \
             -e HOST_LIBC \
             -e PERF_THREADS \
+            -e LLVMPIPE_THREADS_INPUT \
+            -e MALLOC_ARENA_MAX_INPUT \
+            -e SKIP_DRAWS_INPUT \
             -e LIVE_JOIN_ARCH \
             -e ALL_PROXY="${TONIC_PROXY:-}" \
             -e HTTP_PROXY="${TONIC_PROXY:-}" \
@@ -524,6 +542,15 @@ jobs:
               fi
               if [ "$PERF_THREADS_LC" = "true" ]; then
                 ENGINE_ARGS+=(--perf-threads)
+              fi
+              if [ -n "${LLVMPIPE_THREADS_INPUT:-}" ]; then
+                ENGINE_ARGS+=(--llvmpipe-threads "$LLVMPIPE_THREADS_INPUT")
+              fi
+              if [ -n "${MALLOC_ARENA_MAX_INPUT:-}" ]; then
+                ENGINE_ARGS+=(--malloc-arena-max "$MALLOC_ARENA_MAX_INPUT")
+              fi
+              if [ -n "${SKIP_DRAWS_INPUT:-}" ]; then
+                ENGINE_ARGS+=(--skip-draws "$SKIP_DRAWS_INPUT")
               fi
               STATUS=0
               TIMEOUT_SECONDS=$((RUN_SECONDS + 45))

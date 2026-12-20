@@ -46,7 +46,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::flags::{Resolved, Source};
+use crate::flags::Resolved;
 
 /// How long after the refresh line to wait before re-applying. The line is
 /// written once the reloader has finished, so this is slack for the engine to be
@@ -66,27 +66,20 @@ pub const FALLBACK_AFTER: Duration = Duration::from_secs(150);
 
 /// Whether the resolved flags include anything worth keeping in force.
 ///
-/// "Worth keeping" is any Roblox flag a layer above the built-in default asked
-/// for: the user's file, a plugin, the performance mode, the frame rate limit.
-/// The built-in default is an `FFlag`, the family the reloader does not revert,
-/// and a client that carries nothing else has no override to defend. Cordial's
-/// own keys (`Cordial...`) are never sent to the engine, so they are not
-/// overrides either.
-///
-/// Tonic's built-in preset also carries the dynamic
-/// `DFIntTaskSchedulerTargetFps` scheduler target from `--fps`; the reloader
-/// reverts `DF*` keys, so a built-in dynamic key is worth keeping too. Durable
-/// built-in `FFlag`/`FInt` values need no call.
+/// Tonic injects no built-in FastFlags, so any Roblox flag in the resolved map
+/// came from a user-provided layer (the profile's `flags.json` /
+/// `TONIC_FLAGS`, or a plugin/performance/frame-rate layer) and must survive
+/// the engine's settings refresh. Cordial's own keys (`Cordial...`) and
+/// Tonic's keys are never sent to the engine, so they are not overrides.
 ///
 /// Every family counts, not just `DF*`. Only the dynamic family is measured to
 /// be reverted, so a profile whose overrides are all `FFlag`s pays for a call it
 /// may not need; that was chosen over teaching this function which names the
 /// reloader touches, a list that would have to be right on every Roblox build.
 pub fn needs_reapply(resolved: &BTreeMap<String, Resolved>) -> bool {
-    resolved.iter().any(|(key, r)| {
-        crate::client_settings::is_roblox_flag(key)
-            && (r.source != Source::Builtin || key.starts_with("DF"))
-    })
+    resolved
+        .keys()
+        .any(|key| crate::client_settings::is_roblox_flag(key))
 }
 
 /// Why a re-apply is happening, for the log line and the tests.
@@ -347,7 +340,7 @@ fn run_once(reason: Reason, hooks: &Hooks) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::{resolve, Layer};
+    use crate::flags::{resolve, Layer, Source};
 
     fn layer(source: Source, pairs: &[(&str, &str)]) -> Layer {
         Layer {
@@ -367,28 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn cordials_own_default_is_not_an_override() {
+    fn a_dynamic_scheduler_target_is_worth_reapplying() {
         let r = resolve(vec![layer(
-            Source::Builtin,
-            &[("FFlagUserLaunchedWithBloxstrap", "True")],
-        )]);
-        assert!(!needs_reapply(&r));
-    }
-
-    #[test]
-    fn a_builtin_dynamic_scheduler_target_is_worth_reapplying() {
-        let r = resolve(vec![layer(
-            Source::Builtin,
+            Source::User,
             &[("DFIntTaskSchedulerTargetFps", "5")],
         )]);
         assert!(needs_reapply(&r));
     }
 
     #[test]
-    fn a_builtin_fflag_with_a_user_override_keeps_the_user_value() {
+    fn a_user_flag_with_a_later_user_override_keeps_the_winning_value() {
         let r = resolve(vec![
             layer(
-                Source::Builtin,
+                Source::Plugin("defaults".into()),
                 &[
                     ("DFIntTaskSchedulerTargetFps", "5"),
                     ("FFlagDebugDisableTelemetryV2Stat", "True"),
@@ -418,13 +402,7 @@ mod tests {
             "DFLogHttpTrace",
             "FFlagFoo",
         ] {
-            let r = resolve(vec![
-                layer(
-                    Source::Builtin,
-                    &[("FFlagUserLaunchedWithBloxstrap", "True")],
-                ),
-                layer(Source::User, &[(key, "1")]),
-            ]);
+            let r = resolve(vec![layer(Source::User, &[(key, "1")])]);
             assert!(needs_reapply(&r), "{key}");
         }
     }
@@ -445,13 +423,10 @@ mod tests {
     }
 
     #[test]
-    fn a_user_value_over_the_builtin_one_still_counts() {
+    fn a_user_value_over_a_lower_layer_still_counts() {
         let r = resolve(vec![
-            layer(
-                Source::Builtin,
-                &[("FFlagUserLaunchedWithBloxstrap", "True")],
-            ),
-            layer(Source::User, &[("FFlagUserLaunchedWithBloxstrap", "False")]),
+            layer(Source::Plugin("defaults".into()), &[("FFlagFoo", "True")]),
+            layer(Source::User, &[("FFlagFoo", "False")]),
         ]);
         assert!(
             needs_reapply(&r),
