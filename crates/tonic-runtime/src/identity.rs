@@ -178,8 +178,9 @@ pub fn fetch_authenticated_with_rotation(
         &[("Cookie", header.as_str()), ("Accept", "application/json")],
     )
     .map_err(|e| e.to_string())?;
-    let identity = parse_authenticated_response(&body)
-        .ok_or_else(|| "authenticated user response did not contain a usable identity".into())?;
+    let identity = parse_authenticated_response(&body).ok_or_else(|| {
+        "authenticated user response did not contain a usable identity".to_string()
+    })?;
     let rotated = crate::cookies::rotated_cookie_from_set_cookies(&set_cookies);
     Ok((identity, rotated))
 }
