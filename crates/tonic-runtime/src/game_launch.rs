@@ -41,7 +41,65 @@ static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LEAVE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static JOIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A server-targeted or private-server launch requested through the control
+/// socket. Codes are credentials and are never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchTarget {
+    pub place_id: u64,
+    pub job_id: Option<String>,
+    pub access_code: Option<String>,
+    pub link_code: Option<String>,
+}
+
+impl LaunchTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.place_id == 0 {
+            return Err("placeId 0".into());
+        }
+        for (field, value) in [
+            ("job_id", self.job_id.as_deref()),
+            ("access_code", self.access_code.as_deref()),
+            ("link_code", self.link_code.as_deref()),
+        ] {
+            if let Some(value) = value {
+                tonic_core::ipc::validate_launch_field(field, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn carried_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.job_id.is_some() {
+            names.push("gameId");
+        }
+        if self.access_code.is_some() {
+            names.push("accessCode");
+        }
+        if self.link_code.is_some() {
+            names.push("linkCode");
+        }
+        names
+    }
+}
+
+fn control_launch_payload(target: &LaunchTarget) -> Result<String, String> {
+    target.validate()?;
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    if let Some(job_id) = target.job_id.as_deref() {
+        fields.push(("gameId", job_id));
+    }
+    if let Some(access_code) = target.access_code.as_deref() {
+        fields.push(("accessCode", access_code));
+    }
+    if let Some(link_code) = target.link_code.as_deref() {
+        fields.push(("linkCode", link_code));
+    }
+    crate::deeplink::build_game_launch_payload(target.place_id, &fields)
+}
+
+static JOIN: Mutex<Option<LaunchTarget>> = Mutex::new(None);
 
 pub fn arrived() -> bool {
     ARRIVED.load(std::sync::atomic::Ordering::Acquire)
@@ -173,14 +231,12 @@ pub fn request_leave() -> Result<(), String> {
     }
 }
 
-pub fn request_join(place: u64) -> Result<(), String> {
+pub fn request_join(target: LaunchTarget) -> Result<(), String> {
     if ARMED.get().is_none() {
         return Err("not armed (only under app-bridge bring-up)".into());
     }
-    if place == 0 {
-        return Err("placeId 0".into());
-    }
-    JOIN.store(place, std::sync::atomic::Ordering::Release);
+    target.validate()?;
+    *JOIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
     Ok(())
 }
 
@@ -296,26 +352,27 @@ pub fn tick() {
             end_session();
         }
     }
-    let place = JOIN.swap(0, std::sync::atomic::Ordering::AcqRel);
-    if place != 0 {
-        crate::control::note_activity("joining", Some(place));
-        let id = place.to_string();
-        let url = format!("roblox://experiences/start?placeId={id}");
-        match crate::deeplink::validate(&url) {
-            Ok(url) => {
-                if let Some(lib) = LIVE_LIB.lock().ok().and_then(|g| *g) {
-                    let mut payload = String::from("{\"url\":\"");
-                    for c in url.expose().chars() {
-                        if c == '"' || c == '\\' {
-                            payload.push('\\');
+    let target = JOIN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(target) = target {
+        crate::control::note_activity("joining", Some(target.place_id));
+        match control_launch_payload(&target) {
+            Ok(payload) => {
+                println!(
+                    "[launch] publishing {GAME_LAUNCH} for placeId {} carrying [{}]",
+                    target.place_id,
+                    target.carried_names().join(", ")
+                );
+                let lib = LIVE_LIB.lock().ok().and_then(|g| *g);
+                match lib {
+                    Some(lib) => {
+                        if let Err(e) = publish_game_launch(lib, &payload) {
+                            println!("[launch] could not publish {GAME_LAUNCH}: {e}");
                         }
-                        payload.push(c);
                     }
-                    payload.push_str("\"}");
-                    let _ = publish_raw(lib, &payload);
+                    None => println!("[launch] could not publish {GAME_LAUNCH}: library not armed"),
                 }
             }
-            Err(e) => println!("[launch] could not build join URL: {e}"),
+            Err(e) => println!("[launch] could not build {GAME_LAUNCH}: {e}"),
         }
     }
     // SAFETY: plain atomic exchange in the native shim.
@@ -343,10 +400,6 @@ fn publish_message(
     unsafe {
         tonic_linker_sys::game_activity::call_static_strings(publish, BUS, &[message_id, payload])
     }
-}
-
-fn publish_raw(lib: tonic_linker_sys::Library, payload: &str) -> Result<(), String> {
-    publish_message(lib, "Linking.detectURL", payload)
 }
 
 /// Publish a `Game.launch` payload for the cold-start deeplink path (#151).
@@ -566,6 +619,105 @@ mod tests {
         assert_eq!(f.join_request_type, 0);
         assert_eq!(carried.len(), 3);
         assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn control_launch_payload_carries_server_and_private_codes() {
+        let target = LaunchTarget {
+            place_id: 1818,
+            job_id: Some("server-abc".into()),
+            access_code: Some("access-secret".into()),
+            link_code: Some("link-secret".into()),
+        };
+        let payload = control_launch_payload(&target).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["placeId"], 1818);
+        assert_eq!(v["referralPage"], "DeepLink");
+        assert_eq!(v["gameId"], "server-abc");
+        assert_eq!(v["accessCode"], "access-secret");
+        assert_eq!(v["linkCode"], "link-secret");
+        let id = v["joinAttemptId"].as_str().unwrap();
+        assert_eq!(id.len(), 36);
+        let (f, carried, dropped) = parse(&payload).unwrap();
+        assert_eq!(f.place_id, 1818);
+        assert_eq!(f.game_id, "server-abc");
+        assert_eq!(f.access_code, "access-secret");
+        assert_eq!(f.link_code, "link-secret");
+        assert!(dropped.is_empty(), "all keys carried: {carried:?}");
+
+        let place_only = control_launch_payload(&LaunchTarget {
+            place_id: 1818,
+            job_id: None,
+            access_code: None,
+            link_code: None,
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&place_only).unwrap();
+        assert_eq!(v["placeId"], 1818);
+        assert!(v.get("gameId").is_none());
+        assert!(v.get("accessCode").is_none());
+        assert!(v.get("linkCode").is_none());
+    }
+
+    #[test]
+    fn control_launch_validation_is_bounded_and_never_echoes_codes() {
+        let base = LaunchTarget {
+            place_id: 1818,
+            job_id: None,
+            access_code: None,
+            link_code: None,
+        };
+        assert!(base.validate().is_ok());
+
+        let zero = LaunchTarget {
+            place_id: 0,
+            ..base.clone()
+        };
+        assert!(zero.validate().is_err());
+
+        for (field, bad, target) in [
+            (
+                "job_id",
+                "",
+                LaunchTarget {
+                    job_id: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "access_code",
+                "secret\nvalue",
+                LaunchTarget {
+                    access_code: Some("secret\nvalue".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "link_code",
+                "link-secret",
+                LaunchTarget {
+                    link_code: Some(format!(
+                        "{}{}",
+                        "x".repeat(tonic_core::ipc::MAX_LAUNCH_FIELD_BYTES),
+                        "link-secret"
+                    )),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            let err = target.validate().unwrap_err();
+            assert!(err.contains(field), "{field}: {err}");
+            if !bad.is_empty() {
+                assert!(!err.contains("secret"), "{field}: {err}");
+                assert!(!err.contains("value"), "{field}: {err}");
+            }
+        }
+        let target = LaunchTarget {
+            access_code: Some("secret\nvalue".into()),
+            ..base
+        };
+        let err = control_launch_payload(&target).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[test]

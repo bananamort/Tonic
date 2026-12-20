@@ -228,14 +228,37 @@ fn valid_cookie_env_name(var: &str) -> bool {
             .any(|c| c == '\0' || c.is_whitespace() || c.is_control())
 }
 
-fn has_cookie_env_arg(args: &[String]) -> bool {
+fn flag_occurrences(args: &[String], flag: &str) -> usize {
+    let prefix = format!("{flag}=");
     args.iter()
-        .any(|arg| arg == "--cookie-env" || arg.starts_with("--cookie-env="))
+        .filter(|arg| arg.as_str() == flag || arg.starts_with(&prefix))
+        .count()
+}
+
+fn has_cookie_env_arg(args: &[String]) -> bool {
+    flag_occurrences(args, "--cookie-env") > 0
 }
 
 fn has_device_profile_arg(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--device-profile" || arg.starts_with("--device-profile="))
+    flag_occurrences(args, "--device-profile") > 0
+}
+
+/// Reject flags the supervisor owns (`--profile`, `--control-socket`) in worker
+/// or instance args, and duplicate `--cookie-env`/`--device-profile` flags.
+fn validate_managed_args(context: &str, args: &[String]) -> Result<(), String> {
+    for managed in ["--profile", "--control-socket"] {
+        if flag_occurrences(args, managed) > 0 {
+            return Err(format!(
+                "{context} must not pass supervisor-managed {managed}"
+            ));
+        }
+    }
+    for managed in ["--cookie-env", "--device-profile"] {
+        if flag_occurrences(args, managed) > 1 {
+            return Err(format!("{context} must not pass {managed} more than once"));
+        }
+    }
+    Ok(())
 }
 
 fn root_permission_warning(root: &Path) -> Result<Option<String>, String> {
@@ -262,6 +285,7 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         return Err("worker.program must not be empty".into());
     }
     validate_args(&manifest.worker.args)?;
+    validate_managed_args("worker.args", &manifest.worker.args)?;
     if manifest.instances.is_empty() {
         return Err("manifest must define at least one instance".into());
     }
@@ -277,6 +301,10 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("duplicate instance name {:?}", instance.name));
         }
         validate_args(&instance.args)?;
+        validate_managed_args(
+            &format!("instance {:?} args", instance.name),
+            &instance.args,
+        )?;
         if let Some(proxy) = &instance.proxy {
             validate_proxy(proxy)
                 .map_err(|e| format!("instance {:?} invalid proxy: {e}", instance.name))?;
@@ -362,6 +390,23 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, String> {
         .map_err(|e| format!("manifest {} is not valid JSON: {e}", path.display()))?;
     validate_manifest(&manifest)?;
     Ok(manifest)
+}
+
+/// Load one `InstanceConfig` JSON document (the `add --config <instance.json>`
+/// form) and validate it with the same rules as a manifest instance. The
+/// supervisor revalidates against its actual `worker.args` before adding it.
+pub fn load_instance_config(path: &Path) -> Result<InstanceConfig, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read instance config {}: {e}", path.display()))?;
+    let config: InstanceConfig = serde_json::from_str(&text)
+        .map_err(|e| format!("instance config {} is not valid JSON: {e}", path.display()))?;
+    let manifest = Manifest {
+        root: None,
+        worker: WorkerSpec::default(),
+        instances: vec![config.clone()],
+    };
+    validate_manifest(&manifest)?;
+    Ok(config)
 }
 
 /// Resolve `--root` or `manifest.root` to an absolute directory, creating it
@@ -546,6 +591,36 @@ mod tests {
         good.restart = RestartPolicy::OnFailure;
         good.device_profile = Some("galaxy-tab-s9".into());
         validate_manifest(&manifest(vec![good])).unwrap();
+    }
+
+    #[test]
+    fn rejects_supervisor_managed_and_duplicate_managed_args() {
+        for bad in [
+            vec!["--profile".to_string(), "alpha".to_string()],
+            vec!["--profile=beta".to_string()],
+            vec!["--control-socket".to_string(), "/tmp/x.sock".to_string()],
+            vec!["--control-socket=/tmp/x.sock".to_string()],
+            vec![
+                "--cookie-env".to_string(),
+                "ONE".to_string(),
+                "--cookie-env=SECOND".to_string(),
+            ],
+            vec![
+                "--device-profile".to_string(),
+                "pixel-8".to_string(),
+                "--device-profile=pixel-7a".to_string(),
+            ],
+        ] {
+            let mut cfg = instance("a");
+            cfg.args = bad.clone();
+            assert!(
+                validate_manifest(&manifest(vec![cfg])).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let mut cfg = instance("a");
+        cfg.args = vec!["--cookie-env".into(), "ROBLOX_COOKIE".into()];
+        validate_manifest(&manifest(vec![cfg])).unwrap();
     }
 
     #[test]

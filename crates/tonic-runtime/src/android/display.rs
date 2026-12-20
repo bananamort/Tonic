@@ -7,9 +7,11 @@
 //! blocking) and translates each event through the same `android::input`
 //! functions the headless synthetic paths use.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+use tonic_core::ipc::{validate_send_key, validate_send_mouse, validate_send_text, MouseAction};
 use tonic_linker_sys::headless::{
     self, TonicWindowEvent, MOD_ALT, MOD_CAPS, MOD_CTRL, MOD_SHIFT, TOUCH_CANCEL, TOUCH_DOWN,
     TOUCH_MOTION, TOUCH_UP, WINDOW_EVENT_BUTTON, WINDOW_EVENT_CLOSE, WINDOW_EVENT_KEY,
@@ -18,6 +20,93 @@ use tonic_linker_sys::headless::{
 };
 
 const MAX_EVENTS_PER_PUMP: usize = 256;
+/// Bounded queue of control-plane input events waiting for the pump thread.
+pub const MAX_PENDING_INPUT_EVENTS: usize = 256;
+
+enum QueuedInput {
+    Key {
+        evdev_code: i32,
+        down: bool,
+        modifiers: i32,
+    },
+    Mouse {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: i32,
+        wheel: f32,
+    },
+    Text {
+        text: String,
+        submit: bool,
+    },
+}
+
+static INPUT_QUEUE: OnceLock<Mutex<VecDeque<QueuedInput>>> = OnceLock::new();
+
+fn input_queue() -> &'static Mutex<VecDeque<QueuedInput>> {
+    INPUT_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn enqueue_queued(event: QueuedInput) -> Result<(), String> {
+    let mut queue = input_queue().lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= MAX_PENDING_INPUT_EVENTS {
+        return Err(format!(
+            "input queue is full ({MAX_PENDING_INPUT_EVENTS} pending events)"
+        ));
+    }
+    queue.push_back(event);
+    Ok(())
+}
+
+/// Queue a control-plane key event for the pump thread. Never touches JNI or
+/// `android::input::pass_*` from the caller's thread.
+pub fn enqueue_key(evdev_code: i32, down: bool, modifiers: i32) -> Result<(), String> {
+    validate_send_key(evdev_code, modifiers)?;
+    enqueue_queued(QueuedInput::Key {
+        evdev_code,
+        down,
+        modifiers,
+    })
+}
+
+/// Queue a control-plane mouse event for the pump thread.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_mouse(
+    action: MouseAction,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    button: i32,
+    wheel: f32,
+) -> Result<(), String> {
+    validate_send_mouse(action, x, y, dx, dy, button, wheel)?;
+    enqueue_queued(QueuedInput::Mouse {
+        action,
+        x,
+        y,
+        dx,
+        dy,
+        button,
+        wheel,
+    })
+}
+
+/// Queue direct text typing for the pump thread. The text is never logged.
+pub fn enqueue_text(text: String, submit: bool) -> Result<(), String> {
+    validate_send_text(&text)?;
+    enqueue_queued(QueuedInput::Text { text, submit })
+}
+
+pub fn pending_input_len() -> usize {
+    input_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WindowPumpStats {
@@ -178,22 +267,15 @@ fn dispatch_event(handle: i64, event: &TonicWindowEvent) {
                 let state = pointer_state().lock().unwrap_or_else(|e| e.into_inner());
                 now_ms(state.clock)
             };
-            if let Some(keycode) =
-                super::input::keysym_to_android(event.keysym as std::ffi::c_ulong)
-            {
-                super::input::deliver_key(
-                    handle,
-                    down,
-                    keycode,
-                    event.evdev,
-                    meta,
-                    0,
-                    unicode,
-                    now,
-                    now,
-                );
-            }
-            super::input::pass_key_event(down, event.evdev, meta);
+            super::input::handle_key_event(
+                handle,
+                down,
+                event.keysym as std::ffi::c_ulong,
+                event.evdev,
+                unicode,
+                meta,
+                now,
+            );
             KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
         WINDOW_EVENT_TOUCH => {
@@ -248,8 +330,118 @@ fn dispatch_event(handle: i64, event: &TonicWindowEvent) {
     }
 }
 
-/// Drain queued host window events into `android::input`.
+fn apply_queued_input(handle: i64, event: QueuedInput) {
+    let now = {
+        let state = pointer_state().lock().unwrap_or_else(|e| e.into_inner());
+        now_ms(state.clock)
+    };
+    match event {
+        QueuedInput::Key {
+            evdev_code,
+            down,
+            modifiers,
+        } => {
+            let keysym = super::input::evdev_to_keysym(evdev_code)
+                .map(|k| super::input::keysym_with_modifiers(k, modifiers))
+                .unwrap_or(0);
+            let unicode = if keysym != 0 {
+                super::input::keysym_to_char(keysym)
+                    .map(|c| c as i32)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            super::input::handle_key_event(
+                handle, down, keysym, evdev_code, unicode, modifiers, now,
+            );
+            KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        QueuedInput::Mouse {
+            action,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            wheel,
+        } => match action {
+            MouseAction::Move => {
+                let (buttons, down_time) = {
+                    let state = pointer_state().lock().unwrap_or_else(|e| e.into_inner());
+                    (state.buttons, state.down_time_ms)
+                };
+                let android_action = if buttons != 0 {
+                    super::input::ACTION_MOVE
+                } else {
+                    super::input::ACTION_HOVER_MOVE
+                };
+                super::input::deliver_mouse(
+                    handle,
+                    android_action,
+                    x,
+                    y,
+                    buttons,
+                    0,
+                    now,
+                    down_time,
+                );
+                if dx != 0.0 || dy != 0.0 {
+                    super::input::pass_mouse_move_delta(x, y, dx, dy);
+                } else {
+                    super::input::pass_mouse_move(x, y);
+                }
+                MOTION_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            MouseAction::ButtonDown | MouseAction::ButtonUp => {
+                let press = action == MouseAction::ButtonDown;
+                let (before, down_time) = {
+                    let mut state = pointer_state().lock().unwrap_or_else(|e| e.into_inner());
+                    let before = state.buttons;
+                    if press {
+                        if before == 0 {
+                            state.down_time_ms = now;
+                        }
+                        state.buttons |= button;
+                    } else {
+                        state.buttons &= !button;
+                    }
+                    (before, state.down_time_ms)
+                };
+                super::input::deliver_mouse_button(
+                    handle, press, before, button, x, y, now, down_time,
+                );
+                super::input::pass_mouse_button(x, y, press, button);
+                BUTTON_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            MouseAction::Wheel => {
+                super::input::wheel(handle, x, y, 0.0, wheel, now);
+                SCROLL_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        QueuedInput::Text { text, submit } => {
+            super::input::type_text_into_focused(handle, &text, submit);
+        }
+    }
+}
+
+/// Drain control-plane input queued by the control socket. Runs only on the
+/// looper/display pump thread; returns how many events were applied.
+pub fn drain_ipc_input(handle: i64) -> usize {
+    let pending: Vec<QueuedInput> = {
+        let mut queue = input_queue().lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    };
+    let count = pending.len();
+    for event in pending {
+        apply_queued_input(handle, event);
+    }
+    count
+}
+
+/// Drain queued host window events and control-plane input into
+/// `android::input`.
 pub fn pump_input_events(handle: i64) {
+    let _ = drain_ipc_input(handle);
     for _ in 0..MAX_EVENTS_PER_PUMP {
         let Some(event) = headless::poll_window_event() else {
             break;
@@ -259,8 +451,47 @@ pub fn pump_input_events(handle: i64) {
 }
 
 #[cfg(test)]
+pub(crate) static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_input_queue_validates_and_drains_on_the_pump() {
+        let _lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_ipc_input(0);
+        assert_eq!(pending_input_len(), 0);
+
+        assert!(enqueue_key(0, true, 0).is_err());
+        assert!(enqueue_key(30, true, -1).is_err());
+        assert!(enqueue_mouse(MouseAction::Move, f32::NAN, 0.0, 0.0, 0.0, 0, 0.0).is_err());
+        assert!(enqueue_mouse(MouseAction::ButtonDown, 0.0, 0.0, 0.0, 0.0, 32, 0.0).is_err());
+        assert!(enqueue_text("bad\0text".into(), false).is_err());
+        assert!(enqueue_text("x".repeat(tonic_core::ipc::MAX_SEND_TEXT_BYTES + 1), false).is_err());
+        assert_eq!(pending_input_len(), 0);
+
+        enqueue_key(30, true, 0).unwrap();
+        enqueue_key(30, false, 0).unwrap();
+        enqueue_mouse(MouseAction::Move, 10.0, 20.0, 1.0, -1.0, 0, 0.0).unwrap();
+        enqueue_mouse(MouseAction::ButtonDown, 10.0, 20.0, 0.0, 0.0, 1, 0.0).unwrap();
+        enqueue_mouse(MouseAction::ButtonUp, 10.0, 20.0, 0.0, 0.0, 1, 0.0).unwrap();
+        enqueue_mouse(MouseAction::Wheel, 10.0, 20.0, 0.0, 0.0, 0, 1.0).unwrap();
+        enqueue_text("héllo".into(), true).unwrap();
+        assert_eq!(pending_input_len(), 7);
+        // Draining with handle 0 does not need a live engine; the events are
+        // applied on this (pump) thread and the queue empties.
+        assert_eq!(drain_ipc_input(0), 7);
+        assert_eq!(pending_input_len(), 0);
+        assert_eq!(drain_ipc_input(0), 0);
+
+        for i in 0..MAX_PENDING_INPUT_EVENTS {
+            enqueue_key(30 + (i % 2) as i32, i % 2 == 0, 0).unwrap();
+        }
+        let err = enqueue_key(30, true, 0).unwrap_err();
+        assert!(err.contains("full"), "{err}");
+        assert_eq!(drain_ipc_input(0), MAX_PENDING_INPUT_EVENTS);
+    }
 
     #[test]
     fn metadata_maps_generic_modifier_bits_to_android_meta() {

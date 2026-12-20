@@ -86,6 +86,11 @@ struct StopTarget {
     redactor: Redactor,
 }
 
+enum PendingAction {
+    Restart(UnixStream),
+    Remove(UnixStream),
+}
+
 struct Instance {
     config: InstanceConfig,
     paths: InstancePaths,
@@ -93,6 +98,7 @@ struct Instance {
     desired_running: bool,
     state: InstanceState,
     child: Option<RunningChild>,
+    pending_action: Option<PendingAction>,
     restarts: u32,
     next_start: Option<Instant>,
     last_exit_code: Option<i32>,
@@ -161,6 +167,7 @@ impl Supervisor {
                 desired_running: true,
                 state: InstanceState::Stopped,
                 child: None,
+                pending_action: None,
                 restarts: 0,
                 next_start: None,
                 last_exit_code: None,
@@ -214,6 +221,7 @@ impl Supervisor {
                 self.begin_stopping();
             }
             self.poll_children();
+            self.process_pending_actions();
             self.prune_finished_threads();
             if self.stopping && !self.shutdown_initiated {
                 self.shutdown_initiated = true;
@@ -223,7 +231,12 @@ impl Supervisor {
                 self.start_due();
             }
             self.enforce_stop_deadlines();
-            if self.stopping && self.instances.iter().all(|inst| inst.child.is_none()) {
+            if self.stopping
+                && self
+                    .instances
+                    .iter()
+                    .all(|inst| inst.child.is_none() && inst.pending_action.is_none())
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -316,76 +329,115 @@ impl Supervisor {
                 name,
                 place_id,
                 job_id,
+                access_code,
+                link_code,
             } => {
-                let Some(idx) = self.find_instance(&name) else {
-                    let _ = write_frame(&mut stream, &unknown_instance(&name));
-                    return;
+                let request = ControlRequest::Launch {
+                    place_id,
+                    job_id,
+                    access_code,
+                    link_code,
                 };
-                if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-                    let response = AdminResponse::Error {
-                        message: format!("instance {name:?} is not running"),
-                    };
-                    let _ = write_frame(&mut stream, &response);
-                    return;
-                }
-                let socket = self.instances[idx].paths.control_socket.clone();
-                let request = ControlRequest::Launch { place_id, job_id };
-                self.spawn_ipc_reply(stream, move || {
-                    match send_control_timeout(&socket, &request, ADMIN_IPC_TIMEOUT) {
-                        Ok(response) => AdminResponse::Worker { response },
-                        Err(e) => AdminResponse::Error { message: e },
-                    }
-                });
+                self.forward_to_worker(stream, name, request);
             }
             AdminRequest::Leave { name } => {
-                let Some(idx) = self.find_instance(&name) else {
-                    let _ = write_frame(&mut stream, &unknown_instance(&name));
-                    return;
-                };
-                if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-                    let response = AdminResponse::Error {
-                        message: format!("instance {name:?} is not running"),
-                    };
-                    let _ = write_frame(&mut stream, &response);
-                    return;
-                }
-                let socket = self.instances[idx].paths.control_socket.clone();
-                self.spawn_ipc_reply(stream, move || {
-                    match send_control_timeout(&socket, &ControlRequest::Leave, ADMIN_IPC_TIMEOUT) {
-                        Ok(response) => AdminResponse::Worker { response },
-                        Err(e) => AdminResponse::Error { message: e },
-                    }
-                });
+                self.forward_to_worker(stream, name, ControlRequest::Leave);
+            }
+            AdminRequest::SetMode { name, mode } => {
+                self.forward_to_worker(stream, name, ControlRequest::SetMode { mode });
             }
             AdminRequest::Screenshot { name } => {
-                let Some(idx) = self.find_instance(&name) else {
-                    let _ = write_frame(&mut stream, &unknown_instance(&name));
-                    return;
+                self.forward_to_worker(stream, name, ControlRequest::Screenshot);
+            }
+            AdminRequest::SendKey {
+                name,
+                evdev_code,
+                down,
+                modifiers,
+            } => {
+                self.forward_to_worker(
+                    stream,
+                    name,
+                    ControlRequest::SendKey {
+                        evdev_code,
+                        down,
+                        modifiers,
+                    },
+                );
+            }
+            AdminRequest::SendMouse {
+                name,
+                action,
+                x,
+                y,
+                dx,
+                dy,
+                button,
+                wheel,
+            } => {
+                self.forward_to_worker(
+                    stream,
+                    name,
+                    ControlRequest::SendMouse {
+                        action,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        button,
+                        wheel,
+                    },
+                );
+            }
+            AdminRequest::SendText { name, text, submit } => {
+                self.forward_to_worker(stream, name, ControlRequest::SendText { text, submit });
+            }
+            AdminRequest::Start { name } => {
+                let response = if self.stopping {
+                    stopping_response()
+                } else {
+                    self.handle_start(&name)
                 };
-                if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
-                    let response = AdminResponse::Error {
-                        message: format!("instance {name:?} is not running"),
-                    };
-                    let _ = write_frame(&mut stream, &response);
-                    return;
+                let _ = write_frame(&mut stream, &response);
+            }
+            AdminRequest::Restart { name } => {
+                if self.stopping {
+                    let _ = write_frame(&mut stream, &stopping_response());
+                } else {
+                    self.handle_restart(&name, stream);
                 }
-                let socket = self.instances[idx].paths.control_socket.clone();
-                self.spawn_ipc_reply(stream, move || {
-                    match send_control_timeout(
-                        &socket,
-                        &ControlRequest::Screenshot,
-                        ADMIN_IPC_TIMEOUT,
-                    ) {
-                        Ok(response) => AdminResponse::Worker { response },
-                        Err(e) => AdminResponse::Error { message: e },
-                    }
-                });
+            }
+            AdminRequest::Add { config } => {
+                let response = if self.stopping {
+                    stopping_response()
+                } else {
+                    self.handle_add(*config)
+                };
+                let _ = write_frame(&mut stream, &response);
+            }
+            AdminRequest::Remove { name } => {
+                if self.stopping {
+                    let _ = write_frame(&mut stream, &stopping_response());
+                } else {
+                    self.handle_remove(&name, stream);
+                }
             }
             AdminRequest::Shutdown { name } => {
                 let Some(idx) = self.find_instance(&name) else {
                     let _ = write_frame(&mut stream, &unknown_instance(&name));
                     return;
                 };
+                match self.instances[idx].pending_action.take() {
+                    Some(PendingAction::Restart(mut pending_stream)) => {
+                        let response = AdminResponse::Error {
+                            message: format!("restart of instance {name:?} cancelled by shutdown"),
+                        };
+                        let _ = write_frame(&mut pending_stream, &response);
+                    }
+                    other => {
+                        self.instances[idx].pending_action = other;
+                    }
+                }
                 let target = self.prepare_instance_stop(idx);
                 let message = format!("shutdown requested for {name}");
                 if let Some(target) = target {
@@ -410,6 +462,275 @@ impl Supervisor {
                 let _ = write_frame(&mut stream, &response);
             }
         }
+    }
+
+    fn forward_to_worker(&mut self, mut stream: UnixStream, name: String, request: ControlRequest) {
+        let Some(idx) = self.find_instance(&name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(&name));
+            return;
+        };
+        if self.instances[idx].child.is_none() || !self.instances[idx].desired_running {
+            let response = AdminResponse::Error {
+                message: format!("instance {name:?} is not running"),
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        let socket = self.instances[idx].paths.control_socket.clone();
+        self.spawn_ipc_reply(stream, move || {
+            match send_control_timeout(&socket, &request, ADMIN_IPC_TIMEOUT) {
+                Ok(response) => AdminResponse::Worker { response },
+                Err(e) => AdminResponse::Error { message: e },
+            }
+        });
+    }
+
+    fn handle_start(&mut self, name: &str) -> AdminResponse {
+        let Some(idx) = self.find_instance(name) else {
+            return unknown_instance(name);
+        };
+        if self.instances[idx].pending_action.is_some() {
+            return AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+        }
+        if self.instances[idx].child.is_some()
+            || matches!(
+                self.instances[idx].state,
+                InstanceState::Running | InstanceState::Backoff
+            )
+        {
+            return AdminResponse::Error {
+                message: format!("instance {name:?} is already running"),
+            };
+        }
+        {
+            let inst = &mut self.instances[idx];
+            inst.desired_running = true;
+            inst.restarts = 0;
+            inst.next_start = None;
+            inst.shutdown_deadline = None;
+            inst.kill_sent = false;
+            inst.last_exit_code = None;
+            inst.last_exit_signal = None;
+            inst.state = InstanceState::Stopped;
+        }
+        self.spawn_instance(idx);
+        if self.instances[idx].child.is_some() {
+            AdminResponse::Ok {
+                message: format!("started instance {name:?}"),
+                worker: None,
+            }
+        } else {
+            AdminResponse::Error {
+                message: format!("instance {name:?} failed to start"),
+            }
+        }
+    }
+
+    fn handle_restart(&mut self, name: &str, mut stream: UnixStream) {
+        let Some(idx) = self.find_instance(name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(name));
+            return;
+        };
+        if self.instances[idx].pending_action.is_some() {
+            let response = AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if self.instances[idx].child.is_none() {
+            let response = self.finish_restart(name);
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if let Some(target) = self.prepare_instance_stop(idx) {
+            self.spawn_stop_task(target);
+        }
+        self.instances[idx].pending_action = Some(PendingAction::Restart(stream));
+    }
+
+    fn finish_restart(&mut self, name: &str) -> AdminResponse {
+        if self.stopping {
+            return stopping_response();
+        }
+        let Some(idx) = self.find_instance(name) else {
+            return unknown_instance(name);
+        };
+        {
+            let inst = &mut self.instances[idx];
+            inst.desired_running = true;
+            inst.restarts = 0;
+            inst.next_start = None;
+            inst.shutdown_deadline = None;
+            inst.kill_sent = false;
+            inst.last_exit_code = None;
+            inst.last_exit_signal = None;
+            inst.state = InstanceState::Stopped;
+        }
+        self.spawn_instance(idx);
+        if self.instances[idx].child.is_some() {
+            AdminResponse::Ok {
+                message: format!("restarted instance {name:?}"),
+                worker: None,
+            }
+        } else {
+            AdminResponse::Error {
+                message: format!("instance {name:?} failed to restart"),
+            }
+        }
+    }
+
+    fn handle_add(&mut self, config: InstanceConfig) -> AdminResponse {
+        let name = config.name.clone();
+        if self.find_instance(&name).is_some() {
+            return AdminResponse::Error {
+                message: format!("duplicate instance name {name:?}"),
+            };
+        }
+        let manifest = Manifest {
+            root: None,
+            worker: self.worker.clone(),
+            instances: vec![config.clone()],
+        };
+        if let Err(message) = crate::config::validate_manifest(&manifest) {
+            return AdminResponse::Error { message };
+        }
+        let paths = match InstancePaths::resolve(&self.root, &name) {
+            Ok(paths) => paths,
+            Err(message) => return AdminResponse::Error { message },
+        };
+        let existed = paths.dir.exists();
+        if let Err(message) = paths.prepare(&config.flags) {
+            return AdminResponse::Error { message };
+        }
+        let log = match open_log(&paths.log_path) {
+            Ok(log) => log,
+            Err(message) => return AdminResponse::Error { message },
+        };
+        let mut all_configs: Vec<InstanceConfig> = self
+            .instances
+            .iter()
+            .map(|inst| inst.config.clone())
+            .collect();
+        all_configs.push(config.clone());
+        self.redactor = Redactor::from_environment(&Manifest {
+            root: None,
+            worker: self.worker.clone(),
+            instances: all_configs,
+        });
+        let idx = self.instances.len();
+        self.instances.push(Instance {
+            config,
+            paths,
+            log,
+            desired_running: true,
+            state: InstanceState::Stopped,
+            child: None,
+            pending_action: None,
+            restarts: 0,
+            next_start: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            shutdown_deadline: None,
+            kill_sent: false,
+        });
+        self.spawn_instance(idx);
+        if self.instances[idx].child.is_some() {
+            AdminResponse::Ok {
+                message: format!("added instance {name:?}"),
+                worker: None,
+            }
+        } else {
+            let removed = self.instances.remove(idx);
+            if !existed {
+                let _ = std::fs::remove_dir_all(&removed.paths.dir);
+            }
+            self.refresh_redactor();
+            AdminResponse::Error {
+                message: format!("instance {name:?} was added but failed to start"),
+            }
+        }
+    }
+
+    fn handle_remove(&mut self, name: &str, mut stream: UnixStream) {
+        let Some(idx) = self.find_instance(name) else {
+            let _ = write_frame(&mut stream, &unknown_instance(name));
+            return;
+        };
+        if self.instances[idx].pending_action.is_some() {
+            let response = AdminResponse::Error {
+                message: format!("instance {name:?} has a pending stop/restart"),
+            };
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if self.instances[idx].child.is_none() {
+            let response = self.finish_remove(name);
+            let _ = write_frame(&mut stream, &response);
+            return;
+        }
+        if let Some(target) = self.prepare_instance_stop(idx) {
+            self.spawn_stop_task(target);
+        }
+        self.instances[idx].pending_action = Some(PendingAction::Remove(stream));
+    }
+
+    fn finish_remove(&mut self, name: &str) -> AdminResponse {
+        let Some(idx) = self.find_instance(name) else {
+            return unknown_instance(name);
+        };
+        let removed = self.instances.remove(idx);
+        cleanup_transient_runtime_files(&removed.paths);
+        self.refresh_redactor();
+        AdminResponse::Ok {
+            message: format!("removed instance {name:?}"),
+            worker: None,
+        }
+    }
+
+    fn process_pending_actions(&mut self) {
+        let names: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|inst| inst.pending_action.is_some())
+            .map(|inst| inst.config.name.clone())
+            .collect();
+        for name in names {
+            let Some(idx) = self.find_instance(&name) else {
+                continue;
+            };
+            if self.instances[idx].child.is_some() {
+                continue;
+            }
+            let Some(action) = self.instances[idx].pending_action.take() else {
+                continue;
+            };
+            match action {
+                PendingAction::Restart(mut stream) => {
+                    let response = self.finish_restart(&name);
+                    let _ = write_frame(&mut stream, &response);
+                }
+                PendingAction::Remove(mut stream) => {
+                    let response = self.finish_remove(&name);
+                    let _ = write_frame(&mut stream, &response);
+                }
+            }
+        }
+    }
+
+    fn refresh_redactor(&mut self) {
+        let instances: Vec<InstanceConfig> = self
+            .instances
+            .iter()
+            .map(|inst| inst.config.clone())
+            .collect();
+        self.redactor = Redactor::from_environment(&Manifest {
+            root: None,
+            worker: self.worker.clone(),
+            instances,
+        });
     }
 
     fn spawn_ipc_reply<F>(&mut self, mut stream: UnixStream, task: F)
@@ -1097,6 +1418,21 @@ fn unknown_instance(name: &str) -> AdminResponse {
     }
 }
 
+fn stopping_response() -> AdminResponse {
+    AdminResponse::Error {
+        message: "supervisor is stopping".into(),
+    }
+}
+
+/// Remove only supervisor/runtime transients when an instance is dropped.
+/// Profile data (cookies, device-profile, session files, logs, screenshots)
+/// stays on disk so a mistaken `remove` is not data loss.
+fn cleanup_transient_runtime_files(paths: &InstancePaths) {
+    let _ = std::fs::remove_file(&paths.control_socket);
+    let _ = std::fs::remove_file(&paths.lock_path);
+    let _ = std::fs::remove_file(&paths.state_path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,5 +1696,96 @@ mod tests {
         assert!(!line.contains("super-secret"), "{line}");
         assert!(!line.contains("alice"), "{line}");
         assert!(line.contains("[REDACTED]"));
+    }
+
+    fn admin_roundtrip(sup: &mut Supervisor, request: AdminRequest) -> AdminResponse {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        write_frame(&mut client, &request).unwrap();
+        sup.handle_admin_connection(server);
+        read_frame::<_, AdminResponse>(&mut client)
+            .unwrap()
+            .expect("admin response")
+    }
+
+    #[test]
+    fn stopping_supervisor_rejects_lifecycle_requests() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("tc-sup-stopping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let m = manifest(vec![instance("alpha", None)]);
+        let mut sup = Supervisor::new(&m, &root, SupervisorOptions::default()).unwrap();
+        sup.stopping = true;
+        for request in [
+            AdminRequest::Start {
+                name: "alpha".into(),
+            },
+            AdminRequest::Restart {
+                name: "alpha".into(),
+            },
+            AdminRequest::Add {
+                config: Box::new(instance("gamma", None)),
+            },
+            AdminRequest::Remove {
+                name: "alpha".into(),
+            },
+        ] {
+            let response = admin_roundtrip(&mut sup, request);
+            assert_eq!(
+                response,
+                AdminResponse::Error {
+                    message: "supervisor is stopping".into()
+                }
+            );
+        }
+        assert_eq!(sup.instances.len(), 1);
+        assert!(sup.instances[0].child.is_none());
+        assert!(!root.join("gamma").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_cancels_pending_restart() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("tc-sup-shutdown-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let m = manifest(vec![instance("alpha", None)]);
+        let mut sup = Supervisor::new(&m, &root, SupervisorOptions::default()).unwrap();
+        let (mut pending_client, pending_server) = UnixStream::pair().unwrap();
+        sup.instances[0].pending_action = Some(PendingAction::Restart(pending_server));
+
+        let shutdown_response = admin_roundtrip(
+            &mut sup,
+            AdminRequest::Shutdown {
+                name: "alpha".into(),
+            },
+        );
+        assert!(
+            matches!(shutdown_response, AdminResponse::Ok { .. }),
+            "{shutdown_response:?}"
+        );
+        assert!(
+            sup.instances[0].pending_action.is_none(),
+            "pending restart should be cleared by shutdown"
+        );
+        let pending_response = read_frame::<_, AdminResponse>(&mut pending_client)
+            .unwrap()
+            .expect("cancelled restart reply");
+        assert_eq!(
+            pending_response,
+            AdminResponse::Error {
+                message: "restart of instance \"alpha\" cancelled by shutdown".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

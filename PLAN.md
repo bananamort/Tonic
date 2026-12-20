@@ -53,7 +53,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 
 ## Post-Phase-5 Roadmap (Strictly CPU-Only)
 
-- **Phase 6 — Realistic Android Device Profiles, Control Plane Completeness & Lint Hardening:**
+- **Phase 6 — Realistic Android Device Profiles, Control Plane Completeness & Lint Hardening (done):**
   - Replace hardcoded `"Cordial"` / `"Windows 11 PC"` client identity leaks (`native/init_params.cpp`, `native/android_classes.cpp`, `crates/tonic-runtime/src/bionic/mod.rs`, Roblox-facing `ureq` calls) with a single source of truth of selectable realistic Android device profiles (e.g., Pixel 8, Pixel 7a, Galaxy S23, Galaxy Tab S9, OnePlus 11 — selectable via `--device-profile` and per-instance supervisor config, persisted per profile across restarts).
   - Complete the local control plane (worker + supervisor Unix sockets and `--json` CLI): expose `set-mode`, per-instance `start`/`restart`, and hot `add`/`remove` on `tonic-supervisor`; wire server-targeted & private-server `Launch` (`job_id`, `access_code`, `link_code`); add headless input RPCs (`SendKey`, `SendMouse`, `SendText`) and reliable direct text typing in windowed `cpu-render`.
   - Tighten CI lints: run `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, add clippy coverage for `fuzz/`, enable stricter `[workspace.lints.clippy]` rules, and tighten Clang warnings on `native/`.

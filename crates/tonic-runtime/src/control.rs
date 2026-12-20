@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tonic_core::ipc::{read_frame, write_frame, ControlRequest, ControlResponse, GraphicsMode};
+use tonic_core::ipc::{
+    read_frame, validate_launch_field, validate_send_key, validate_send_mouse, validate_send_text,
+    write_frame, ControlRequest, ControlResponse, GraphicsMode, MouseAction,
+};
 use tonic_linker_sys::game_activity;
 
 const MAX_CONTROL_CONNECTIONS: usize = 8;
@@ -68,10 +71,29 @@ pub trait ControlBackend: Send + Sync + 'static {
     /// Cheap identity for non-Status replies; must not read `/proc`.
     fn mode(&self) -> GraphicsMode;
     fn pid(&self) -> u32;
-    fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String>;
+    fn launch(
+        &self,
+        place_id: u64,
+        job_id: Option<String>,
+        access_code: Option<String>,
+        link_code: Option<String>,
+    ) -> Result<(), String>;
     fn leave(&self) -> Result<(), String>;
     fn set_mode(&self, mode: GraphicsMode) -> Result<(), String>;
     fn screenshot(&self) -> Result<ScreenshotInfo, String>;
+    fn send_key(&self, evdev_code: i32, down: bool, modifiers: i32) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn send_mouse(
+        &self,
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: i32,
+        wheel: f32,
+    ) -> Result<(), String>;
+    fn send_text(&self, text: String, submit: bool) -> Result<(), String>;
     fn shutdown(&self) -> Result<(), String>;
 }
 
@@ -183,13 +205,21 @@ impl ControlBackend for RuntimeBackend {
         std::process::id()
     }
 
-    fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String> {
-        if job_id.is_some() {
-            return Err(
-                "job_id-targeted launches are not supported; launch by place_id only".into(),
-            );
-        }
-        crate::game_launch::request_join(place_id)?;
+    fn launch(
+        &self,
+        place_id: u64,
+        job_id: Option<String>,
+        access_code: Option<String>,
+        link_code: Option<String>,
+    ) -> Result<(), String> {
+        let target = crate::game_launch::LaunchTarget {
+            place_id,
+            job_id,
+            access_code,
+            link_code,
+        };
+        target.validate()?;
+        crate::game_launch::request_join(target)?;
         note_activity("launch_requested", Some(place_id));
         Ok(())
     }
@@ -250,6 +280,28 @@ impl ControlBackend for RuntimeBackend {
         crate::screenshot::request_capture(&self.profile_dir, SCREENSHOT_TIMEOUT)
     }
 
+    fn send_key(&self, evdev_code: i32, down: bool, modifiers: i32) -> Result<(), String> {
+        crate::android::display::enqueue_key(evdev_code, down, modifiers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_mouse(
+        &self,
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        button: i32,
+        wheel: f32,
+    ) -> Result<(), String> {
+        crate::android::display::enqueue_mouse(action, x, y, dx, dy, button, wheel)
+    }
+
+    fn send_text(&self, text: String, submit: bool) -> Result<(), String> {
+        crate::android::display::enqueue_text(text, submit)
+    }
+
     fn shutdown(&self) -> Result<(), String> {
         note_state("shutting_down");
         crate::android::looper::request_quit();
@@ -257,19 +309,56 @@ impl ControlBackend for RuntimeBackend {
     }
 }
 
+fn validate_launch(
+    place_id: u64,
+    job_id: Option<&str>,
+    access_code: Option<&str>,
+    link_code: Option<&str>,
+) -> Result<(), String> {
+    if place_id == 0 {
+        return Err("placeId 0".into());
+    }
+    for (field, value) in [
+        ("job_id", job_id),
+        ("access_code", access_code),
+        ("link_code", link_code),
+    ] {
+        if let Some(value) = value {
+            validate_launch_field(field, value)?;
+        }
+    }
+    Ok(())
+}
+
 fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlResponse, bool) {
     let mode = backend.mode();
     let pid = backend.pid();
     let ok = || ControlResponse::Ok { mode, pid };
+    let error = |message: String| (ControlResponse::Error { message }, false);
     match request {
         ControlRequest::Status => (backend.status().into_response(), false),
-        ControlRequest::Launch { place_id, job_id } => match backend.launch(place_id, job_id) {
-            Ok(()) => (ok(), false),
-            Err(message) => (ControlResponse::Error { message }, false),
-        },
+        ControlRequest::Launch {
+            place_id,
+            job_id,
+            access_code,
+            link_code,
+        } => {
+            if let Err(message) = validate_launch(
+                place_id,
+                job_id.as_deref(),
+                access_code.as_deref(),
+                link_code.as_deref(),
+            ) {
+                return error(message);
+            }
+            match backend.launch(place_id, job_id, access_code, link_code) {
+                Ok(()) => (ok(), false),
+                Err(message) => error(message),
+            }
+        }
         ControlRequest::Leave => match backend.leave() {
             Ok(()) => (ok(), false),
-            Err(message) => (ControlResponse::Error { message }, false),
+            Err(message) => error(message),
         },
         ControlRequest::SetMode { mode: target } => match backend.set_mode(target) {
             Ok(()) => (
@@ -279,7 +368,7 @@ fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlRe
                 },
                 false,
             ),
-            Err(message) => (ControlResponse::Error { message }, false),
+            Err(message) => error(message),
         },
         ControlRequest::Screenshot => match backend.screenshot() {
             Ok(info) => (
@@ -291,11 +380,50 @@ fn dispatch(backend: &dyn ControlBackend, request: ControlRequest) -> (ControlRe
                 },
                 false,
             ),
-            Err(message) => (ControlResponse::Error { message }, false),
+            Err(message) => error(message),
         },
+        ControlRequest::SendKey {
+            evdev_code,
+            down,
+            modifiers,
+        } => {
+            if let Err(message) = validate_send_key(evdev_code, modifiers) {
+                return error(message);
+            }
+            match backend.send_key(evdev_code, down, modifiers) {
+                Ok(()) => (ok(), false),
+                Err(message) => error(message),
+            }
+        }
+        ControlRequest::SendMouse {
+            action,
+            x,
+            y,
+            dx,
+            dy,
+            button,
+            wheel,
+        } => {
+            if let Err(message) = validate_send_mouse(action, x, y, dx, dy, button, wheel) {
+                return error(message);
+            }
+            match backend.send_mouse(action, x, y, dx, dy, button, wheel) {
+                Ok(()) => (ok(), false),
+                Err(message) => error(message),
+            }
+        }
+        ControlRequest::SendText { text, submit } => {
+            if let Err(message) = validate_send_text(&text) {
+                return error(message);
+            }
+            match backend.send_text(text, submit) {
+                Ok(()) => (ok(), false),
+                Err(message) => error(message),
+            }
+        }
         ControlRequest::Shutdown => match backend.shutdown() {
             Ok(()) => (ok(), true),
-            Err(message) => (ControlResponse::Error { message }, false),
+            Err(message) => error(message),
         },
     }
 }
@@ -600,14 +728,27 @@ mod tests {
         fn pid(&self) -> u32 {
             4242
         }
-        fn launch(&self, place_id: u64, job_id: Option<String>) -> Result<(), String> {
+        fn launch(
+            &self,
+            place_id: u64,
+            job_id: Option<String>,
+            access_code: Option<String>,
+            link_code: Option<String>,
+        ) -> Result<(), String> {
+            let mut carried = Vec::new();
             if job_id.is_some() {
-                return Err("job_id-targeted launches are not supported".into());
+                carried.push("gameId");
+            }
+            if access_code.is_some() {
+                carried.push("accessCode");
+            }
+            if link_code.is_some() {
+                carried.push("linkCode");
             }
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("launch:{place_id}"));
+                .push(format!("launch:{place_id}:{}", carried.join(",")));
             Ok(())
         }
         fn leave(&self) -> Result<(), String> {
@@ -634,6 +775,37 @@ mod tests {
                 height: 64,
                 bytes: 1234,
             })
+        }
+        fn send_key(&self, evdev_code: i32, down: bool, modifiers: i32) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("send_key:{evdev_code}:{down}:{modifiers}"));
+            Ok(())
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn send_mouse(
+            &self,
+            action: MouseAction,
+            x: f32,
+            y: f32,
+            dx: f32,
+            dy: f32,
+            button: i32,
+            wheel: f32,
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!(
+                "send_mouse:{}:{x}:{y}:{dx}:{dy}:{button}:{wheel}",
+                action.label()
+            ));
+            Ok(())
+        }
+        fn send_text(&self, text: String, submit: bool) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("send_text:{}:{submit}", text.chars().count()));
+            Ok(())
         }
         fn shutdown(&self) -> Result<(), String> {
             self.calls.lock().unwrap().push("shutdown".into());
@@ -695,6 +867,23 @@ mod tests {
                 &ControlRequest::Launch {
                     place_id: 1818,
                     job_id: None,
+                    access_code: None,
+                    link_code: None,
+                }
+            ),
+            ControlResponse::Ok {
+                mode: GraphicsMode::CpuRender,
+                pid: 4242,
+            }
+        );
+        assert_eq!(
+            request(
+                &path,
+                &ControlRequest::Launch {
+                    place_id: 1818,
+                    job_id: Some("srv".into()),
+                    access_code: Some("access-secret".into()),
+                    link_code: Some("link-secret".into()),
                 }
             ),
             ControlResponse::Ok {
@@ -707,10 +896,149 @@ mod tests {
                 &path,
                 &ControlRequest::Launch {
                     place_id: 1818,
-                    job_id: Some("srv".into()),
+                    job_id: Some(String::new()),
+                    access_code: None,
+                    link_code: None,
                 }
             ),
             ControlResponse::Error { message } if message.contains("job_id")
+        ));
+        for bad_key in [
+            ControlRequest::SendKey {
+                evdev_code: 0,
+                down: true,
+                modifiers: 0,
+            },
+            ControlRequest::SendKey {
+                evdev_code: 30,
+                down: true,
+                modifiers: -1,
+            },
+        ] {
+            assert!(matches!(
+                request(&path, &bad_key),
+                ControlResponse::Error { message } if message.contains("evdev_code")
+                    || message.contains("modifiers")
+            ));
+        }
+        assert_eq!(
+            request(
+                &path,
+                &ControlRequest::SendKey {
+                    evdev_code: 30,
+                    down: true,
+                    modifiers: 1,
+                }
+            ),
+            ControlResponse::Ok {
+                mode: GraphicsMode::CpuRender,
+                pid: 4242,
+            }
+        );
+        assert_eq!(
+            request(
+                &path,
+                &ControlRequest::SendMouse {
+                    action: MouseAction::Move,
+                    x: 10.0,
+                    y: 20.0,
+                    dx: 1.5,
+                    dy: -2.5,
+                    button: 0,
+                    wheel: 0.0,
+                }
+            ),
+            ControlResponse::Ok {
+                mode: GraphicsMode::CpuRender,
+                pid: 4242,
+            }
+        );
+        let fake = FakeBackend::new();
+        let non_finite = dispatch(
+            fake.as_ref(),
+            ControlRequest::SendMouse {
+                action: MouseAction::Move,
+                x: f32::NAN,
+                y: 20.0,
+                dx: 0.0,
+                dy: 0.0,
+                button: 0,
+                wheel: 0.0,
+            },
+        )
+        .0;
+        assert!(
+            matches!(&non_finite, ControlResponse::Error { message } if message.contains("finite")),
+            "{non_finite:?}"
+        );
+        assert!(matches!(
+            request(
+                &path,
+                &ControlRequest::SendMouse {
+                    action: MouseAction::ButtonDown,
+                    x: 10.0,
+                    y: 20.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    button: 32,
+                    wheel: 0.0,
+                }
+            ),
+            ControlResponse::Error { message } if message.contains("button")
+        ));
+        assert!(matches!(
+            request(
+                &path,
+                &ControlRequest::SendMouse {
+                    action: MouseAction::ButtonDown,
+                    x: 10.0,
+                    y: 20.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    button: 0,
+                    wheel: 0.0,
+                }
+            ),
+            ControlResponse::Error { message } if message.contains("button")
+        ));
+        assert_eq!(
+            request(
+                &path,
+                &ControlRequest::SendText {
+                    text: "héllo".into(),
+                    submit: true,
+                }
+            ),
+            ControlResponse::Ok {
+                mode: GraphicsMode::CpuRender,
+                pid: 4242,
+            }
+        );
+        let text_err = request(
+            &path,
+            &ControlRequest::SendText {
+                text: "bad\0text".into(),
+                submit: false,
+            },
+        );
+        assert!(matches!(
+            &text_err,
+            ControlResponse::Error { message } if message.contains("NUL")
+        ));
+        if let ControlResponse::Error { message } = &text_err {
+            assert!(!message.contains("bad"), "{message}");
+        }
+        let too_long = request(
+            &path,
+            &ControlRequest::SendText {
+                text: "x".repeat(tonic_core::ipc::MAX_SEND_TEXT_BYTES + 1),
+                submit: false,
+            },
+        );
+        assert!(matches!(
+            &too_long,
+            ControlResponse::Error { message }
+                if message.contains("bytes") && !message.contains("xxxx")
         ));
         assert!(matches!(
             request(&path, &ControlRequest::Leave),
@@ -763,7 +1091,11 @@ mod tests {
         assert_eq!(
             backend.calls(),
             vec![
-                "launch:1818",
+                "launch:1818:",
+                "launch:1818:gameId,accessCode,linkCode",
+                "send_key:30:true:1",
+                "send_mouse:move:10:20:1.5:-2.5:0:0",
+                "send_text:5:true",
                 "leave",
                 "set_mode:minimal",
                 "set_mode:cpu-render",
@@ -908,9 +1240,29 @@ mod tests {
         assert!(!status.state.is_empty());
         // These hooks are process-global and only armed under real boot; the
         // control path must surface a clear error rather than crash.
-        assert!(backend.launch(1818, None).is_err());
-        let err = backend.launch(1818, Some(String::new())).unwrap_err();
+        assert!(backend.launch(1818, None, None, None).is_err());
+        let err = backend
+            .launch(1818, Some(String::new()), None, None)
+            .unwrap_err();
         assert!(err.contains("job_id"), "{err}");
+        let err = backend
+            .launch(1818, None, Some("bad\ncode".into()), None)
+            .unwrap_err();
+        assert!(err.contains("access_code"), "{err}");
+        assert!(!err.contains("bad"), "{err}");
+        // Input methods queue for the pump thread and never call JNI here.
+        let _queue_lock = crate::android::display::QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = crate::android::display::drain_ipc_input(0);
+        assert!(backend.send_key(30, true, 0).is_ok());
+        assert!(backend
+            .send_mouse(MouseAction::Move, 1.0, 2.0, 3.0, 4.0, 0, 0.0)
+            .is_ok());
+        assert!(backend.send_text("hi".into(), false).is_ok());
+        assert_eq!(crate::android::display::pending_input_len(), 3);
+        assert_eq!(crate::android::display::drain_ipc_input(0), 3);
+        assert_eq!(crate::android::display::pending_input_len(), 0);
         assert!(backend.leave().is_err());
         let err = backend.screenshot().unwrap_err();
         assert!(err.contains("cpu-render"), "{err}");
