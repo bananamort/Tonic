@@ -432,21 +432,44 @@ runtime_diagnosis() {
     echo "[live] runtime failure diagnosis: Roblox access denied or rate-limited (HTTP 403/429, captcha, or exitGameWithError); see sanitized runtime log" >&2
   fi
 }
-dump_kick_log() {
+LIFECYCLE_FINGERPRINT='Forcing finalize|RenderView destroyed|~UgcExperienceController|~SurfaceController|stepDataModelJob: No DM yet|Bind workspace now|getFlags: success|onFlagsFailed|startLuaApp_|startApp|StartGame|SurfaceController::'
+SENSITIVE_ENGINE_LINE='cookie|ROBLOSECURITY|token|userId|username|displayName'
+ENGINE_LOG_LINE_CAP=80
+
+dump_engine_log_matches() {
+  local pattern="$1"
+  local empty_message="$2"
   local found=0
-  local f
-  for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
-    [ -f "$f" ] || continue
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      redact_line "$line" >&2
-      found=1
-    done < <(grep -E "Disconnection Notification|Client:Disconnect|Error" "$f" 2>/dev/null || true)
-  done
+  local f line
+  while IFS= read -r line; do
+    [ "$found" -lt "$ENGINE_LOG_LINE_CAP" ] || break
+    [ -n "$line" ] || continue
+    redact_line "$line" >&2
+    found=$((found + 1))
+  done < <(
+    for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
+      [ -f "$f" ] || continue
+      grep -E "$pattern" "$f" 2>/dev/null || true
+    done | grep -viE "$SENSITIVE_ENGINE_LINE" || true
+  )
   if [ "$found" -eq 0 ]; then
-    echo "[live] engine logs contained no disconnect/error lines" >&2
+    echo "$empty_message" >&2
   fi
 }
+
+dump_lifecycle_log() {
+  echo "[live] engine lifecycle fingerprint (redacted, max ${ENGINE_LOG_LINE_CAP} lines):" >&2
+  dump_engine_log_matches "$LIFECYCLE_FINGERPRINT" \
+    "[live] engine logs contained no lifecycle fingerprint lines"
+}
+
+dump_kick_log() {
+  dump_engine_log_matches \
+    "Disconnection Notification|Client:Disconnect|Error|${LIFECYCLE_FINGERPRINT}" \
+    "[live] engine logs contained no disconnect/error lines"
+}
+
+dump_lifecycle_log
 echo "[live] exit_status=${STATUS}"
 if [ "$STATUS" -ne 0 ]; then
   runtime_diagnosis

@@ -571,6 +571,10 @@ pub fn current_swap_counts() -> (u64, u64, u64) {
     headless::current_swap_counts()
 }
 
+pub fn current_draw_counts() -> (u64, u64, u64) {
+    headless::current_draw_counts()
+}
+
 pub fn window_backend() -> i32 {
     headless::window_backend()
 }

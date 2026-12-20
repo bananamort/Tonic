@@ -166,6 +166,14 @@ struct BootstrapPlan {
 static BOOTSTRAP: OnceLock<BootstrapPlan> = OnceLock::new();
 static BOOTSTRAP_RAN: AtomicBool = AtomicBool::new(false);
 static SETTINGS_DELIVERED: AtomicBool = AtomicBool::new(false);
+static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn elapsed_ms() -> u128 {
+    PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+}
 
 fn wait_for_settings_delivery(bootstrap_installed: bool) {
     if !bootstrap_installed {
@@ -304,6 +312,7 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// Boot the headless engine and pump until `--run` expires. Exits via `_exit`
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
+    let _ = PROCESS_START.get_or_init(std::time::Instant::now);
     // Apply Mesa/allocator knobs before `perf::start` or any other thread can
     // spawn, and before Mesa is dlopened.
     let process_tuning = opt.graphics.apply_process_tuning();
@@ -1023,7 +1032,9 @@ fn spawn_late_post_with_logs(lib: Library, files: String) {
                 .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
                 .unwrap_or(true);
             if gate && game_activity::flags_failed() != 0 {
+                println!("  [post] +{}ms post gate start", elapsed_ms());
                 crate::post_gate::hold(&logs_dir);
+                println!("  [post] +{}ms post gate finish", elapsed_ms());
             }
             if post_native != 0 {
                 // SAFETY: `post_native` was resolved from libroblox.so and is
@@ -1031,9 +1042,15 @@ fn spawn_late_post_with_logs(lib: Library, files: String) {
                 match unsafe {
                     game_activity::post_client_settings_loaded(post_native as *mut c_void)
                 } {
-                    Ok(()) => println!("  [post] postClientSettingsLoadedInitialization3 ok"),
+                    Ok(()) => println!(
+                        "  [post] +{}ms postClientSettingsLoadedInitialization3 ok",
+                        elapsed_ms()
+                    ),
                     Err(e) => {
-                        println!("  [post] postClientSettingsLoadedInitialization3 failed: {e}")
+                        println!(
+                            "  [post] +{}ms postClientSettingsLoadedInitialization3 failed: {e}",
+                            elapsed_ms()
+                        )
                     }
                 }
             }
@@ -1041,8 +1058,8 @@ fn spawn_late_post_with_logs(lib: Library, files: String) {
                 // SAFETY: `retry_native` was resolved from libroblox.so and is
                 // a zero-argument static JNI native.
                 match unsafe { game_activity::call_bare(retry_native as *mut c_void) } {
-                    Ok(()) => println!("  [post] nativeRetryInit ok"),
-                    Err(e) => println!("  [post] nativeRetryInit failed: {e}"),
+                    Ok(()) => println!("  [post] +{}ms nativeRetryInit ok", elapsed_ms()),
+                    Err(e) => println!("  [post] +{}ms nativeRetryInit failed: {e}", elapsed_ms()),
                 }
             }
         });

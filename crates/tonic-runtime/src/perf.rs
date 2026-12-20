@@ -380,6 +380,15 @@ fn format_assets_line(stats: crate::android::asset::AssetStats) -> String {
     )
 }
 
+fn format_egl_line(draw_counts: (u64, u64, u64), swap_counts: (u64, u64, u64)) -> String {
+    let (draw_calls, draws_performed, draws_skipped) = draw_counts;
+    let (swap_requests, swaps_performed, swaps_skipped) = swap_counts;
+    format!(
+        "[perf] egl draws={draws_performed}/{draw_calls} skipped={draws_skipped} \
+         swaps={swaps_performed}/{swap_requests} skipped={swaps_skipped}"
+    )
+}
+
 fn format_threads_grouped(breakdown: &ThreadBreakdown) -> String {
     let mut line = String::from("[perf] threads-grouped");
     for group in breakdown.groups.iter().take(TOP_GROUPS) {
@@ -419,6 +428,10 @@ fn print_metrics(line: &str) {
 fn print_thread_details(status: ProcStatus, breakdown: &ThreadBreakdown) {
     print_metrics(&format_mem_line(status, read_fd_count()));
     print_metrics(&format_assets_line(crate::android::asset::stats()));
+    print_metrics(&format_egl_line(
+        crate::graphics::current_draw_counts(),
+        crate::graphics::current_swap_counts(),
+    ));
     for line in format_thread_lines(breakdown) {
         print_metrics(&line);
     }
@@ -789,6 +802,9 @@ Threads:\t42
             assets,
             "[perf] assets opened=3 materialized=2 cached=1.5MiB"
         );
+
+        let egl = format_egl_line((10, 4, 6), (12, 3, 9));
+        assert_eq!(egl, "[perf] egl draws=4/10 skipped=6 swaps=3/12 skipped=9");
     }
 
     #[test]
