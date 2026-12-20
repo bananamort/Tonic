@@ -189,7 +189,8 @@ impl LlvmpipeThreads {
 /// glibc malloc arena cap (`M_ARENA_MAX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MallocArenaMax {
-    /// Leave the allocator default / inherited environment alone.
+    /// Leave the allocator default / inherited environment alone when omitted;
+    /// when explicitly selected, reset `M_ARENA_MAX` to glibc's automatic policy.
     Auto,
     /// Cap arenas with `mallopt(M_ARENA_MAX, n)`.
     Count(u16),
@@ -241,6 +242,22 @@ pub struct ProcessTuning {
 
 fn env_override(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Keep an inherited environment value on a single bounded `[tuning]` field.
+fn sanitize_env_label(value: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 32;
+    value
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .map(|ch| {
+            if ch.is_whitespace() || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 impl ProcessTuning {
@@ -359,7 +376,8 @@ impl GraphicsConfig {
 
     /// Pure environment-precedence resolver used by tests:
     /// - Explicit CLI values always win. Explicit `Count(n)` applies `n`;
-    ///   explicit `Auto` clears `LP_NUM_THREADS`.
+    ///   explicit `Auto` clears `LP_NUM_THREADS` and resets `M_ARENA_MAX` to
+    ///   `0` (glibc's automatic arena policy).
     /// - Omitted CLI respects an existing environment override. In `minimal`,
     ///   when no override exists, defaults apply (`LP_NUM_THREADS=1`,
     ///   `M_ARENA_MAX=2`); in `cpu-render`, the default is `auto`.
@@ -386,14 +404,14 @@ impl GraphicsConfig {
             LlvmpipeEnvAction::Set(count) => count.to_string(),
             LlvmpipeEnvAction::Remove => "auto".to_string(),
             LlvmpipeEnvAction::Keep => lp_env
-                .map(str::to_string)
+                .map(sanitize_env_label)
                 .unwrap_or_else(|| self.llvmpipe_threads.label()),
         };
 
         let malloc_env = env_override(malloc_arena_max_env);
         let malloc_arena_max_count = if self.malloc_arena_max_explicit {
             match self.malloc_arena_max {
-                MallocArenaMax::Auto => None,
+                MallocArenaMax::Auto => Some(0),
                 MallocArenaMax::Count(count) => Some(count),
             }
         } else if malloc_env.is_some() {
@@ -408,7 +426,7 @@ impl GraphicsConfig {
             self.malloc_arena_max.label()
         } else {
             malloc_env
-                .map(str::to_string)
+                .map(sanitize_env_label)
                 .unwrap_or_else(|| self.malloc_arena_max.label())
         };
 
@@ -1001,7 +1019,7 @@ mod tests {
         assert_eq!(tuning.llvmpipe_threads, "auto");
         assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Remove);
         assert_eq!(tuning.malloc_arena_max, "auto");
-        assert_eq!(tuning.malloc_arena_max_count, None);
+        assert_eq!(tuning.malloc_arena_max_count, Some(0));
     }
 
     #[test]
@@ -1064,5 +1082,35 @@ mod tests {
         let line = minimal_config.tuning_line(&minimal, 0);
         assert!(line.contains("llvmpipe-threads=1"), "{line}");
         assert!(line.contains("malloc-arena-max=2"), "{line}");
+    }
+
+    #[test]
+    fn inherited_env_labels_are_sanitized_for_the_tuning_line() {
+        let config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let tuning = config
+            .resolve_process_tuning(Some(" 4 \n\tbad value\r\x1b "), Some(" 9 \nother\tvalue "));
+        assert!(tuning.llvmpipe_threads.starts_with("4"));
+        assert!(tuning.malloc_arena_max.starts_with("9"));
+        for label in [&tuning.llvmpipe_threads, &tuning.malloc_arena_max] {
+            assert!(
+                label
+                    .chars()
+                    .all(|ch| !ch.is_whitespace() && !ch.is_control()),
+                "{label:?}"
+            );
+            assert!(label.chars().count() <= 32, "{label:?}");
+        }
+
+        let line = config.tuning_line(&tuning, 30);
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert!(!line.chars().any(|ch| ch.is_control()));
+        assert!(line.contains("llvmpipe-threads=4"), "{line}");
+        assert!(line.contains("malloc-arena-max=9"), "{line}");
+
+        let long = "x".repeat(64);
+        let tuning = config.resolve_process_tuning(Some(&long), Some(&long));
+        assert_eq!(tuning.llvmpipe_threads.chars().count(), 32);
+        assert_eq!(tuning.malloc_arena_max.chars().count(), 32);
     }
 }

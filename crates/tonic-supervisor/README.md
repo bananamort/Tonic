@@ -110,6 +110,8 @@ either graphics mode:
 - `--malloc-arena-max <1..=64|auto>` caps glibc malloc arenas with
   `mallopt(M_ARENA_MAX, n)` before threads start. Default: `2` in `minimal`
   (unless `MALLOC_ARENA_MAX` is already set) and `auto` in `cpu-render`.
+  An explicit `auto` calls `mallopt(M_ARENA_MAX, 0)` to restore glibc's
+  automatic arena policy even when `MALLOC_ARENA_MAX` was inherited.
 
 The resolved values are reported as `llvmpipe-threads=...` and
 `malloc-arena-max=...` on the worker's `[tuning]` startup line.

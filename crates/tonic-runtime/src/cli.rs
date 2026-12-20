@@ -42,7 +42,8 @@ engine options:
                                minimal unless LP_NUM_THREADS is set; auto in cpu-render;
                                explicit auto clears LP_NUM_THREADS)
   --malloc-arena-max <N|auto>  glibc malloc arena cap, 1..=64 (default: 2 in minimal
-                               unless MALLOC_ARENA_MAX is set; auto in cpu-render)
+                               unless MALLOC_ARENA_MAX is set; auto in cpu-render;
+                               explicit auto resets glibc to its automatic arena policy)
   --metrics-interval <secs>    periodic [perf] log interval; 0 = exit summary only (default: 0)
   --perf-threads               opt-in per-thread CPU, memory, and asset [perf] breakdown
                                at exit and on metric intervals (default: off)
