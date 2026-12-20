@@ -36,8 +36,9 @@ engine options:
   --render-scale <S>           downscale render target from viewport, 0.05..=1.0
   --skip-swaps                 skip eglSwapBuffers (default in minimal)
   --no-skip-swaps              perform eglSwapBuffers (default in cpu-render)
-  --skip-draws <mode>          off | all | every-n (default: off)
-  --draw-skip <N>              keep one draw call in every N; 1 = off (default: 1)
+  --skip-draws <mode>          off | all | every-n (default: off in minimal and cpu-render)
+  --draw-skip <N>              keep one draw call in every N; 1 = off (overrides the
+                               default; default: 1 = off)
   --llvmpipe-threads <N|auto>  Mesa llvmpipe LP_NUM_THREADS, 1..=64 (default: 1 in
                                minimal unless LP_NUM_THREADS is set; auto in cpu-render;
                                explicit auto clears LP_NUM_THREADS)
@@ -179,7 +180,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut render_size = None;
     let mut render_scale = None;
     let mut skip_swaps = None;
-    let mut draw_skip = DrawSkip::Off;
+    let mut draw_skip: Option<DrawSkip> = None;
     let mut skip_draws_flag = false;
     let mut draw_skip_flag = false;
     let mut llvmpipe_threads: Option<LlvmpipeThreads> = None;
@@ -294,9 +295,9 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                     return Err("--skip-draws and --draw-skip cannot be combined".into());
                 }
                 let raw = value(iter, "--skip-draws")?;
-                draw_skip = DrawSkip::parse_skip_draws(&raw).ok_or_else(|| {
+                draw_skip = Some(DrawSkip::parse_skip_draws(&raw).ok_or_else(|| {
                     format!("--skip-draws {raw:?} must be off, all, or every-<N> (N=1 is off)")
-                })?;
+                })?);
                 skip_draws_flag = true;
             }
             "--draw-skip" => {
@@ -304,11 +305,11 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                     return Err("--skip-draws and --draw-skip cannot be combined".into());
                 }
                 let raw = value(iter, "--draw-skip")?;
-                draw_skip = DrawSkip::parse_draw_skip(&raw).ok_or_else(|| {
+                draw_skip = Some(DrawSkip::parse_draw_skip(&raw).ok_or_else(|| {
                     format!(
                         "--draw-skip {raw:?} must be 1 (off) or N >= 2 to keep one draw call in every N"
                     )
-                })?;
+                })?);
                 draw_skip_flag = true;
             }
             "--llvmpipe-threads" => {
@@ -507,6 +508,7 @@ mod tests {
         );
         assert!(opt.graphics.skip_swaps);
         assert_eq!(opt.graphics.draw_skip, DrawSkip::EveryN(3));
+        assert!(opt.graphics.draw_skip_explicit);
         assert_eq!(opt.graphics.llvmpipe_threads, LlvmpipeThreads::Count(4));
         assert!(opt.graphics.llvmpipe_threads_explicit);
         assert_eq!(opt.graphics.malloc_arena_max, MallocArenaMax::Auto);
@@ -539,6 +541,7 @@ mod tests {
         );
         assert!(opt.graphics.skip_swaps);
         assert_eq!(opt.graphics.draw_skip, DrawSkip::Off);
+        assert!(!opt.graphics.draw_skip_explicit);
         assert_eq!(opt.graphics.llvmpipe_threads, LlvmpipeThreads::Count(1));
         assert_eq!(opt.graphics.malloc_arena_max, MallocArenaMax::Count(2));
         assert!(!opt.graphics.llvmpipe_threads_explicit);
@@ -566,6 +569,8 @@ mod tests {
             (1280, 720)
         );
         assert!(!render.graphics.skip_swaps);
+        assert_eq!(render.graphics.draw_skip, DrawSkip::Off);
+        assert!(!render.graphics.draw_skip_explicit);
         assert_eq!(render.graphics.llvmpipe_threads, LlvmpipeThreads::Auto);
         assert_eq!(render.graphics.malloc_arena_max, MallocArenaMax::Auto);
         assert!(!render.graphics.llvmpipe_threads_explicit);
@@ -647,6 +652,7 @@ mod tests {
         );
         assert!(!scaled.graphics.skip_swaps);
         assert_eq!(scaled.graphics.draw_skip, DrawSkip::EveryN(4));
+        assert!(scaled.graphics.draw_skip_explicit);
 
         let Command::Engine(explicit) = parse_args(&args(&[
             "--lib-dir",
@@ -667,6 +673,7 @@ mod tests {
             (320, 180)
         );
         assert_eq!(explicit.graphics.draw_skip, DrawSkip::All);
+        assert!(explicit.graphics.draw_skip_explicit);
 
         let Command::Engine(off) =
             parse_args(&args(&["--lib-dir", "lib", "--draw-skip", "1"])).unwrap()
@@ -674,6 +681,7 @@ mod tests {
             panic!("expected engine");
         };
         assert_eq!(off.graphics.draw_skip, DrawSkip::Off);
+        assert!(off.graphics.draw_skip_explicit);
 
         let Command::Engine(max) =
             parse_args(&args(&["--lib-dir", "lib", "--draw-skip", "2147483647"])).unwrap()
@@ -681,6 +689,7 @@ mod tests {
             panic!("expected engine");
         };
         assert_eq!(max.graphics.draw_skip, DrawSkip::EveryN(i32::MAX as u32));
+        assert!(max.graphics.draw_skip_explicit);
     }
 
     #[test]

@@ -73,6 +73,11 @@ on:
         description: "Optional --skip-draws value (off, all, or every-<N>)"
         required: false
         default: ""
+      supervisor_multi:
+        description: "Opt-in 2-instance live supervisor + soak harness (alpha signed in, beta guest)"
+        required: false
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'crates/**'
@@ -113,6 +118,7 @@ jobs:
       LLVMPIPE_THREADS_INPUT: ${{ github.event.inputs.llvmpipe_threads }}
       MALLOC_ARENA_MAX_INPUT: ${{ github.event.inputs.malloc_arena_max }}
       SKIP_DRAWS_INPUT: ${{ github.event.inputs.skip_draws }}
+      SUPERVISOR_MULTI: ${{ github.event.inputs.supervisor_multi || 'false' }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
     steps:
       - name: Checkout repository and submodules
@@ -201,6 +207,7 @@ jobs:
             -e LLVMPIPE_THREADS_INPUT \
             -e MALLOC_ARENA_MAX_INPUT \
             -e SKIP_DRAWS_INPUT \
+            -e SUPERVISOR_MULTI \
             -e LIVE_JOIN_ARCH \
             -e ALL_PROXY="${TONIC_PROXY:-}" \
             -e HTTP_PROXY="${TONIC_PROXY:-}" \
@@ -522,6 +529,14 @@ jobs:
                 exit 1
               fi
               echo "[live] APK verified; lib_dir ready"
+
+              SUPERVISOR_MULTI_LC=$(printf "%s" "${SUPERVISOR_MULTI:-false}" | tr "A-Z" "a-z")
+              if [ "$SUPERVISOR_MULTI_LC" = "true" ]; then
+                SUPERVISOR_STATUS=0
+                APK_PATH="$APK_PATH" LIB_DIR="$LIB_DIR" JOIN_URL="$JOIN_URL" \
+                  bash .github/scripts/live-join-supervisor.sh || SUPERVISOR_STATUS=$?
+                exit "$SUPERVISOR_STATUS"
+              fi
 
               export TONIC_PROFILE_ROOT=/tmp/tonic-profiles
               rm -rf "$TONIC_PROFILE_ROOT"

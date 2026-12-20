@@ -23,6 +23,7 @@ use crate::redact::Redactor;
 use crate::restart::{decide, Decision, ExitKind, StopReason};
 use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -830,8 +831,21 @@ impl Supervisor {
             .netns_override
             .clone()
             .or_else(|| config.netns.clone());
+        let instances: Vec<InstanceConfig> = self
+            .instances
+            .iter()
+            .map(|inst| inst.config.clone())
+            .collect();
+        let cookie_vars = manifest_cookie_env_vars(&worker, &instances);
 
-        let mut command = build_worker_command(&worker, &config, &paths, &root, netns.as_deref());
+        let mut command = build_worker_command(
+            &worker,
+            &config,
+            &paths,
+            &root,
+            netns.as_deref(),
+            &cookie_vars,
+        );
         match command.spawn() {
             Ok(mut child) => {
                 let pid = child.id();
@@ -1332,12 +1346,53 @@ fn spawn_log_reader<R: Read + Send + 'static>(
         .map_err(|e| format!("could not start {tag} log reader: {e}"))
 }
 
+fn collect_cookie_env_from_args(args: &[String], out: &mut BTreeSet<String>) {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--cookie-env" {
+            if let Some(var) = iter.next() {
+                if !var.is_empty() && !var.contains('=') {
+                    out.insert(var.clone());
+                }
+            }
+        } else if let Some(var) = arg.strip_prefix("--cookie-env=") {
+            if !var.is_empty() && !var.contains('=') {
+                out.insert(var.to_string());
+            }
+        }
+    }
+}
+
+fn instance_cookie_env_vars(worker: &WorkerSpec, instance: &InstanceConfig) -> BTreeSet<String> {
+    let mut vars = BTreeSet::new();
+    collect_cookie_env_from_args(&worker.args, &mut vars);
+    collect_cookie_env_from_args(&instance.args, &mut vars);
+    if let Some(var) = instance.cookie_env.as_deref().filter(|var| !var.is_empty()) {
+        vars.insert(var.to_string());
+    }
+    vars
+}
+
+fn manifest_cookie_env_vars(worker: &WorkerSpec, instances: &[InstanceConfig]) -> Vec<String> {
+    let mut vars = BTreeSet::new();
+    collect_cookie_env_from_args(&worker.args, &mut vars);
+    for instance in instances {
+        collect_cookie_env_from_args(&instance.args, &mut vars);
+        if let Some(var) = instance.cookie_env.as_deref().filter(|var| !var.is_empty()) {
+            vars.insert(var.to_string());
+        }
+    }
+    vars.insert("ROBLOX_COOKIE".into());
+    vars.into_iter().collect()
+}
+
 fn build_worker_command(
     worker: &WorkerSpec,
     instance: &InstanceConfig,
     paths: &InstancePaths,
     root: &Path,
     netns: Option<&str>,
+    manifest_cookie_vars: &[String],
 ) -> Command {
     // **INFERRED:** offline tests verify the argv prefix shape
     // (`ip netns exec <name> <program> ...`); creating/using a real network
@@ -1368,6 +1423,12 @@ fn build_worker_command(
     if let Some(proxy) = &instance.proxy {
         for key in PROXY_ENV_VARS {
             command.env(key, proxy);
+        }
+    }
+    let allowed_cookie_vars = instance_cookie_env_vars(worker, instance);
+    for var in manifest_cookie_vars {
+        if !allowed_cookie_vars.contains(var) {
+            command.env_remove(var);
         }
     }
     command.env_remove("TONIC_PROFILE_LOCK_FD");
@@ -1492,6 +1553,7 @@ mod tests {
             &paths,
             &root,
             None,
+            &[],
         );
         assert_eq!(command.get_program(), "tonic-runtime");
         let args: Vec<String> = command
@@ -1528,8 +1590,14 @@ mod tests {
         let root = PathBuf::from("/tmp/tonic-root");
         let paths = InstancePaths::resolve(&root, "beta").unwrap();
         let cfg = instance("beta", None);
-        let command =
-            build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, Some("tonic-b"));
+        let command = build_worker_command(
+            &WorkerSpec::default(),
+            &cfg,
+            &paths,
+            &root,
+            Some("tonic-b"),
+            &[],
+        );
         assert_eq!(command.get_program(), "ip");
         let args: Vec<String> = command
             .get_args()
@@ -1551,7 +1619,15 @@ mod tests {
         let paths = InstancePaths::resolve(&root, "alpha").unwrap();
         let mut cfg = instance("alpha", None);
         cfg.cookie_env = Some("ROBLOX_COOKIE".into());
-        let command = build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, None);
+        let cookie_vars = vec!["ROBLOX_COOKIE".to_string(), "ACCT_COOKIE".to_string()];
+        let command = build_worker_command(
+            &WorkerSpec::default(),
+            &cfg,
+            &paths,
+            &root,
+            None,
+            &cookie_vars,
+        );
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1559,14 +1635,97 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "--cookie-env" && w[1] == "ROBLOX_COOKIE"));
+        assert_eq!(
+            command_view(&command, "ROBLOX_COOKIE"),
+            None,
+            "configured cookie env must remain inherited"
+        );
+        assert_eq!(
+            command_view(&command, "ACCT_COOKIE"),
+            Some(None),
+            "sibling cookie env must be removed"
+        );
 
         let plain = instance("alpha", None);
-        let command = build_worker_command(&WorkerSpec::default(), &plain, &paths, &root, None);
+        let command = build_worker_command(
+            &WorkerSpec::default(),
+            &plain,
+            &paths,
+            &root,
+            None,
+            &cookie_vars,
+        );
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|arg| arg == "--cookie-env"));
+        for var in ["ROBLOX_COOKIE", "ACCT_COOKIE"] {
+            assert_eq!(
+                command_view(&command, var),
+                Some(None),
+                "{var} must be removed from unauthenticated instances"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_cookie_env_collects_args_and_config_and_keeps_worker_args_shared() {
+        let worker = WorkerSpec {
+            program: "tonic-runtime".into(),
+            args: vec![
+                "--lib-dir".into(),
+                "/lib".into(),
+                "--cookie-env=COMMON_COOKIE".into(),
+            ],
+        };
+        let mut alpha = instance("alpha", None);
+        alpha.cookie_env = Some("ROBLOX_COOKIE".into());
+        alpha
+            .args
+            .extend(["--cookie-env".to_string(), "ALPHA_COOKIE".to_string()]);
+        let beta = instance("beta", None);
+        let vars = manifest_cookie_env_vars(&worker, &[alpha.clone(), beta.clone()]);
+        assert_eq!(vars, vec!["ALPHA_COOKIE", "COMMON_COOKIE", "ROBLOX_COOKIE"]);
+
+        // A worker-level --cookie-env is shared intentionally by every child.
+        let paths = InstancePaths::resolve(Path::new("/tmp/tonic-root"), "beta").unwrap();
+        let command = build_worker_command(
+            &worker,
+            &beta,
+            &paths,
+            Path::new("/tmp/tonic-root"),
+            None,
+            &vars,
+        );
+        assert_eq!(
+            command_view(&command, "COMMON_COOKIE"),
+            None,
+            "worker.args cookie env stays inherited"
+        );
+        assert_eq!(command_view(&command, "ROBLOX_COOKIE"), Some(None));
+        assert_eq!(command_view(&command, "ALPHA_COOKIE"), Some(None));
+
+        let alpha_paths = InstancePaths::resolve(Path::new("/tmp/tonic-root"), "alpha").unwrap();
+        let command = build_worker_command(
+            &worker,
+            &alpha,
+            &alpha_paths,
+            Path::new("/tmp/tonic-root"),
+            None,
+            &vars,
+        );
+        assert_eq!(
+            command_view(&command, "ROBLOX_COOKIE"),
+            None,
+            "alpha keeps its cookie_env"
+        );
+        assert_eq!(
+            command_view(&command, "ALPHA_COOKIE"),
+            None,
+            "alpha args --cookie-env stays inherited"
+        );
+        assert_eq!(command_view(&command, "COMMON_COOKIE"), None);
     }
 
     #[test]
@@ -1575,7 +1734,7 @@ mod tests {
         let paths = InstancePaths::resolve(&root, "alpha").unwrap();
         let mut cfg = instance("alpha", None);
         cfg.device_profile = Some("galaxy-tab-s9".into());
-        let command = build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, None);
+        let command = build_worker_command(&WorkerSpec::default(), &cfg, &paths, &root, None, &[]);
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1587,7 +1746,8 @@ mod tests {
 
         let plain = instance("alpha", None);
         assert_eq!(effective_device_profile(&plain, &paths.dir), "pixel-8");
-        let command = build_worker_command(&WorkerSpec::default(), &plain, &paths, &root, None);
+        let command =
+            build_worker_command(&WorkerSpec::default(), &plain, &paths, &root, None, &[]);
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

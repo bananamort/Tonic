@@ -82,8 +82,7 @@ fn validate_dimensions(what: &str, dimensions: (i32, i32)) -> Result<(), String>
 /// How draw calls (`glDrawArrays` / `glDrawElements`) are skipped.
 ///
 /// `EveryN(n)` performs the first draw call of every group of `n` and skips
-/// the rest, so the first render step always draws even when opting in. The
-/// default is `Off` so the post-gate render step is never starved.
+/// the rest, so the first render step always draws even when opting in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DrawSkip {
     #[default]
@@ -125,6 +124,13 @@ impl DrawSkip {
             1 => Some(Self::Off),
             n if n <= Self::MAX_DRAW_SKIP => Some(Self::EveryN(n)),
             _ => None,
+        }
+    }
+
+    pub fn default_for(mode: GraphicsMode) -> Self {
+        match mode {
+            GraphicsMode::Minimal => Self::Off,
+            GraphicsMode::CpuRender => Self::Off,
         }
     }
 
@@ -295,6 +301,7 @@ pub struct GraphicsConfig {
     pub draw_skip: DrawSkip,
     pub llvmpipe_threads: LlvmpipeThreads,
     pub malloc_arena_max: MallocArenaMax,
+    pub draw_skip_explicit: bool,
     pub llvmpipe_threads_explicit: bool,
     pub malloc_arena_max_explicit: bool,
 }
@@ -316,9 +323,10 @@ impl GraphicsConfig {
             target_width,
             target_height,
             skip_swaps: mode == GraphicsMode::Minimal,
-            draw_skip: DrawSkip::Off,
+            draw_skip: DrawSkip::default_for(mode),
             llvmpipe_threads: LlvmpipeThreads::default_for(mode),
             malloc_arena_max: MallocArenaMax::default_for(mode),
+            draw_skip_explicit: false,
             llvmpipe_threads_explicit: false,
             malloc_arena_max_explicit: false,
         }
@@ -333,7 +341,7 @@ impl GraphicsConfig {
         render_size: Option<(i32, i32)>,
         render_scale: Option<f64>,
         skip_swaps: Option<bool>,
-        draw_skip: DrawSkip,
+        draw_skip: Option<DrawSkip>,
         llvmpipe_threads: Option<LlvmpipeThreads>,
         malloc_arena_max: Option<MallocArenaMax>,
     ) -> Result<Self, String> {
@@ -353,10 +361,11 @@ impl GraphicsConfig {
             target_width,
             target_height,
             skip_swaps: skip_swaps.unwrap_or(mode == GraphicsMode::Minimal),
-            draw_skip,
+            draw_skip: draw_skip.unwrap_or_else(|| DrawSkip::default_for(mode)),
             llvmpipe_threads: llvmpipe_threads
                 .unwrap_or_else(|| LlvmpipeThreads::default_for(mode)),
             malloc_arena_max: malloc_arena_max.unwrap_or_else(|| MallocArenaMax::default_for(mode)),
+            draw_skip_explicit: draw_skip.is_some(),
             llvmpipe_threads_explicit: llvmpipe_threads.is_some(),
             malloc_arena_max_explicit: malloc_arena_max.is_some(),
         })
@@ -783,6 +792,7 @@ mod tests {
         assert!(minimal.skip_swaps);
         assert_eq!(minimal.fps, 5);
         assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert!(!minimal.draw_skip_explicit);
         assert_eq!(minimal.llvmpipe_threads, LlvmpipeThreads::Count(1));
         assert_eq!(minimal.malloc_arena_max, MallocArenaMax::Count(2));
         assert!(!minimal.llvmpipe_threads_explicit);
@@ -792,6 +802,8 @@ mod tests {
         assert_eq!((render.viewport_width, render.viewport_height), (1280, 720));
         assert_eq!((render.target_width, render.target_height), (1280, 720));
         assert!(!render.skip_swaps);
+        assert_eq!(render.draw_skip, DrawSkip::Off);
+        assert!(!render.draw_skip_explicit);
         assert_eq!(render.llvmpipe_threads, LlvmpipeThreads::Auto);
         assert_eq!(render.malloc_arena_max, MallocArenaMax::Auto);
         assert!(!render.llvmpipe_threads_explicit);
@@ -873,7 +885,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             None,
             None,
         )
@@ -887,7 +899,7 @@ mod tests {
             None,
             Some(0.5),
             Some(true),
-            DrawSkip::EveryN(3),
+            Some(DrawSkip::EveryN(3)),
             Some(LlvmpipeThreads::Count(4)),
             Some(MallocArenaMax::Count(6)),
         )
@@ -898,6 +910,7 @@ mod tests {
         assert!(custom.skip_swaps);
         assert_eq!(custom.fps, 12);
         assert_eq!(custom.draw_skip, DrawSkip::EveryN(3));
+        assert!(custom.draw_skip_explicit);
         assert_eq!(custom.llvmpipe_threads, LlvmpipeThreads::Count(4));
         assert_eq!(custom.malloc_arena_max, MallocArenaMax::Count(6));
         assert!(custom.llvmpipe_threads_explicit);
@@ -910,7 +923,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Auto),
             Some(MallocArenaMax::Auto),
         )
@@ -928,7 +941,7 @@ mod tests {
                 None,
                 None,
                 None,
-                DrawSkip::Off,
+                None,
                 None,
                 None,
             )
@@ -941,11 +954,56 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             None,
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn draw_skip_defaults_are_mode_aware_and_explicit_overrides_stick() {
+        assert_eq!(DrawSkip::default_for(GraphicsMode::Minimal), DrawSkip::Off);
+        assert_eq!(
+            DrawSkip::default_for(GraphicsMode::CpuRender),
+            DrawSkip::Off
+        );
+        let minimal = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert!(!minimal.draw_skip_explicit);
+        let render = GraphicsConfig::for_mode(GraphicsMode::CpuRender);
+        assert_eq!(render.draw_skip, DrawSkip::Off);
+        assert!(!render.draw_skip_explicit);
+
+        let minimal_override = GraphicsConfig::resolve(
+            GraphicsMode::Minimal,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            Some(DrawSkip::EveryN(4)),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(minimal_override.draw_skip, DrawSkip::EveryN(4));
+        assert!(minimal_override.draw_skip_explicit);
+
+        let render_override = GraphicsConfig::resolve(
+            GraphicsMode::CpuRender,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            Some(DrawSkip::All),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(render_override.draw_skip, DrawSkip::All);
+        assert!(render_override.draw_skip_explicit);
     }
 
     #[test]
@@ -974,7 +1032,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Count(4)),
             Some(MallocArenaMax::Count(6)),
         )
@@ -992,7 +1050,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Count(5)),
             Some(MallocArenaMax::Count(3)),
         )
@@ -1010,7 +1068,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Auto),
             Some(MallocArenaMax::Auto),
         )
@@ -1055,7 +1113,7 @@ mod tests {
             Some((160, 90)),
             None,
             Some(false),
-            DrawSkip::EveryN(2),
+            Some(DrawSkip::EveryN(2)),
             Some(LlvmpipeThreads::Count(3)),
             Some(MallocArenaMax::Count(4)),
         )
