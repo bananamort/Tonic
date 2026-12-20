@@ -1230,6 +1230,8 @@ mod tests {
             None,
             None,
             crate::graphics::DrawSkip::Off,
+            None,
+            None,
         )
         .unwrap();
         let backend = RuntimeBackend::new(&config);

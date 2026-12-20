@@ -5,9 +5,8 @@
 //! invocation is engine boot with the flags below.
 
 use crate::deeplink::JoinUrl;
-use crate::graphics::{self, DrawSkip, GraphicsConfig};
+use crate::graphics::{self, DrawSkip, GraphicsConfig, LlvmpipeThreads, MallocArenaMax};
 use crate::sha256::Sha256Hash;
-use tonic_core::fflags::FlagsPreset;
 use tonic_core::ipc::GraphicsMode;
 
 pub const USAGE: &str = "\
@@ -31,7 +30,7 @@ engine options:
       llvmpipe in an X11/Wayland window when DISPLAY or WAYLAND_DISPLAY is
       available, otherwise offscreen with screenshot readback. LIBGL_ALWAYS_SOFTWARE=1
       is forced in every mode; no GPU is used.
-  --fps <N>                    target FPS for scheduler + native pacing, 1..=240 (default: 5)
+  --fps <N>                    target FPS for native pacing, 1..=240 (default: 5)
   --viewport <WxH>             virtual viewport reported to the engine (default: 1280x720)
   --render-size <WxH>          explicit render target (default: 64x64 minimal, viewport cpu-render)
   --render-scale <S>           downscale render target from viewport, 0.05..=1.0
@@ -39,7 +38,11 @@ engine options:
   --no-skip-swaps              perform eglSwapBuffers (default in cpu-render)
   --skip-draws <mode>          off | all | every-n (default: off)
   --draw-skip <N>              keep one draw call in every N; 1 = off (default: 1)
-  --flags-preset <preset>      low-detail | none (default: low-detail; none keeps the --fps cap)
+  --llvmpipe-threads <N|auto>  Mesa llvmpipe LP_NUM_THREADS, 1..=64 (default: 1 in
+                               minimal unless LP_NUM_THREADS is set; auto in cpu-render;
+                               explicit auto clears LP_NUM_THREADS)
+  --malloc-arena-max <N|auto>  glibc malloc arena cap, 1..=64 (default: 2 in minimal
+                               unless MALLOC_ARENA_MAX is set; auto in cpu-render)
   --metrics-interval <secs>    periodic [perf] log interval; 0 = exit summary only (default: 0)
   --perf-threads               opt-in per-thread CPU, memory, and asset [perf] breakdown
                                at exit and on metric intervals (default: off)
@@ -77,7 +80,6 @@ pub struct EngineOptions {
     pub join_url: Option<JoinUrl>,
     pub cookie_env: Option<String>,
     pub graphics: GraphicsConfig,
-    pub flags_preset: FlagsPreset,
     pub metrics_interval: u64,
     pub perf_threads: bool,
     pub run_seconds: u64,
@@ -179,7 +181,8 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut draw_skip = DrawSkip::Off;
     let mut skip_draws_flag = false;
     let mut draw_skip_flag = false;
-    let mut flags_preset = FlagsPreset::LowDetail;
+    let mut llvmpipe_threads: Option<LlvmpipeThreads> = None;
+    let mut malloc_arena_max: Option<MallocArenaMax> = None;
     let mut metrics_interval = 0u64;
     let mut perf_threads = false;
     let mut run_seconds = 15u64;
@@ -307,11 +310,19 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                 })?;
                 draw_skip_flag = true;
             }
-            "--flags-preset" => {
-                let raw = value(iter, "--flags-preset")?;
-                flags_preset = FlagsPreset::parse(&raw).ok_or_else(|| {
-                    format!("--flags-preset {raw:?} is not a preset; known: low-detail, none")
-                })?;
+            "--llvmpipe-threads" => {
+                let raw = value(iter, "--llvmpipe-threads")?;
+                llvmpipe_threads =
+                    Some(LlvmpipeThreads::parse(&raw).ok_or_else(|| {
+                        format!("--llvmpipe-threads {raw:?} must be 1..=64 or auto")
+                    })?);
+            }
+            "--malloc-arena-max" => {
+                let raw = value(iter, "--malloc-arena-max")?;
+                malloc_arena_max =
+                    Some(MallocArenaMax::parse(&raw).ok_or_else(|| {
+                        format!("--malloc-arena-max {raw:?} must be 1..=64 or auto")
+                    })?);
             }
             "--metrics-interval" => {
                 let raw = value(iter, "--metrics-interval")?;
@@ -341,6 +352,8 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         render_scale,
         skip_swaps,
         draw_skip,
+        llvmpipe_threads,
+        malloc_arena_max,
     )?;
     Ok(Command::Engine(EngineOptions {
         apk,
@@ -351,7 +364,6 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         join_url,
         cookie_env,
         graphics,
-        flags_preset,
         metrics_interval,
         perf_threads,
         run_seconds,
@@ -456,8 +468,10 @@ mod tests {
             "--skip-swaps",
             "--skip-draws",
             "every-3",
-            "--flags-preset",
-            "none",
+            "--llvmpipe-threads",
+            "4",
+            "--malloc-arena-max",
+            "auto",
             "--metrics-interval",
             "30",
             "--perf-threads",
@@ -492,7 +506,10 @@ mod tests {
         );
         assert!(opt.graphics.skip_swaps);
         assert_eq!(opt.graphics.draw_skip, DrawSkip::EveryN(3));
-        assert_eq!(opt.flags_preset, FlagsPreset::None);
+        assert_eq!(opt.graphics.llvmpipe_threads, LlvmpipeThreads::Count(4));
+        assert!(opt.graphics.llvmpipe_threads_explicit);
+        assert_eq!(opt.graphics.malloc_arena_max, MallocArenaMax::Auto);
+        assert!(opt.graphics.malloc_arena_max_explicit);
         assert_eq!(opt.metrics_interval, 30);
         assert!(opt.perf_threads);
         assert_eq!(opt.run_seconds, 45);
@@ -521,7 +538,10 @@ mod tests {
         );
         assert!(opt.graphics.skip_swaps);
         assert_eq!(opt.graphics.draw_skip, DrawSkip::Off);
-        assert_eq!(opt.flags_preset, FlagsPreset::LowDetail);
+        assert_eq!(opt.graphics.llvmpipe_threads, LlvmpipeThreads::Count(1));
+        assert_eq!(opt.graphics.malloc_arena_max, MallocArenaMax::Count(2));
+        assert!(!opt.graphics.llvmpipe_threads_explicit);
+        assert!(!opt.graphics.malloc_arena_max_explicit);
         assert_eq!(opt.metrics_interval, 0);
         assert!(!opt.perf_threads);
         assert_eq!(opt.run_seconds, 15);
@@ -545,6 +565,50 @@ mod tests {
             (1280, 720)
         );
         assert!(!render.graphics.skip_swaps);
+        assert_eq!(render.graphics.llvmpipe_threads, LlvmpipeThreads::Auto);
+        assert_eq!(render.graphics.malloc_arena_max, MallocArenaMax::Auto);
+        assert!(!render.graphics.llvmpipe_threads_explicit);
+        assert!(!render.graphics.malloc_arena_max_explicit);
+
+        let Command::Engine(explicit) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--graphics-mode",
+            "cpu-render",
+            "--llvmpipe-threads",
+            "8",
+            "--malloc-arena-max",
+            "3",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(
+            explicit.graphics.llvmpipe_threads,
+            LlvmpipeThreads::Count(8)
+        );
+        assert_eq!(explicit.graphics.malloc_arena_max, MallocArenaMax::Count(3));
+        assert!(explicit.graphics.llvmpipe_threads_explicit);
+        assert!(explicit.graphics.malloc_arena_max_explicit);
+
+        let Command::Engine(minimal_auto) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--llvmpipe-threads",
+            "auto",
+            "--malloc-arena-max",
+            "auto",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(
+            minimal_auto.graphics.llvmpipe_threads,
+            LlvmpipeThreads::Auto
+        );
+        assert_eq!(minimal_auto.graphics.malloc_arena_max, MallocArenaMax::Auto);
+        assert!(minimal_auto.graphics.llvmpipe_threads_explicit);
+        assert!(minimal_auto.graphics.malloc_arena_max_explicit);
 
         let Command::Engine(scaled) = parse_args(&args(&[
             "--lib-dir",
@@ -646,7 +710,13 @@ mod tests {
                 "--draw-skip",
                 "2",
             ],
-            vec!["--lib-dir", "lib", "--flags-preset", "ultra"],
+            vec!["--lib-dir", "lib", "--llvmpipe-threads", "0"],
+            vec!["--lib-dir", "lib", "--llvmpipe-threads", "65"],
+            vec!["--lib-dir", "lib", "--llvmpipe-threads", "many"],
+            vec!["--lib-dir", "lib", "--malloc-arena-max", "0"],
+            vec!["--lib-dir", "lib", "--malloc-arena-max", "65"],
+            vec!["--lib-dir", "lib", "--malloc-arena-max", "many"],
+            vec!["--lib-dir", "lib", "--flags-preset", "low-detail"],
             vec!["--lib-dir", "lib", "--metrics-interval", "soon"],
             vec!["--lib-dir", "lib", "--unknown"],
         ] {
@@ -706,6 +776,18 @@ mod tests {
         assert!(
             USAGE.contains("--perf-threads"),
             "usage missing --perf-threads"
+        );
+        assert!(
+            USAGE.contains("--llvmpipe-threads"),
+            "usage missing --llvmpipe-threads"
+        );
+        assert!(
+            USAGE.contains("--malloc-arena-max"),
+            "usage missing --malloc-arena-max"
+        );
+        assert!(
+            !USAGE.contains("--flags-preset"),
+            "usage must not advertise removed --flags-preset"
         );
         let err =
             parse_args(&args(&["--lib-dir", "lib", "--device-profile", "cordial"])).unwrap_err();

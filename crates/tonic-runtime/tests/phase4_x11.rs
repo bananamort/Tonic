@@ -219,6 +219,8 @@ fn x11_window_presents_resizes_forwards_input_and_closes_under_xvfb() {
         None,
         Some(false),
         DrawSkip::Off,
+        None,
+        None,
     )
     .unwrap();
     let _virtual_window = VirtualWindow::start(160, 90, window::FORMAT_RGBA_8888).unwrap();

@@ -62,6 +62,8 @@ fn screenshot_capture_and_setmode_live_toggle_work_on_offscreen_cpu_render() {
         None,
         Some(false),
         DrawSkip::Off,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!((config.target_width, config.target_height), (160, 90));
