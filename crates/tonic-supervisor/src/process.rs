@@ -427,6 +427,17 @@ impl Supervisor {
                     let _ = write_frame(&mut stream, &unknown_instance(&name));
                     return;
                 };
+                match self.instances[idx].pending_action.take() {
+                    Some(PendingAction::Restart(mut pending_stream)) => {
+                        let response = AdminResponse::Error {
+                            message: format!("restart of instance {name:?} cancelled by shutdown"),
+                        };
+                        let _ = write_frame(&mut pending_stream, &response);
+                    }
+                    other => {
+                        self.instances[idx].pending_action = other;
+                    }
+                }
                 let target = self.prepare_instance_stop(idx);
                 let message = format!("shutdown requested for {name}");
                 if let Some(target) = target {
@@ -1734,6 +1745,47 @@ mod tests {
         assert_eq!(sup.instances.len(), 1);
         assert!(sup.instances[0].child.is_none());
         assert!(!root.join("gamma").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_cancels_pending_restart() {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("tc-sup-shutdown-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let m = manifest(vec![instance("alpha", None)]);
+        let mut sup = Supervisor::new(&m, &root, SupervisorOptions::default()).unwrap();
+        let (mut pending_client, pending_server) = UnixStream::pair().unwrap();
+        sup.instances[0].pending_action = Some(PendingAction::Restart(pending_server));
+
+        let shutdown_response = admin_roundtrip(
+            &mut sup,
+            AdminRequest::Shutdown {
+                name: "alpha".into(),
+            },
+        );
+        assert!(
+            matches!(shutdown_response, AdminResponse::Ok { .. }),
+            "{shutdown_response:?}"
+        );
+        assert!(
+            sup.instances[0].pending_action.is_none(),
+            "pending restart should be cleared by shutdown"
+        );
+        let pending_response = read_frame::<_, AdminResponse>(&mut pending_client)
+            .unwrap()
+            .expect("cancelled restart reply");
+        assert_eq!(
+            pending_response,
+            AdminResponse::Error {
+                message: "restart of instance \"alpha\" cancelled by shutdown".into()
+            }
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

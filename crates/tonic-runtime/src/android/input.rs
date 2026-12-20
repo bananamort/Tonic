@@ -2795,9 +2795,11 @@ pub fn push_editor_text(handle: i64, which: i64, text: &str, caret: i32) {
                 eprintln!("[cordial] text_input failed: {e}");
             }
         }
-        deliver_surface_redraw(handle);
     }
     pass_text(which, text, caret);
+    if handle != 0 {
+        deliver_surface_redraw(handle);
+    }
 }
 
 fn apply_editor_edit(handle: i64, which: i64, edit: Edit<'_>) -> bool {
