@@ -41,6 +41,8 @@ engine options:
   --draw-skip <N>              keep one draw call in every N; 1 = off (default: 1)
   --flags-preset <preset>      low-detail | none (default: low-detail; none keeps the --fps cap)
   --metrics-interval <secs>    periodic [perf] log interval; 0 = exit summary only (default: 0)
+  --perf-threads               opt-in per-thread CPU, memory, and asset [perf] breakdown
+                               at exit and on metric intervals (default: off)
   --run <secs>                 seconds to pump ALooper after handover (default: 15)
   --host-libc                  resolve libc from the host (diagnostic only)
   --report-unimplemented       print stub and unimplemented-gap reports on exit
@@ -77,6 +79,7 @@ pub struct EngineOptions {
     pub graphics: GraphicsConfig,
     pub flags_preset: FlagsPreset,
     pub metrics_interval: u64,
+    pub perf_threads: bool,
     pub run_seconds: u64,
     pub host_libc: bool,
     pub report_unimplemented: bool,
@@ -178,6 +181,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
     let mut draw_skip_flag = false;
     let mut flags_preset = FlagsPreset::LowDetail;
     let mut metrics_interval = 0u64;
+    let mut perf_threads = false;
     let mut run_seconds = 15u64;
     let mut host_libc = false;
     let mut report_unimplemented = false;
@@ -315,6 +319,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
                     .parse()
                     .map_err(|_| "--metrics-interval wants whole seconds".to_string())?;
             }
+            "--perf-threads" => perf_threads = true,
             "--run" => {
                 let raw = value(iter, "--run")?;
                 run_seconds = raw
@@ -348,6 +353,7 @@ fn parse_engine(first: String, iter: &mut ArgIter<'_>) -> Result<Command, String
         graphics,
         flags_preset,
         metrics_interval,
+        perf_threads,
         run_seconds,
         host_libc,
         report_unimplemented,
@@ -454,6 +460,7 @@ mod tests {
             "none",
             "--metrics-interval",
             "30",
+            "--perf-threads",
             "--run",
             "45",
             "--host-libc",
@@ -487,6 +494,7 @@ mod tests {
         assert_eq!(opt.graphics.draw_skip, DrawSkip::EveryN(3));
         assert_eq!(opt.flags_preset, FlagsPreset::None);
         assert_eq!(opt.metrics_interval, 30);
+        assert!(opt.perf_threads);
         assert_eq!(opt.run_seconds, 45);
         assert!(opt.host_libc);
         assert!(opt.report_unimplemented);
@@ -515,6 +523,7 @@ mod tests {
         assert_eq!(opt.graphics.draw_skip, DrawSkip::Off);
         assert_eq!(opt.flags_preset, FlagsPreset::LowDetail);
         assert_eq!(opt.metrics_interval, 0);
+        assert!(!opt.perf_threads);
         assert_eq!(opt.run_seconds, 15);
         assert!(parse_args(&args(&[])).is_ok());
         assert!(parse_args(&args(&["--profile", "default"])).is_err());
@@ -694,6 +703,10 @@ mod tests {
         for id in tonic_core::device_profile::valid_ids() {
             assert!(USAGE.contains(id), "usage missing device profile {id}");
         }
+        assert!(
+            USAGE.contains("--perf-threads"),
+            "usage missing --perf-threads"
+        );
         let err =
             parse_args(&args(&["--lib-dir", "lib", "--device-profile", "cordial"])).unwrap_err();
         assert!(err.contains("pixel-8"), "{err}");

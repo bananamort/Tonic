@@ -4,9 +4,11 @@
 //! texture through it, so nothing appears on screen until it works.
 //!
 //! Roblox uses the whole-buffer half of the API (`AAsset_getBuffer` and
-//! `AAsset_getLength`) rather than streaming `AAsset_read`, which makes the
-//! implementation much simpler than the general case — an asset is just its
-//! decompressed bytes, held until closed.
+//! `AAsset_getLength`) rather than streaming `AAsset_read`. Opening an asset
+//! only resolves its existence and uncompressed length from the cache,
+//! overlay metadata, or the zip central directory; the bytes are decompressed
+//! lazily on the first `AAsset_getBuffer` or `AAsset_openFileDescriptor` call
+//! and cached for the process.
 //!
 //! Android serves assets from `assets/` inside the APK. That is a plain zip, and
 //! the paths Roblox passes are relative to it.
@@ -28,15 +30,77 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// One opened asset. The pointer handed back to Roblox is a `Box::into_raw` of
-/// this, which is what an `AAsset*` is as far as the engine is concerned.
+/// Process-wide asset counters reported by `--perf-threads` telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetStats {
+    /// Successful `AAssetManager_open` calls.
+    pub opens: u64,
+    /// Assets whose bytes were read into the cache on demand.
+    pub materialized: u64,
+    /// Decompressed bytes inserted into the process-wide cache.
+    pub cached_bytes: u64,
+}
+
+static STAT_OPENS: AtomicU64 = AtomicU64::new(0);
+static STAT_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+static STAT_CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn stats() -> AssetStats {
+    AssetStats {
+        opens: STAT_OPENS.load(Ordering::Relaxed),
+        materialized: STAT_MATERIALIZED.load(Ordering::Relaxed),
+        cached_bytes: STAT_CACHED_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// One opened asset. Decompression is deferred until the caller asks for the
+/// buffer or a file descriptor; `AAsset_getLength` answers from metadata alone.
 struct Asset {
-    /// Borrowed from the cache, not copied. Roblox opens the same assets
-    /// repeatedly; copying each time would double the memory for no benefit,
-    /// since the cached bytes already live for the process.
-    bytes: &'static [u8],
+    name: String,
+    manager: Arc<Manager>,
+    /// Uncompressed length probed at open time without inflating the entry.
+    probed_len: u64,
+    /// The decompressed bytes once materialized. A cache hit is initialized at
+    /// open time; everything else stays unset until `AAsset_getBuffer` or
+    /// `AAsset_openFileDescriptor` asks for it. `None` records a failed read so
+    /// a broken asset is not retried on every call.
+    bytes: OnceLock<Option<&'static [u8]>>,
+}
+
+impl Asset {
+    fn deferred(manager: Arc<Manager>, name: &str, probed_len: u64) -> Asset {
+        Asset {
+            name: name.to_string(),
+            manager,
+            probed_len,
+            bytes: OnceLock::new(),
+        }
+    }
+
+    fn loaded(manager: Arc<Manager>, name: &str, bytes: &'static [u8]) -> Asset {
+        let slot = OnceLock::new();
+        let _ = slot.set(Some(bytes));
+        Asset {
+            name: name.to_string(),
+            manager,
+            probed_len: bytes.len() as u64,
+            bytes: slot,
+        }
+    }
+
+    fn bytes(&self) -> Option<&'static [u8]> {
+        *self.bytes.get_or_init(|| self.manager.read(&self.name))
+    }
+
+    fn length(&self) -> u64 {
+        match self.bytes.get() {
+            Some(Some(bytes)) => bytes.len() as u64,
+            _ => self.probed_len,
+        }
+    }
 }
 
 /// A reader over the APK that can be cloned cheaply and used from any thread
@@ -146,6 +210,14 @@ struct Manager {
 }
 
 impl Manager {
+    fn new(apk: PathBuf) -> Manager {
+        Manager {
+            apk,
+            archive: OnceLock::new(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// A private archive handle sharing the one parsed central directory, or
     /// `None` if the APK could not be read.
     fn archive(&self) -> Option<zip::ZipArchive<ApkReader>> {
@@ -166,7 +238,7 @@ impl Manager {
     }
 }
 
-static MANAGER: OnceLock<Manager> = OnceLock::new();
+static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
 
 /// Point the asset manager at an APK. Must be called before Roblox asks for
 /// anything; `AAssetManager_open` fails cleanly until it is.
@@ -174,11 +246,7 @@ pub fn set_apk(path: &Path) -> Result<(), String> {
     // Fail now, with a path in the message, rather than at the first asset.
     File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     MANAGER
-        .set(Manager {
-            apk: path.to_path_buf(),
-            archive: OnceLock::new(),
-            cache: Mutex::new(HashMap::new()),
-        })
+        .set(Arc::new(Manager::new(path.to_path_buf())))
         .map_err(|_| "an APK is already set".to_string())
 }
 
@@ -251,7 +319,11 @@ impl Manager {
                 }
                 record(name, Served::Overlay(source));
                 let leaked: &'static [u8] = Vec::leak(bytes);
-                self.cache.lock().ok()?.insert(name.to_string(), leaked);
+                let previous = self.cache.lock().ok()?.insert(name.to_string(), leaked);
+                if previous.is_none() {
+                    STAT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
+                    STAT_CACHED_BYTES.fetch_add(leaked.len() as u64, Ordering::Relaxed);
+                }
                 return Some(leaked);
             }
         }
@@ -283,7 +355,11 @@ impl Manager {
         // AAsset handle is far cheaper than a dangling buffer, and the total is
         // bounded by what the APK contains.
         let leaked: &'static [u8] = Vec::leak(bytes);
-        self.cache.lock().ok()?.insert(name.to_string(), leaked);
+        let previous = self.cache.lock().ok()?.insert(name.to_string(), leaked);
+        if previous.is_none() {
+            STAT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
+            STAT_CACHED_BYTES.fetch_add(leaked.len() as u64, Ordering::Relaxed);
+        }
         Some(leaked)
     }
 }
@@ -1336,7 +1412,7 @@ extern "C" fn asset_manager_from_java(_env: *mut c_void, _obj: *mut c_void) -> *
     // Roblox checks it.
     MANAGER
         .get()
-        .map_or(std::ptr::null_mut(), |m| m as *const Manager as *mut c_void)
+        .map_or(std::ptr::null_mut(), |m| Arc::as_ptr(m) as *mut c_void)
 }
 
 extern "C" fn asset_manager_open(
@@ -1355,23 +1431,71 @@ extern "C" fn asset_manager_open(
     open_asset(manager, &name.to_string_lossy()).map_or(std::ptr::null_mut(), into_handle)
 }
 
+/// Resolve existence and the uncompressed length without inflating anything.
+/// Cache hits already have their bytes; overlays are `stat`ed; APK entries are
+/// read from the central directory via `by_index_raw`. Decompression happens
+/// only when a caller asks for the buffer or a file descriptor.
+///
 /// Not an error worth failing on: Android's asset manager returns null for a
-/// missing asset and callers probe for optional files. `read` already traced
-/// the miss (under `CORDIAL_TRACE_ASSETS=1`) with the name.
-fn open_asset(manager: &Manager, name: &str) -> Option<Asset> {
-    manager.read(name).map(|bytes| Asset { bytes })
+/// missing asset and callers probe for optional files. `Manager::read` traces
+/// misses under `CORDIAL_TRACE_ASSETS=1` with the name.
+fn open_asset(manager: &Arc<Manager>, name: &str) -> Option<Asset> {
+    if let Ok(cache) = manager.cache.lock() {
+        if let Some(&bytes) = cache.get(name) {
+            drop(cache);
+            if trace_assets_enabled() {
+                eprintln!("[asset] hit (cache): {name}");
+            }
+            STAT_OPENS.fetch_add(1, Ordering::Relaxed);
+            return Some(Asset::loaded(Arc::clone(manager), name, bytes));
+        }
+    }
+
+    if let Some((source, path)) = resolve_overlay(name) {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() {
+                if trace_assets_enabled() {
+                    eprintln!("[asset] open (overlay): {name} from {}", source.describe());
+                }
+                record(name, Served::Overlay(source));
+                STAT_OPENS.fetch_add(1, Ordering::Relaxed);
+                return Some(Asset::deferred(Arc::clone(manager), name, meta.len()));
+            }
+        }
+    }
+
+    if let Some(mut zip) = manager.archive() {
+        if let Some(idx) = zip.index_for_name(&format!("assets/{name}")) {
+            if let Ok(entry) = zip.by_index_raw(idx) {
+                let len = entry.size();
+                if trace_assets_enabled() {
+                    eprintln!("[asset] open (apk): {name}");
+                }
+                record(name, Served::Apk);
+                STAT_OPENS.fetch_add(1, Ordering::Relaxed);
+                return Some(Asset::deferred(Arc::clone(manager), name, len));
+            }
+        }
+    }
+
+    if trace_assets_enabled() {
+        eprintln!("[asset] miss: {name}");
+    }
+    record(name, Served::Missing);
+    None
 }
 
 extern "C" fn asset_get_buffer(asset: *mut c_void) -> *const c_void {
     // SAFETY: `asset` is null or came from asset_manager_open and has not been
     // closed.
     unsafe { handle_ref::<Asset>(asset) }
-        .map_or(std::ptr::null(), |a| a.bytes.as_ptr() as *const c_void)
+        .and_then(Asset::bytes)
+        .map_or(std::ptr::null(), |a| a.as_ptr() as *const c_void)
 }
 
 extern "C" fn asset_get_length(asset: *mut c_void) -> i64 {
     // SAFETY: as above.
-    unsafe { handle_ref::<Asset>(asset) }.map_or(0, |a| a.bytes.len() as i64)
+    unsafe { handle_ref::<Asset>(asset) }.map_or(0, |a| a.length() as i64)
 }
 
 extern "C" fn asset_close(asset: *mut c_void) {
@@ -1393,13 +1517,16 @@ extern "C" fn asset_open_file_descriptor(
     let Some(a) = (unsafe { handle_ref::<Asset>(asset) }) else {
         return -1;
     };
-    let Some(fd) = memfd_with(a.bytes) else {
+    let Some(bytes) = a.bytes() else {
+        return -1;
+    };
+    let Some(fd) = memfd_with(bytes) else {
         return -1;
     };
     // SAFETY: the caller's out-parameters, each valid or null.
     unsafe {
         store_out(out_start, 0);
-        store_out(out_length, a.bytes.len() as i64);
+        store_out(out_length, bytes.len() as i64);
     }
     fd.into_raw_fd()
 }
@@ -1617,11 +1744,15 @@ mod overlay_tests {
     /// compression features the crate is built with -- the thing under test is
     /// the extraction, not the codec.
     fn apk_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        apk_with_compression(entries, zip::CompressionMethod::Stored)
+    }
+
+    fn apk_with_compression(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
         use std::io::Write;
         let mut out = std::io::Cursor::new(Vec::new());
         let mut w = zip::ZipWriter::new(&mut out);
         let opts: zip::write::FileOptions<'_, ()> =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip::write::FileOptions::default().compression_method(method);
         for (name, bytes) in entries {
             w.start_file(*name, opts).unwrap();
             w.write_all(bytes).unwrap();
@@ -1663,9 +1794,10 @@ mod overlay_tests {
 
     // ------------------------------------------------- the C entry points
 
-    /// An `AAsset*` holding `bytes`, as `asset_manager_open` would hand out.
+    /// An `AAsset*` already holding `bytes`, as a cache hit would produce.
     fn handle_to(bytes: &'static [u8]) -> *mut c_void {
-        into_handle(Asset { bytes })
+        let manager = Arc::new(Manager::new(PathBuf::from("/nonexistent/test.apk")));
+        into_handle(Asset::loaded(manager, "test", bytes))
     }
 
     #[test]
@@ -2505,5 +2637,281 @@ mod overlay_tests {
         );
 
         unregister_plugin_root("retro-ui");
+    }
+
+    // --------------------------------------------------------- lazy asset API
+
+    fn manager_for_zip(tag: &str, zip: &[u8]) -> Arc<Manager> {
+        let dir = scratch(tag);
+        let path = fake_apk(&dir, "base.apk", zip);
+        Arc::new(Manager::new(path))
+    }
+
+    #[test]
+    fn lazy_open_answers_length_without_materializing_or_caching() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-open");
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let zip = apk_with_compression(
+            &[("assets/lazy.bin", payload.as_slice())],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-open-apk", &zip);
+        let before = stats();
+
+        let asset = open_asset(&manager, "lazy.bin").expect("deflated asset must open");
+        assert_eq!(asset.probed_len, payload.len() as u64);
+        let handle = into_handle(asset);
+        assert_eq!(asset_get_length(handle), payload.len() as i64);
+        asset_close(handle);
+
+        assert!(
+            manager.cache.lock().unwrap().is_empty(),
+            "open/getLength must not decompress into the cache"
+        );
+        assert_eq!(
+            requested().get("lazy.bin"),
+            Some(&Served::Apk),
+            "open records the APK source before materialization"
+        );
+        let after = stats();
+        assert_eq!(after.opens, before.opens + 1);
+        assert_eq!(
+            after.materialized, before.materialized,
+            "probing the length must not count as materialization"
+        );
+        assert_eq!(after.cached_bytes, before.cached_bytes);
+    }
+
+    #[test]
+    fn buffer_and_file_descriptor_materialize_lazily_and_cache() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-materialize");
+        let one: Vec<u8> = b"first payload that is compressed in the apk"
+            .iter()
+            .cycle()
+            .take(1024)
+            .copied()
+            .collect();
+        let two: Vec<u8> = b"second payload for the fd path"
+            .iter()
+            .cycle()
+            .take(777)
+            .copied()
+            .collect();
+        let zip = apk_with_compression(
+            &[
+                ("assets/one.bin", one.as_slice()),
+                ("assets/two.bin", two.as_slice()),
+            ],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-materialize-apk", &zip);
+        let before = stats();
+
+        let one_asset = open_asset(&manager, "one.bin").expect("one.bin");
+        assert!(manager.cache.lock().unwrap().is_empty());
+        let one_handle = into_handle(one_asset);
+        assert_eq!(asset_get_length(one_handle), one.len() as i64);
+        let pointer = asset_get_buffer(one_handle);
+        assert!(!pointer.is_null());
+        // SAFETY: the pointer addresses `one.len()` bytes owned by the open
+        // asset's cached slice.
+        let got = unsafe { std::slice::from_raw_parts(pointer as *const u8, one.len()) };
+        assert_eq!(got, one.as_slice());
+        let after_buffer = stats();
+        assert_eq!(after_buffer.materialized, before.materialized + 1);
+        assert_eq!(
+            after_buffer.cached_bytes,
+            before.cached_bytes + one.len() as u64
+        );
+        {
+            let cache = manager.cache.lock().unwrap();
+            let cached_one = *cache.get("one.bin").unwrap();
+            assert_eq!(cached_one, one.as_slice());
+            assert!(!cache.contains_key("two.bin"));
+        }
+
+        let two_asset = open_asset(&manager, "two.bin").expect("two.bin");
+        assert!(
+            !manager.cache.lock().unwrap().contains_key("two.bin"),
+            "opening the second asset must not inflate it"
+        );
+        let two_handle = into_handle(two_asset);
+        let (mut start, mut length) = (-1i64, -1i64);
+        let fd = asset_open_file_descriptor(two_handle, &mut start, &mut length);
+        assert!(fd >= 0);
+        assert_eq!((start, length), (0, two.len() as i64));
+        // SAFETY: a descriptor this call just handed over, owned from here on.
+        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut got_two = Vec::new();
+        file.read_to_end(&mut got_two).unwrap();
+        assert_eq!(got_two, two);
+        let after_fd = stats();
+        assert_eq!(after_fd.materialized, before.materialized + 2);
+        assert_eq!(
+            after_fd.cached_bytes,
+            before.cached_bytes + (one.len() + two.len()) as u64
+        );
+        {
+            let cache = manager.cache.lock().unwrap();
+            let cached_two = *cache.get("two.bin").unwrap();
+            assert_eq!(cached_two, two.as_slice());
+        }
+
+        // Reopening a cached asset is a cache hit: bytes are already present,
+        // and neither materialization nor cached bytes move.
+        let cached = open_asset(&manager, "one.bin").expect("cached one.bin");
+        let cached_handle = into_handle(cached);
+        assert_eq!(asset_get_length(cached_handle), one.len() as i64);
+        let again = asset_get_buffer(cached_handle);
+        assert!(!again.is_null());
+        // SAFETY: as above, still owned by the cached slice.
+        let again_bytes = unsafe { std::slice::from_raw_parts(again as *const u8, one.len()) };
+        assert_eq!(again_bytes, one.as_slice());
+        let after_hit = stats();
+        assert_eq!(after_hit.materialized, after_fd.materialized);
+        assert_eq!(after_hit.cached_bytes, after_fd.cached_bytes);
+
+        asset_close(one_handle);
+        asset_close(two_handle);
+        asset_close(cached_handle);
+    }
+
+    #[test]
+    fn two_lazy_handles_materialize_one_cache_entry() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-two-handles");
+        let payload: Vec<u8> = b"shared deferred asset payload"
+            .iter()
+            .cycle()
+            .take(512)
+            .copied()
+            .collect();
+        let zip = apk_with_compression(
+            &[("assets/shared.bin", payload.as_slice())],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-two-handles-apk", &zip);
+        let before = stats();
+
+        let first = open_asset(&manager, "shared.bin").expect("first handle");
+        let second = open_asset(&manager, "shared.bin").expect("second handle");
+        assert!(
+            manager.cache.lock().unwrap().is_empty(),
+            "opening two handles must not materialize either one"
+        );
+        assert_eq!(stats().materialized, before.materialized);
+
+        let first_handle = into_handle(first);
+        let second_handle = into_handle(second);
+        let first_ptr = asset_get_buffer(first_handle);
+        let second_ptr = asset_get_buffer(second_handle);
+        assert!(!first_ptr.is_null());
+        assert!(!second_ptr.is_null());
+        // SAFETY: both pointers address the shared, leaked cache slice for the
+        // still-open handles.
+        let first_bytes =
+            unsafe { std::slice::from_raw_parts(first_ptr as *const u8, payload.len()) };
+        // SAFETY: as above.
+        let second_bytes =
+            unsafe { std::slice::from_raw_parts(second_ptr as *const u8, payload.len()) };
+        assert_eq!(first_bytes, payload.as_slice());
+        assert_eq!(second_bytes, payload.as_slice());
+        assert_eq!(first_ptr, second_ptr, "both handles share the cached bytes");
+
+        let after = stats();
+        assert_eq!(after.opens, before.opens + 2);
+        assert_eq!(
+            after.materialized,
+            before.materialized + 1,
+            "the second handle must reuse the cache entry, not materialize again"
+        );
+        assert_eq!(
+            after.cached_bytes,
+            before.cached_bytes + payload.len() as u64,
+            "cached bytes are counted once for the shared entry"
+        );
+
+        asset_close(first_handle);
+        asset_close(second_handle);
+    }
+
+    #[test]
+    fn a_missing_lazy_asset_returns_none_and_records_missing() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-missing");
+        let zip = apk_with_compression(
+            &[("assets/present.bin", b"present".as_slice())],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-missing-apk", &zip);
+        let before = stats();
+
+        assert!(open_asset(&manager, "absent.bin").is_none());
+        assert!(manager.cache.lock().unwrap().is_empty());
+        assert_eq!(
+            requested().get("absent.bin"),
+            Some(&Served::Missing),
+            "a miss must be recorded even without CORDIAL_TRACE_ASSETS"
+        );
+        assert_eq!(stats().opens, before.opens);
+    }
+
+    #[test]
+    fn lazy_open_prefers_the_overlay_and_falls_back_to_the_apk() {
+        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        isolate("lazy-overlay");
+        let apk_over = b"apk-version-of-over".to_vec();
+        let apk_fallback = b"apk-fallback".to_vec();
+        let zip = apk_with_compression(
+            &[
+                ("assets/over.bin", apk_over.as_slice()),
+                ("assets/gone.bin", apk_fallback.as_slice()),
+            ],
+            zip::CompressionMethod::Deflated,
+        );
+        let manager = manager_for_zip("lazy-overlay-apk", &zip);
+        let overlay = scratch("lazy-overlay-root");
+        let over_bytes = b"overlay-bytes";
+        write(&overlay, "over.bin", over_bytes);
+        write(&overlay, "gone.bin", b"overlay-gone");
+        register_plugin_root("lazy-overlay", overlay.clone());
+
+        let over = open_asset(&manager, "over.bin").expect("overlay asset");
+        assert_eq!(over.probed_len, over_bytes.len() as u64);
+        assert!(manager.cache.lock().unwrap().is_empty());
+        let over_handle = into_handle(over);
+        assert_eq!(asset_get_length(over_handle), over_bytes.len() as i64);
+        let pointer = asset_get_buffer(over_handle);
+        assert!(!pointer.is_null());
+        // SAFETY: `pointer` addresses `over_bytes.len()` cached bytes.
+        let got = unsafe { std::slice::from_raw_parts(pointer as *const u8, over_bytes.len()) };
+        assert_eq!(got, over_bytes);
+        assert_eq!(
+            requested().get("over.bin"),
+            Some(&Served::Overlay(OverlaySource::Plugin(
+                "lazy-overlay".into()
+            )))
+        );
+        asset_close(over_handle);
+
+        // The index still names the overlay path, but the file is gone now.
+        // Metadata fails, so the lookup must fall through to the APK instead
+        // of failing the open.
+        std::fs::remove_file(overlay.join("gone.bin")).unwrap();
+        let fallback = open_asset(&manager, "gone.bin").expect("apk fallback");
+        assert_eq!(fallback.probed_len, apk_fallback.len() as u64);
+        let fallback_handle = into_handle(fallback);
+        assert_eq!(asset_get_length(fallback_handle), apk_fallback.len() as i64);
+        let pointer = asset_get_buffer(fallback_handle);
+        assert!(!pointer.is_null());
+        // SAFETY: `pointer` addresses `apk_fallback.len()` cached bytes.
+        let got = unsafe { std::slice::from_raw_parts(pointer as *const u8, apk_fallback.len()) };
+        assert_eq!(got, apk_fallback.as_slice());
+        assert_eq!(requested().get("gone.bin"), Some(&Served::Apk));
+        asset_close(fallback_handle);
+
+        unregister_plugin_root("lazy-overlay");
     }
 }
