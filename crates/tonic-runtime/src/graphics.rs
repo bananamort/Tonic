@@ -967,6 +967,24 @@ mod tests {
         assert_eq!(tuning.malloc_arena_max, "6");
         assert_eq!(tuning.malloc_arena_max_count, Some(6));
 
+        let render_count = GraphicsConfig::resolve(
+            GraphicsMode::CpuRender,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            DrawSkip::Off,
+            Some(LlvmpipeThreads::Count(5)),
+            Some(MallocArenaMax::Count(3)),
+        )
+        .unwrap();
+        let tuning = render_count.resolve_process_tuning(Some("8"), Some("8"));
+        assert_eq!(tuning.llvmpipe_threads, "5");
+        assert_eq!(tuning.llvmpipe_env, LlvmpipeEnvAction::Set(5));
+        assert_eq!(tuning.malloc_arena_max, "3");
+        assert_eq!(tuning.malloc_arena_max_count, Some(3));
+
         let render = GraphicsConfig::resolve(
             GraphicsMode::CpuRender,
             5,
@@ -1041,9 +1059,9 @@ mod tests {
             assert!(line.contains(needle), "missing {needle:?} in {line}");
         }
         assert!(!line.contains("flags-preset="), "{line}");
-        let minimal =
-            GraphicsConfig::for_mode(GraphicsMode::Minimal).resolve_process_tuning(None, None);
-        let line = config.tuning_line(&minimal, 0);
+        let minimal_config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        let minimal = minimal_config.resolve_process_tuning(None, None);
+        let line = minimal_config.tuning_line(&minimal, 0);
         assert!(line.contains("llvmpipe-threads=1"), "{line}");
         assert!(line.contains("malloc-arena-max=2"), "{line}");
     }
