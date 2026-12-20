@@ -96,7 +96,7 @@ cleanup() {
   trap - EXIT
   if [ -n "${SUPERVISOR_PID:-}" ] && kill -0 "$SUPERVISOR_PID" 2>/dev/null; then
     if [ -x "${SUPERVISOR_BIN:-}" ] && [ -S "$ROOT/supervisor.sock" ]; then
-      "$SUPERVISOR_BIN" --root "$ROOT" stop --json >/dev/null 2>&1 || true
+      "$SUPERVISOR_BIN" --root "$ROOT" stop --json --stop-timeout-ms 15000 >/dev/null 2>&1 || true
     fi
     for _ in $(seq 1 50); do
       kill -0 "$SUPERVISOR_PID" 2>/dev/null || break

@@ -1,3 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 echo "[live] arch=${LIVE_JOIN_ARCH:-x86_64} pagesize=$(getconf PAGESIZE)"
 if [ -z "${ROBLOX_COOKIE:-}" ]; then
   if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
@@ -113,7 +116,8 @@ redact_line() {
   local secret
   # WG_CONF was unset above; wg0.conf is already torn down by the
   # EXIT trap, so WG_CONF is no longer in the environment and
-  # cannot appear in the runtime log. Only these two need redaction.
+  # cannot appear in the runtime log. Only these three need redaction:
+  # ROBLOX_COOKIE_ORIG, ROBLOX_COOKIE, and TONIC_PROXY.
   for secret in "${ROBLOX_COOKIE_ORIG:-}" "${ROBLOX_COOKIE:-}" "${TONIC_PROXY:-}"; do
     if [ -n "$secret" ]; then
       line="${line//"$secret"/[REDACTED]}"
