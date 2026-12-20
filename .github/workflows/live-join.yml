@@ -571,6 +571,7 @@ jobs:
               if [ "$SUPERVISOR_MULTI_LC" = "true" ]; then
                 SUPERVISOR_STATUS=0
                 APK_PATH="$APK_PATH" LIB_DIR="$LIB_DIR" JOIN_URL="$JOIN_URL" \
+                  ROBLOX_COOKIE_ORIG="$ROBLOX_COOKIE_ORIG" \
                   bash .github/scripts/live-join-supervisor.sh || SUPERVISOR_STATUS=$?
                 exit "$SUPERVISOR_STATUS"
               fi

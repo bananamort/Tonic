@@ -50,13 +50,16 @@ HOST_LIBC_LC=$(printf '%s' "${HOST_LIBC:-false}" | tr 'A-Z' 'a-z')
 [ "$HOST_LIBC_LC" = "true" ] || HOST_LIBC_LC="false"
 
 ROBLOX_COOKIE_TRIM=$(printf '%s' "${ROBLOX_COOKIE:-}" | tr -d '\r\n')
+ORIG_COOKIE="${ROBLOX_COOKIE_ORIG:-}"
+ORIG_COOKIE_TRIM=$(printf '%s' "$ORIG_COOKIE" | tr -d '\r\n')
+unset ROBLOX_COOKIE_ORIG
 TMP_DIR=$(mktemp -d /tmp/tonic-supervisor.XXXXXX)
 STATE_DIR="$TMP_DIR/state"
 SECRET_FILE="$TMP_DIR/.secret-patterns"
 mkdir -p "$STATE_DIR"
 : > "$SECRET_FILE"
 chmod 600 "$SECRET_FILE"
-for value in "${ROBLOX_COOKIE:-}" "$ROBLOX_COOKIE_TRIM" "${TONIC_PROXY:-}"; do
+for value in "${ROBLOX_COOKIE:-}" "$ROBLOX_COOKIE_TRIM" "$ORIG_COOKIE" "$ORIG_COOKIE_TRIM" "${TONIC_PROXY:-}"; do
   if [ -n "$value" ]; then
     printf '%s\n' "$value" >> "$SECRET_FILE"
   fi
@@ -66,7 +69,7 @@ done
 redact_line() {
   local line="$1"
   local secret
-  for secret in "${ROBLOX_COOKIE:-}" "$ROBLOX_COOKIE_TRIM" "${TONIC_PROXY:-}"; do
+  for secret in "${ROBLOX_COOKIE:-}" "$ROBLOX_COOKIE_TRIM" "$ORIG_COOKIE" "$ORIG_COOKIE_TRIM" "${TONIC_PROXY:-}"; do
     if [ -n "$secret" ]; then
       line="${line//"$secret"/[REDACTED]}"
     fi
@@ -233,7 +236,7 @@ if ! "$SUPERVISOR_BIN" --root "$ROOT" validate --config "$MANIFEST" \
 fi
 
 log "manifest: alpha(cookie_env=ROBLOX_COOKIE device_profile=pixel-8 join=place:${PLACE_ID}) beta(guest device_profile=galaxy-s23) shared_apk=1 shared_lib_dir=1 run_seconds=${RUN_SECONDS} perf_threads=${PERF_THREADS_LC} skip_draws=${SKIP_DRAWS_INPUT:-default}"
-"$SUPERVISOR_BIN" --root "$ROOT" run --config "$MANIFEST" > "$SUP_LOG" 2>&1 &
+"$SUPERVISOR_BIN" --root "$ROOT" run --config "$MANIFEST" --stop-timeout-ms 15000 > "$SUP_LOG" 2>&1 &
 SUPERVISOR_PID=$!
 log "supervisor started pid=${SUPERVISOR_PID} root=${ROOT}"
 
@@ -312,6 +315,9 @@ assert_runtime_isolation() {
   if proc_env_has "$beta_pid" 'ROBLOX_COOKIE='; then
     die "beta unexpectedly inherited ROBLOX_COOKIE"
   fi
+  if proc_env_has "$beta_pid" 'ROBLOX_COOKIE_ORIG='; then
+    die "beta unexpectedly inherited ROBLOX_COOKIE_ORIG"
+  fi
   proc_has_arg "$alpha_pid" "$APK_PATH" || die "alpha missing shared --apk"
   proc_has_arg "$beta_pid" "$APK_PATH" || die "beta missing shared --apk"
   proc_has_arg "$alpha_pid" "$LIB_DIR" || die "alpha missing shared --lib-dir"
@@ -353,6 +359,7 @@ BETA_PID=$(jq -r '.instances[] | select(.name == "beta") | .pid' "$STATE_DIR/lis
 SOAK_START=$(date +%s)
 SOAK_DEADLINE=$((SOAK_START + RUN_SECONDS + 120))
 LOOP_COUNT=0
+MISS_COUNT=0
 while :; do
   NOW=$(date +%s)
   TAG=$(printf '%03d' "$((NOW - SOAK_START))")
@@ -366,6 +373,7 @@ while :; do
     fi
   fi
   if [ "$RUNNING_OK" -eq 1 ]; then
+    MISS_COUNT=0
     CURRENT_ALPHA=$(jq -r '.instances[] | select(.name == "alpha") | .pid' "$STATE_DIR/list-$TAG.json")
     CURRENT_BETA=$(jq -r '.instances[] | select(.name == "beta") | .pid' "$STATE_DIR/list-$TAG.json")
     [ "$CURRENT_ALPHA" = "$ALPHA_PID" ] || die "alpha PID changed during soak"
@@ -383,13 +391,26 @@ while :; do
         "$STATE_DIR/list-end.json")
       BETA_STATE=$(jq -r '.instances[] | select(.name == "beta") | .state // empty' \
         "$STATE_DIR/list-end.json")
-      if [ -n "$ALPHA_STATE" ] && [ "$ALPHA_STATE" != "running" ]; then
+      if [ "$ALPHA_STATE" = "stopped" ] && [ "$BETA_STATE" = "running" ]; then
+        MISS_COUNT=0
         log "alpha soak finished: alpha_state=${ALPHA_STATE} beta_state=${BETA_STATE} elapsed=$((NOW - SOAK_START))s"
         break
       fi
-      die "workers were not both running during soak (alpha=${ALPHA_STATE:-unknown} beta=${BETA_STATE:-unknown})"
+      if [ "$ALPHA_STATE" != "running" ] || [ "$BETA_STATE" != "running" ]; then
+        die "workers exited or failed unexpectedly during soak (alpha=${ALPHA_STATE:-unknown} beta=${BETA_STATE:-unknown})"
+      fi
+      CURRENT_ALPHA=$(jq -r '.instances[] | select(.name == "alpha") | .pid' "$STATE_DIR/list-end.json")
+      CURRENT_BETA=$(jq -r '.instances[] | select(.name == "beta") | .pid' "$STATE_DIR/list-end.json")
+      [ "$CURRENT_ALPHA" = "$ALPHA_PID" ] || die "alpha PID changed during soak"
+      [ "$CURRENT_BETA" = "$BETA_PID" ] || die "beta PID changed during soak"
+      MISS_COUNT=$((MISS_COUNT + 1))
+      if [ "$MISS_COUNT" -gt 3 ]; then
+        die "soak IPC query failed ${MISS_COUNT} consecutive times while workers report running (alpha=${ALPHA_STATE} beta=${BETA_STATE})"
+      fi
+      log "warning: soak[${TAG}s] IPC query failed transiently (miss=${MISS_COUNT}/3) while both workers report running; continuing"
+    else
+      die "could not query supervisor during soak"
     fi
-    die "could not query supervisor during soak"
   fi
   if [ "$NOW" -ge "$SOAK_DEADLINE" ]; then
     log "soak wait reached ${RUN_SECONDS}s plus boot slack; stopping cleanly"
@@ -400,7 +421,7 @@ done
 
 log "stopping supervisor cleanly via tonic-supervisor stop"
 STOP_STATUS=0
-"$SUPERVISOR_BIN" --root "$ROOT" stop --json \
+"$SUPERVISOR_BIN" --root "$ROOT" stop --json --stop-timeout-ms 15000 \
   > "$STATE_DIR/stop.json" 2>&1 || STOP_STATUS=$?
 if [ "$STOP_STATUS" -ne 0 ]; then
   redact_stream < "$STATE_DIR/stop.json" >&2 || true
