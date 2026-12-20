@@ -610,6 +610,22 @@ mod tests {
         assert!(minimal_auto.graphics.llvmpipe_threads_explicit);
         assert!(minimal_auto.graphics.malloc_arena_max_explicit);
 
+        let Command::Engine(bounds) = parse_args(&args(&[
+            "--lib-dir",
+            "lib",
+            "--llvmpipe-threads",
+            "64",
+            "--malloc-arena-max",
+            "1",
+        ]))
+        .unwrap() else {
+            panic!("expected engine");
+        };
+        assert_eq!(bounds.graphics.llvmpipe_threads, LlvmpipeThreads::Count(64));
+        assert_eq!(bounds.graphics.malloc_arena_max, MallocArenaMax::Count(1));
+        assert!(bounds.graphics.llvmpipe_threads_explicit);
+        assert!(bounds.graphics.malloc_arena_max_explicit);
+
         let Command::Engine(scaled) = parse_args(&args(&[
             "--lib-dir",
             "lib",
