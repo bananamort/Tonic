@@ -10,6 +10,8 @@ name: live-join
 # variants) only proxies Rust's ureq HTTP fetches (fetch-apk, client settings,
 # identity lookup). libroblox.so's C++ TCP + UDP traffic does not honour those
 # environment variables and requires WG_CONF (WireGuard) to tunnel it.
+# workflow_dispatch also exposes opt-in supervisor_multi for the 2-instance
+# tonic-supervisor soak harness; automatic PR runs stay single-instance.
 on:
   workflow_dispatch:
     inputs:
