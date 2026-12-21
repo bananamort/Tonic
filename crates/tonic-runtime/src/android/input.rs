@@ -1300,63 +1300,49 @@ pub fn set_input_natives(
 /// gamepad and text-editing paths drive, and store them for the pump thread.
 /// Safe to call once after `libroblox.so` is loaded; returns the exports this
 /// build did not provide.
-pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) -> Vec<&'static str> {
-    let sym = |name: &str| symbol(name).unwrap_or(std::ptr::null_mut());
+pub fn arm(lib: tonic_linker_sys::Library) -> Vec<&'static str> {
+    use crate::roblox_abi::{resolve, HookId};
+    let sym = |hook: HookId| resolve(&lib, hook).unwrap_or(std::ptr::null_mut());
     let input = [
-        (
-            "nativePassMouseMove",
-            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseMove"),
-        ),
-        (
-            "nativePassMouseButton",
-            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseButton"),
-        ),
-        (
-            "nativePassMouseWheel",
-            sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassMouseWheel"),
-        ),
-        (
-            "nativePassKeyEvent",
-            sym("Java_com_roblox_engine_jni_NativeGLInterface_nativePassKeyEvent"),
-        ),
-        (
-            "nativePassText",
-            sym("Java_com_roblox_engine_jni_NativeGLInterface_nativePassText"),
-        ),
+        ("nativePassMouseMove", HookId::NativePassMouseMove),
+        ("nativePassMouseButton", HookId::NativePassMouseButton),
+        ("nativePassMouseWheel", HookId::NativePassMouseWheel),
+        ("nativePassKeyEvent", HookId::NativePassKeyEvent),
+        ("nativePassText", HookId::NativePassText),
         (
             "syncTextboxTextAndCursorPosition2",
-            sym("Java_com_roblox_engine_jni_NativeGLInterface_syncTextboxTextAndCursorPosition2"),
+            HookId::SyncTextboxTextAndCursorPosition2,
         ),
-        (
-            "updateKeyboardSize",
-            sym("Java_com_roblox_engine_jni_NativeGLInterface_updateKeyboardSize"),
-        ),
+        ("updateKeyboardSize", HookId::UpdateKeyboardSize),
     ];
     set_input_natives(
-        input[0].1, input[1].1, input[2].1, input[3].1, input[4].1, input[5].1, input[6].1,
+        sym(input[0].1),
+        sym(input[1].1),
+        sym(input[2].1),
+        sym(input[3].1),
+        sym(input[4].1),
+        sym(input[5].1),
+        sym(input[6].1),
     );
-    let pass_input = sym("Java_com_roblox_engine_jni_NativeInputInterface_nativePassInput");
+    let pass_input = sym(HookId::NativePassInput);
     set_pass_input_native(pass_input);
-    let textbox_info = sym("Java_com_roblox_engine_jni_NativeGLInterface_nativeGetTextBoxInfo");
+    let textbox_info = sym(HookId::NativeGetTextBoxInfo);
     set_textbox_info_native(textbox_info);
-    let return_pressed =
-        sym("Java_com_roblox_engine_jni_NativeGLInterface_nativeReturnPressedFromOnScreenKeyboard");
+    let return_pressed = sym(HookId::NativeReturnPressedFromOnScreenKeyboard);
     set_return_pressed_native(return_pressed);
-    let mouse_lock = sym(
-        "Java_com_roblox_engine_jni_NativeInputInterface_nativeGetMainWindowIsMouseLockedCenter",
-    );
+    let mouse_lock = sym(HookId::NativeGetMainWindowIsMouseLockedCenter);
     set_mouse_lock_native(mouse_lock);
     let gamepad_missing = set_gamepad_natives(
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadConnectEventWithGamepadType"),
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadDisconnectEvent"),
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadButtonEvent"),
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeGamepadAxisEvent"),
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeSetGamepadSupportedKeyWithGamepadType"),
-        sym("Java_com_roblox_engine_jni_NativeInputInterface_nativeSetGamepadSupportedMotionWithGamepadType"),
+        sym(HookId::NativeGamepadConnectEventWithGamepadType),
+        sym(HookId::NativeGamepadDisconnectEvent),
+        sym(HookId::NativeGamepadButtonEvent),
+        sym(HookId::NativeGamepadAxisEvent),
+        sym(HookId::NativeSetGamepadSupportedKeyWithGamepadType),
+        sym(HookId::NativeSetGamepadSupportedMotionWithGamepadType),
     );
     let mut missing = Vec::new();
-    for (name, ptr) in input {
-        if ptr.is_null() {
+    for (name, hook) in input {
+        if sym(hook).is_null() {
             missing.push(name);
         }
     }

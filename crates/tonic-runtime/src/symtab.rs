@@ -64,7 +64,10 @@ pub const AAUDIO_LIBRARY_NAME: &str = "libaaudio.so";
 pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 
 /// ABI-compatible libc entry points that may be forwarded straight to the
-/// host even when blanket `--host-libc` is off.
+/// host even when blanket `--host-libc` is off. Math symbols (`sin`, `pow`,
+/// `fmod`, ...) intentionally stay out of this list: they resolve from host
+/// `libm.so.6` via `host_libs`, and the self-check below requires every entry
+/// here to be an actual `libc.so.6` export on both supported arches.
 ///
 /// The full bionic-to-glibc surface is larger than this list, and blanket
 /// `--host-libc` stays refused because types that really diverge (`struct
@@ -86,7 +89,8 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 ///   `struct termios` is 36 bytes on both (NCCS 19, no `c_ispeed`/`c_ospeed`);
 ///   glibc 2.39's is 60 bytes on both (NCCS 32 plus the speed fields), so host
 ///   forwarding would write or read 24 bytes past the guest's buffer.
-/// * `__fwrite_chk`: not exported by glibc 2.39 aarch64.
+/// * `__fwrite_chk`: not exported by glibc 2.39 on either arch; it stays in
+///   the TSV list and falls to a generated stub if ever imported.
 /// * `pthread_atfork`, `pthread_attr_*`, `pthread_getattr_np`, and the five
 ///   `pthread_mutex_*` entry points: overridden on aarch64 in
 ///   `bionic/pthread.rs` for bionic's 40-byte mutex / 56-byte attr layouts.
@@ -119,9 +123,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "__ctype_get_mb_cur_max",
     "__cxa_atexit",
     "__cxa_finalize",
-    // Not exported by glibc 2.39 aarch64.
-    #[cfg(target_arch = "x86_64")]
-    "__fwrite_chk",
     "__memcpy_chk",
     "__memmove_chk",
     "__memset_chk",
@@ -136,15 +137,7 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "_exit",
     "accept",
     "accept4",
-    "acos",
-    "acosf",
     "arc4random_buf",
-    "asin",
-    "asinf",
-    "atan",
-    "atan2",
-    "atan2f",
-    "atanf",
     "atof",
     "atoi",
     "atol",
@@ -152,8 +145,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "bind",
     "bsearch",
     "btowc",
-    "cbrt",
-    "cbrtf",
     "clearerr",
     "clock",
     "clock_gettime",
@@ -161,10 +152,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "closedir",
     "closelog",
     "connect",
-    "cos",
-    "cosf",
-    "cosh",
-    "coshf",
     "daylight",
     "difftime",
     "environ",
@@ -172,15 +159,8 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "epoll_create1",
     "epoll_ctl",
     "epoll_wait",
-    "erfcf",
-    "erff",
     "eventfd",
     "exit",
-    "exp",
-    "exp2",
-    "exp2f",
-    "expf",
-    "expm1",
     "fchmod",
     "fchown",
     "fcntl",
@@ -190,9 +170,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "fgets",
     "fileno",
     "finitef",
-    "fmal",
-    "fmod",
-    "fmodf",
     "fputc",
     "fputwc",
     "freelocale",
@@ -228,10 +205,8 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "getwc",
     "gmtime",
     "gmtime_r",
-    "hypotf",
     "if_indextoname",
     "if_nametoindex",
-    "ilogb",
     "in6addr_any",
     "in6addr_loopback",
     "inet_ntop",
@@ -252,19 +227,9 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "ldexpf",
     "ldiv",
     "listen",
-    "llround",
-    "llroundf",
     "localeconv",
     "localtime",
     "localtime_r",
-    "log",
-    "log10",
-    "log10f",
-    "log2",
-    "log2f",
-    "logf",
-    "lround",
-    "lroundf",
     "lseek",
     "madvise",
     "mbrlen",
@@ -288,19 +253,14 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "mremap",
     "msync",
     "munmap",
-    "nan",
     "nanosleep",
     "newlocale",
-    "nextafterf",
     "openlog",
     "optarg",
     "optind",
     "pipe",
     "poll",
     "posix_fallocate",
-    "pow",
-    "powf",
-    "powl",
     "prctl",
     "pread",
     "pread64",
@@ -363,12 +323,9 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "recvfrom",
     "recvmmsg",
     "recvmsg",
-    "remainderf",
     "remove",
-    "remquof",
     "rename",
     "rmdir",
-    "round",
     "sched_get_priority_max",
     "sched_get_priority_min",
     "sched_getcpu",
@@ -383,12 +340,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "setpriority",
     "setsockopt",
     "shutdown",
-    "sin",
-    "sincos",
-    "sincosf",
-    "sinf",
-    "sinh",
-    "sinhf",
     "snprintf",
     "socket",
     "socketpair",
@@ -430,10 +381,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "syscall",
     "sysinfo",
     "syslog",
-    "tan",
-    "tanf",
-    "tanh",
-    "tanhf",
     "time",
     "timerfd_create",
     "timerfd_settime",
@@ -655,7 +602,46 @@ fn resolve(
     }
 }
 
-/// Build the full table.
+/// Every Tonic override, in the order the symbol table consults them.
+fn tonic_overrides() -> BTreeMap<&'static str, *mut c_void> {
+    crate::bionic::function_overrides()
+        .into_iter()
+        .chain(crate::bionic::data_overrides())
+        .chain(crate::android::overrides())
+        .chain(crate::bionic::egl_overrides())
+        .chain(crate::bionic::aaudio_overrides())
+        .chain(crate::bionic::opensles_overrides())
+        .chain(crate::bionic::game_activity_overrides())
+        .collect()
+}
+
+fn record_entry(
+    table: &mut SymbolTable,
+    symbol: &'static str,
+    library: &'static str,
+    address: *mut c_void,
+    source: Source,
+) {
+    let entries = table.libraries.entry(library).or_default();
+    if entries.iter().any(|entry| entry.symbol == symbol) {
+        return;
+    }
+    entries.push(Entry {
+        symbol,
+        address,
+        source,
+    });
+    table.stats.entry(library).or_default().record(source);
+}
+
+/// Build the table.
+///
+/// When `imports` is non-empty (a real engine load, `audit-apk`, or preflight)
+/// only symbols actually imported are resolved from the TSV stub set: a TSV
+/// name no imported object references is never registered. Tonic's own
+/// overrides are always registered because `dlsym` reaches them dynamically.
+/// An empty `imports` keeps the historical full TSV table for smoke/baseline
+/// callers.
 ///
 /// `host_libc` resolves libc symbols from the host as well. It is ABI-unsafe
 /// and exists for diagnostics, not as the default.
@@ -669,15 +655,7 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
         ("libgcc_s.so.1", "libc.so"),
     ];
 
-    let overrides: BTreeMap<&'static str, *mut c_void> = crate::bionic::function_overrides()
-        .into_iter()
-        .chain(crate::bionic::data_overrides())
-        .chain(crate::android::overrides())
-        .chain(crate::bionic::egl_overrides())
-        .chain(crate::bionic::aaudio_overrides())
-        .chain(crate::bionic::opensles_overrides())
-        .chain(crate::bionic::game_activity_overrides())
-        .collect();
+    let overrides = tonic_overrides();
 
     let mut host_libs = Vec::new();
     let mut missing_host_libs = Vec::new();
@@ -699,89 +677,90 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
         unprovidable: Vec::new(),
     };
 
-    for (symbol, stub) in SYMBOLS.iter() {
-        let class = classify(symbol);
-        let (library, address, source) = resolve(
-            symbol,
-            &class,
-            &overrides,
-            &host_libs,
-            libc.as_ref(),
-            host_libc,
-        )
-        .unwrap_or((fallback_library(&class), *stub as *mut c_void, Source::Stub));
-
-        table.libraries.entry(library).or_default().push(Entry {
-            symbol,
-            address,
-            source,
-        });
-        table.stats.entry(library).or_default().record(source);
+    if imports.is_empty() {
+        for (symbol, stub) in SYMBOLS.iter() {
+            let class = classify(symbol);
+            let (library, address, source) = resolve(
+                symbol,
+                &class,
+                &overrides,
+                &host_libs,
+                libc.as_ref(),
+                host_libc,
+            )
+            .unwrap_or((fallback_library(&class), *stub as *mut c_void, Source::Stub));
+            record_entry(&mut table, *symbol, library, address, source);
+        }
+    } else {
+        let known: BTreeMap<&'static str, *mut c_void> = SYMBOLS
+            .iter()
+            .map(|(symbol, stub)| (*symbol, *stub as *mut c_void))
+            .collect();
+        for (symbol, binding) in imports {
+            let name = symbol.as_str();
+            if LINKER_PROVIDED.contains(&name) {
+                continue;
+            }
+            let class = classify(name);
+            match (
+                resolve(
+                    name,
+                    &class,
+                    &overrides,
+                    &host_libs,
+                    libc.as_ref(),
+                    host_libc,
+                ),
+                known.get(name).copied(),
+            ) {
+                (Some((library, address, source)), stub) => {
+                    let static_name = known
+                        .get_key_value(name)
+                        .map(|(&key, _)| key)
+                        .or_else(|| overrides.get_key_value(name).map(|(&key, _)| key))
+                        .unwrap_or_else(|| -> &'static str {
+                            Box::leak(symbol.clone().into_boxed_str())
+                        });
+                    record_entry(&mut table, static_name, library, address, source);
+                    if stub.is_none() {
+                        table.beyond_stub_table.push((symbol.clone(), library));
+                    }
+                }
+                (None, Some(stub)) => {
+                    let static_name = *known
+                        .get_key_value(name)
+                        .expect("known symbol looked up above")
+                        .0;
+                    let library = fallback_library(&class);
+                    record_entry(&mut table, static_name, library, stub, Source::Stub);
+                }
+                (None, None) => table.unprovidable.push(Unprovidable {
+                    symbol: symbol.clone(),
+                    binding: *binding,
+                    why: match class {
+                        Class::Android(lib) => format!(
+                            "an Android API belonging to {lib}, which needs implementing here"
+                        ),
+                        Class::Khronos(_) => "no GLES or EGL on this host defines it".to_string(),
+                        Class::Generic => "no host library defines it".to_string(),
+                    },
+                }),
+            }
+        }
     }
 
-    // Register every Tonic override under its natural library even if the
-    // checked-in TSV never mentioned it (e.g. an AAudio name reached only via
-    // dlsym after supportsAAudio() answers true).
+    // Register every Tonic override under its natural library even if it was
+    // not imported (e.g. an AAudio name reached only via dlsym after
+    // supportsAAudio() answers true).
     for (&name, &address) in &overrides {
         let class = classify(name);
-        let library = fallback_library(&class);
-        let entries = table.libraries.entry(library).or_default();
-        if !entries.iter().any(|e| e.symbol == name) {
-            entries.push(Entry {
-                symbol: name,
-                address,
-                source: Source::Tonic,
-            });
-            table
-                .stats
-                .entry(library)
-                .or_default()
-                .record(Source::Tonic);
-        }
-    }
-
-    // Everything the engine imports that the generated table has never heard
-    // of.
-    let known: BTreeSet<&str> = SYMBOLS.iter().map(|(s, _)| *s).collect();
-    for (symbol, binding) in imports {
-        let name = symbol.as_str();
-        if known.contains(name) || LINKER_PROVIDED.contains(&name) {
-            continue;
-        }
-        let class = classify(name);
-        match resolve(
+        record_entry(
+            &mut table,
             name,
-            &class,
-            &overrides,
-            &host_libs,
-            libc.as_ref(),
-            host_libc,
-        ) {
-            Some((library, address, source)) => {
-                let leaked: &'static str = Box::leak(symbol.clone().into_boxed_str());
-                let entries = table.libraries.entry(library).or_default();
-                if !entries.iter().any(|e| e.symbol == leaked) {
-                    entries.push(Entry {
-                        symbol: leaked,
-                        address,
-                        source,
-                    });
-                    table.stats.entry(library).or_default().record(source);
-                }
-                table.beyond_stub_table.push((symbol.clone(), library));
-            }
-            None => table.unprovidable.push(Unprovidable {
-                symbol: symbol.clone(),
-                binding: *binding,
-                why: match class {
-                    Class::Android(lib) => {
-                        format!("an Android API belonging to {lib}, which needs implementing here")
-                    }
-                    Class::Khronos(_) => "no GLES or EGL on this host defines it".to_string(),
-                    Class::Generic => "no host library defines it".to_string(),
-                },
-            }),
-        }
+            fallback_library(&class),
+            address,
+            Source::Tonic,
+        );
     }
 
     for name in EMPTY_LIBRARIES {
@@ -1330,10 +1309,9 @@ mod tests {
                 "{name} has an ABI-divergent struct termios and must be excluded"
             );
         }
-        #[cfg(target_arch = "aarch64")]
         assert!(
             !names.contains("__fwrite_chk"),
-            "__fwrite_chk is missing on aarch64 and must be excluded"
+            "__fwrite_chk is not exported by glibc 2.39 on either arch and must be excluded"
         );
     }
 
@@ -1439,6 +1417,73 @@ mod tests {
             assert!(
                 android.iter().any(|e| e.symbol == name),
                 "{name} missing from libandroid.so"
+            );
+        }
+    }
+
+    #[test]
+    fn non_empty_imports_drive_registration_and_skip_unimported_tsv_stubs() {
+        let overrides = tonic_overrides();
+        let override_names: BTreeSet<&str> = overrides.keys().copied().collect();
+        let (probe, _) = SYMBOLS
+            .iter()
+            .find(|(name, _)| !override_names.contains(name))
+            .expect("the TSV has at least one non-override symbol");
+        let mut imports = crate::elf::Imports::new();
+        imports.insert("strlen".to_string(), Binding::Strong);
+        imports.insert("hypotl".to_string(), Binding::Strong);
+        let table = build(false, &imports);
+
+        for entries in table.libraries.values() {
+            for entry in entries {
+                assert!(
+                    override_names.contains(entry.symbol) || imports.contains_key(entry.symbol),
+                    "unimported symbol {} was registered",
+                    entry.symbol
+                );
+            }
+        }
+        assert!(
+            !table
+                .libraries
+                .values()
+                .flatten()
+                .any(|entry| entry.symbol == *probe),
+            "unimported TSV symbol {probe} was registered"
+        );
+        assert!(find_entry(&table, "libc.so", "strlen").is_some());
+        assert_eq!(
+            table.beyond_stub_table,
+            vec![("hypotl".to_string(), "libm.so")]
+        );
+        assert!(table.unprovidable.is_empty());
+    }
+
+    #[test]
+    fn safe_host_libc_self_check_has_zero_override_overlap_and_resolves_in_libc() {
+        assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
+        let names: BTreeSet<&str> = SAFE_HOST_LIBC.iter().copied().collect();
+        assert_eq!(names.len(), SAFE_HOST_LIBC.len(), "duplicate entries");
+
+        for (name, _) in tonic_overrides() {
+            assert!(
+                !names.contains(name),
+                "{name} is both in SAFE_HOST_LIBC and a Tonic override"
+            );
+        }
+        for &name in LINKER_PROVIDED {
+            assert!(
+                !names.contains(name),
+                "{name} is linker-provided and must not be in SAFE_HOST_LIBC"
+            );
+        }
+
+        let libc = HostLib::open("libc.so.6", "libc.so").expect("host libc.so.6 opens");
+        for &name in SAFE_HOST_LIBC {
+            let mapped = host_libc_symbol(name);
+            assert!(
+                libc.lookup(mapped).is_some(),
+                "{name} (mapped to {mapped}) does not resolve in host libc.so.6"
             );
         }
     }

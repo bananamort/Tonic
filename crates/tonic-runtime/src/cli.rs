@@ -13,8 +13,15 @@ pub const USAGE: &str = "\
 usage:
   tonic-runtime [--smoke]
   tonic-runtime fetch-apk [--apk-url <https-url>] [--sha256 <sha256:hex>] [--dest <dir>]
+  tonic-runtime audit-apk <path> [--json]
   tonic-runtime verify-screenshot --socket <path>
   tonic-runtime --lib-dir <dir> [engine options]
+
+audit-apk inspects an APK, XAPK, split-APK directory, extracted lib_dir, or
+libroblox.so offline (zero cookies/network), checking ELF arch, PT_LOAD
+alignment, DT_RELR, aarch64 PT_TLS headroom, symtab unprovidable imports, and
+Required/Optional Roblox JNI hooks. Exit status is non-zero on failure;
+--json prints the structured report.
 
 engine options:
   --apk <path>                 APK to serve assets from (extracted to cache)
@@ -94,7 +101,13 @@ pub struct EngineOptions {
 pub enum Command {
     Smoke,
     FetchApk(FetchApkOptions),
-    VerifyScreenshot { socket: std::path::PathBuf },
+    AuditApk {
+        path: std::path::PathBuf,
+        json: bool,
+    },
+    VerifyScreenshot {
+        socket: std::path::PathBuf,
+    },
     Engine(EngineOptions),
     Help,
 }
@@ -119,9 +132,32 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "-h" | "--help" => Ok(Command::Help),
         "fetch-apk" => parse_fetch(&mut iter),
+        "audit-apk" => parse_audit_apk(&mut iter),
         "verify-screenshot" => parse_verify_screenshot(&mut iter),
         _ => parse_engine(first, &mut iter),
     }
+}
+
+fn parse_audit_apk(iter: &mut ArgIter<'_>) -> Result<Command, String> {
+    let mut path = None;
+    let mut json = false;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognised audit-apk argument: {other}"))
+            }
+            other => {
+                if path.is_some() {
+                    return Err(format!("audit-apk takes one path, got extra {other}"));
+                }
+                path = Some(std::path::PathBuf::from(other));
+            }
+        }
+    }
+    let path = path.ok_or("audit-apk needs a path")?;
+    Ok(Command::AuditApk { path, json })
 }
 
 fn parse_verify_screenshot(iter: &mut ArgIter<'_>) -> Result<Command, String> {
@@ -399,6 +435,25 @@ pub fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        Ok(Command::AuditApk { path, json }) => {
+            let report = crate::audit::audit_path(&path);
+            if json {
+                match serde_json::to_string_pretty(&report.to_json()) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("[audit] could not encode JSON report: {err}");
+                        return 1;
+                    }
+                }
+            } else {
+                report.print_human();
+            }
+            if report.ok() {
+                0
+            } else {
+                1
+            }
+        }
         Ok(Command::VerifyScreenshot { socket }) => {
             match crate::control::verify_screenshot_socket(&socket) {
                 Ok(stats) => {
@@ -749,6 +804,32 @@ mod tests {
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn audit_apk_flags_parse() {
+        assert_eq!(
+            parse_args(&args(&["audit-apk", "/tmp/base.apk"])).unwrap(),
+            Command::AuditApk {
+                path: std::path::PathBuf::from("/tmp/base.apk"),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["audit-apk", "--json", "lib/x86_64"])).unwrap(),
+            Command::AuditApk {
+                path: std::path::PathBuf::from("lib/x86_64"),
+                json: true,
+            }
+        );
+        assert!(parse_args(&args(&["audit-apk"])).is_err());
+        assert!(parse_args(&args(&["audit-apk", "a", "b"])).is_err());
+        assert!(parse_args(&args(&["audit-apk", "--bogus"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["audit-apk", "--help"])).unwrap(),
+            Command::Help
+        );
+        assert!(USAGE.contains("audit-apk <path> [--json]"));
     }
 
     #[test]

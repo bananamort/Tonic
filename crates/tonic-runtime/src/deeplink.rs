@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 use tonic_core::deeplink::{translate, Translated};
+
+use crate::roblox_abi::{resolve, HookId};
 pub use tonic_core::deeplink::{validate, JoinUrl};
 
 /// `com.roblox.universalapp.linking.JNIBaseUrlProtocol`.
@@ -67,23 +69,28 @@ pub fn deliver(lib: tonic_linker_sys::Library, url: &JoinUrl) -> Outcome {
     }
 
     let mut any_surface = false;
-    for (class, tag) in [
-        (BASE_URL, "JNIBaseUrlProtocol"),
-        (WEB_LOGIN, "JNIWebLoginProtocol"),
+    for (class, tag, init_hook, handle_hook) in [
+        (
+            BASE_URL,
+            "JNIBaseUrlProtocol",
+            HookId::JniBaseUrlProtocolInit,
+            HookId::JniBaseUrlProtocolMaybeHandleColdStartProtocolLaunch,
+        ),
+        (
+            WEB_LOGIN,
+            "JNIWebLoginProtocol",
+            HookId::JniWebLoginProtocolInit,
+            HookId::JniWebLoginProtocolMaybeHandleColdStartProtocolLaunch,
+        ),
     ] {
-        let init_sym = format!("Java_{}_init", class.replace('/', "_"));
-        if let Some(f) = lib.symbol(&init_sym) {
+        if let Some(f) = resolve(&lib, init_hook) {
             // SAFETY: `f` is the resolved protocol init export from libroblox.so.
             match unsafe { tonic_linker_sys::game_activity::protocol_init(f, class) } {
                 Ok(()) => println!("[deeplink] {tag}.init ok"),
                 Err(e) => println!("[deeplink] {tag}.init failed: {e}"),
             }
         }
-        let sym = format!(
-            "Java_{}_maybeHandleColdStartProtocolLaunch",
-            class.replace('/', "_")
-        );
-        let Some(f) = lib.symbol(&sym) else {
+        let Some(f) = resolve(&lib, handle_hook) else {
             println!("[deeplink] {tag}.maybeHandleColdStartProtocolLaunch is not exported");
             continue;
         };
@@ -121,10 +128,7 @@ pub fn deliver(lib: tonic_linker_sys::Library, url: &JoinUrl) -> Outcome {
         std::env::var_os("TONIC_DEEPLINK_COLD_PUBLISH").is_some(),
     );
     if hold {
-        if lib
-            .symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
-            .is_some()
-        {
+        if resolve(&lib, HookId::MessageBusPublishRaw).is_some() {
             any_surface = true;
         } else {
             println!("[deeplink] MessageBus.publishRaw is not exported by this build");
@@ -285,9 +289,8 @@ pub fn tick() {
         return;
     }
 
-    let launched = lib
-        .symbol("Java_com_roblox_universalapp_messagebus_MessageBus_getLastRaw")
-        .and_then(|f| read_last(f, GAME_LAUNCH));
+    let launched =
+        resolve(&lib, HookId::MessageBusGetLastRaw).and_then(|f| read_last(f, GAME_LAUNCH));
     if launched.is_none() && crate::game_launch::arrived() {
         println!(
             "[deeplink] the app shell asked to launch an experience; Game.launch reached the app-bridge subscriber"
@@ -305,8 +308,7 @@ pub fn tick() {
 }
 
 fn publish_url(lib: tonic_linker_sys::Library, url: &JoinUrl, phase: &str) -> bool {
-    let Some(publish) = lib.symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
-    else {
+    let Some(publish) = resolve(&lib, HookId::MessageBusPublishRaw) else {
         println!("[deeplink] MessageBus.publishRaw is not exported by this build");
         return false;
     };
@@ -487,7 +489,7 @@ fn escape_json(s: &str) -> String {
 }
 
 fn cold_start_flag(lib: tonic_linker_sys::Library) -> Option<bool> {
-    let f = lib.symbol("Java_com_roblox_engine_jni_NativeGLInterface_isColdStartDeeplinkToGame")?;
+    let f = resolve(&lib, HookId::IsColdStartDeeplinkToGame)?;
     // SAFETY: `f` is the resolved boolean getter export from libroblox.so.
     unsafe {
         tonic_linker_sys::game_activity::call_static_bare_bool(
@@ -499,30 +501,30 @@ fn cold_start_flag(lib: tonic_linker_sys::Library) -> Option<bool> {
 }
 
 fn probe(lib: tonic_linker_sys::Library) {
-    const GETTERS: [&str; 18] = [
-        "getProtocolName",
-        "getOpenURLId",
-        "getOpenURLRequestId",
-        "getOpenURLResponseId",
-        "getDetectURLId",
-        "getPendingURLId",
-        "getRegisterURLId",
-        "getIsURLRegisteredId",
-        "getIsURLRegisteredRequestId",
-        "getIsURLRegisteredResponseId",
-        "getHandleEngineURLId",
-        "getHandleLuaURLId",
-        "getHandlePlatformURLId",
-        "getUrlKey",
-        "getMatchedUrlKey",
-        "getAttributionUrlKey",
-        "getIsRegisteredKey",
-        "getSuccessKey",
+    const GETTERS: [HookId; 18] = [
+        HookId::JniLinkingGetProtocolName,
+        HookId::JniLinkingGetOpenUrlId,
+        HookId::JniLinkingGetOpenUrlRequestId,
+        HookId::JniLinkingGetOpenUrlResponseId,
+        HookId::JniLinkingGetDetectUrlId,
+        HookId::JniLinkingGetPendingUrlId,
+        HookId::JniLinkingGetRegisterUrlId,
+        HookId::JniLinkingGetIsUrlRegisteredId,
+        HookId::JniLinkingGetIsUrlRegisteredRequestId,
+        HookId::JniLinkingGetIsUrlRegisteredResponseId,
+        HookId::JniLinkingGetHandleEngineUrlId,
+        HookId::JniLinkingGetHandleLuaUrlId,
+        HookId::JniLinkingGetHandlePlatformUrlId,
+        HookId::JniLinkingGetUrlKey,
+        HookId::JniLinkingGetMatchedUrlKey,
+        HookId::JniLinkingGetAttributionUrlKey,
+        HookId::JniLinkingGetIsRegisteredKey,
+        HookId::JniLinkingGetSuccessKey,
     ];
     const LINKING: &str = "com/roblox/universalapp/linking/JNILinkingProtocol";
-    let prefix = format!("Java_{}_", LINKING.replace('/', "_"));
-    for name in GETTERS {
-        match lib.symbol(&format!("{prefix}{name}")) {
+    for hook in GETTERS {
+        let name = hook.spec().short_name();
+        match resolve(&lib, hook) {
             None => println!("[deeplink probe] {name}: not exported"),
             Some(f) => {
                 // SAFETY: resolved zero-argument string getter export.

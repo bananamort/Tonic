@@ -131,9 +131,10 @@ pub fn init_guest_tls_for_current_thread() {
 
 /// Size in bytes of Tonic's fixed aarch64 guest-TLS reserve.
 ///
-/// This is exported by the patched linker so bionic `pthread_attr_setstacksize`
-/// can translate an Android stack request to the larger host stack glibc needs
-/// without duplicating the reserve size in another crate.
+/// On aarch64 Linux this is exported by the patched linker so bionic
+/// `pthread_attr_setstacksize` and audit preflight share one source of truth.
+/// On x86_64 the linker does not compile the aarch64 TLS runtime, so this
+/// reports the same 256 KiB reserve constant for cross-architecture audits.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub fn guest_tls_reserve_size() -> usize {
     extern "C" {
@@ -142,6 +143,13 @@ pub fn guest_tls_reserve_size() -> usize {
     // SAFETY: returns the linker's compile-time reserve size and touches no
     // caller memory.
     unsafe { tonic_tls_reserve_size() }
+}
+
+/// Size of the fixed guest-TLS reserve when the host linker does not ship the
+/// aarch64 runtime (used by `audit-apk` to inspect aarch64 engines on x86_64).
+#[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+pub const fn guest_tls_reserve_size() -> usize {
+    256 * 1024
 }
 
 /// Register a virtual library: an soname that exists only as the symbol table

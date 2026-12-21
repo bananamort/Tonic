@@ -70,10 +70,11 @@ fn open_from_request(raw: &str) -> bool {
     false
 }
 
-pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) {
-    let Some(set) =
-        symbol("Java_com_roblox_universalapp_messagebus_MessageBus_setRequestHandlerRaw")
-    else {
+pub fn arm(lib: tonic_linker_sys::Library) {
+    let Some(set) = crate::roblox_abi::resolve(
+        &lib,
+        crate::roblox_abi::HookId::MessageBusSetRequestHandlerRaw,
+    ) else {
         println!("  linking: setRequestHandlerRaw is not exported; external links will not open");
         return;
     };
