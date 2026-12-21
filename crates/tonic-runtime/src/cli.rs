@@ -141,7 +141,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
 fn parse_audit_apk(iter: &mut ArgIter<'_>) -> Result<Command, String> {
     let mut path = None;
     let mut json = false;
-    while let Some(arg) = iter.next() {
+    for arg in iter.by_ref() {
         match arg.as_str() {
             "--json" => json = true,
             "-h" | "--help" => return Ok(Command::Help),

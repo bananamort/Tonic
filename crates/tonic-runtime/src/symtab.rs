@@ -18,7 +18,7 @@
 //! checked-in TSV, so an ordinary libc/libm import added by a new engine build
 //! still resolves from the host and a genuine gap is reported by name.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 
 use crate::elf::Binding;
@@ -689,7 +689,7 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
                 host_libc,
             )
             .unwrap_or((fallback_library(&class), *stub as *mut c_void, Source::Stub));
-            record_entry(&mut table, *symbol, library, address, source);
+            record_entry(&mut table, symbol, library, address, source);
         }
     } else {
         let known: BTreeMap<&'static str, *mut c_void> = SYMBOLS
@@ -880,6 +880,7 @@ fn find_entry<'a>(table: &'a SymbolTable, library: &str, symbol: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn classifies_khronos_by_shape_not_prefix() {
@@ -1256,8 +1257,6 @@ mod tests {
 
     #[test]
     fn safe_host_libc_is_disjoint_from_masked_overrides() {
-        use std::collections::BTreeSet;
-
         assert!(SAFE_HOST_LIBC.windows(2).all(|w| w[0] < w[1]), "sorted");
         let names: BTreeSet<&str> = SAFE_HOST_LIBC.iter().copied().collect();
         assert_eq!(names.len(), SAFE_HOST_LIBC.len(), "duplicate entries");

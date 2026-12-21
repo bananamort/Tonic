@@ -315,9 +315,7 @@ fn library_entry_parts(name: &str) -> Option<(&str, &str)> {
     if lib != "lib" || parts.next().is_some() {
         return None;
     }
-    if machine_for_abi(abi).is_none() {
-        return None;
-    }
+    machine_for_abi(abi)?;
     Some((abi, file))
 }
 
@@ -1034,7 +1032,7 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             for (name, bytes) in entries {
                 zip.start_file(*name, opts).unwrap();
-                zip.write_all(*bytes).unwrap();
+                zip.write_all(bytes).unwrap();
             }
             zip.finish().unwrap();
         }
