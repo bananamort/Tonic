@@ -294,6 +294,7 @@ SLresult slCreateEngine(SLObjectItf* pEngine, SLuint32 numOptions,
                         const SLInterfaceID* pInterfaceIds,
                         const SLboolean* pInterfaceRequired);
 uint64_t tonic_opensl_engines_created(void);
+uint64_t tonic_opensl_calls(void);
 
 #ifdef __cplusplus
 }

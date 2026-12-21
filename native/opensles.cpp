@@ -25,6 +25,7 @@ namespace {
 constexpr auto kCallbackInterval = std::chrono::milliseconds(5);
 
 std::atomic<uint64_t> g_engines_created{0};
+std::atomic<uint64_t> g_opensl_calls{0};
 
 SLInterfaceID_ g_engine{};
 SLInterfaceID_ g_play{};
@@ -871,6 +872,7 @@ extern "C" SLresult slCreateEngine(SLObjectItf* pEngine, SLuint32 numOptions,
                                     SLuint32 numInterfaces,
                                     const SLInterfaceID* pInterfaceIds,
                                     const SLboolean* pInterfaceRequired) {
+    g_opensl_calls.fetch_add(1, std::memory_order_relaxed);
     (void)numOptions;
     (void)pEngineOptions;
     if (pEngine == nullptr) return SL_RESULT_PARAMETER_INVALID;
@@ -897,6 +899,10 @@ extern "C" SLresult slCreateEngine(SLObjectItf* pEngine, SLuint32 numOptions,
 
 extern "C" uint64_t tonic_opensl_engines_created(void) {
     return g_engines_created.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t tonic_opensl_calls(void) {
+    return g_opensl_calls.load(std::memory_order_relaxed);
 }
 
 struct TonicAudioSymbol {

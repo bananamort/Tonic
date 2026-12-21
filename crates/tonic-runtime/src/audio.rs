@@ -13,3 +13,26 @@ pub fn backend_name() -> String {
 pub fn run_smoke() -> Result<NullAudioReport, String> {
     tonic_linker_sys::audio::run_smoke()
 }
+
+extern "C" {
+    fn tonic_aaudio_streams_opened() -> u64;
+    fn tonic_aaudio_streams_closed() -> u64;
+    fn tonic_fmod_supports_aaudio_calls() -> u64;
+    fn tonic_opensl_calls() -> u64;
+}
+
+/// Concise live-join diagnostic summary printed at engine shutdown.
+pub fn report_diagnostics() {
+    // SAFETY: each getter only loads a process-wide counter.
+    let (opened, closed, supports, opensles) = unsafe {
+        (
+            tonic_aaudio_streams_opened(),
+            tonic_aaudio_streams_closed(),
+            tonic_fmod_supports_aaudio_calls(),
+            tonic_opensl_calls(),
+        )
+    };
+    println!(
+        "[audio] aaudio opened={opened} closed={closed} supports_aaudio_calls={supports} opensles_calls={opensles}"
+    );
+}

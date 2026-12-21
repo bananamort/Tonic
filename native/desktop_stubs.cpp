@@ -16,11 +16,14 @@
 #include <jnivm.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
 
 extern "C" int tonic_audio_available(void);
+
+static std::atomic<uint64_t> g_fmod_supports_aaudio_calls{0};
 
 // Weak so the native CTest executables can link this archive without the Rust
 // runtime's central reporter. The runtime binary retains the definition.
@@ -53,6 +56,7 @@ public:
     }
 
     static jboolean supportsAAudio(ENV*, Class*) {
+        g_fmod_supports_aaudio_calls.fetch_add(1, std::memory_order_relaxed);
         return tonic_audio_available() ? JNI_TRUE : JNI_FALSE;
     }
 
@@ -199,3 +203,7 @@ void register_audio_classes(jnivm::ENV* env) {
 }
 
 }  // namespace cordial
+
+extern "C" uint64_t tonic_fmod_supports_aaudio_calls(void) {
+    return g_fmod_supports_aaudio_calls.load(std::memory_order_relaxed);
+}

@@ -12,6 +12,7 @@
 // On x86_64 the wrapper is exactly what it was in Cordial: one extra call and
 // one `if`, with tracing off by default behind `CORDIAL_TRACE_THREADS=1`.
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -85,6 +86,58 @@ void* guest_tls_start_trampoline(void* raw) {
     delete ctx;
     cordial_tls_init_thread();
     return fn(arg);
+}
+
+// Guest threads often request bionic-sized small stacks (FMOD's mixer thread
+// asks for tens of KiB). On aarch64 Tonic's 256 KiB thread_local guest-TLS
+// reserve is static TLS in this executable, so glibc rejects such a requested
+// stack with EINVAL before the thread starts. Retry once with a host-default
+// (at least 2 MiB) stack while keeping the guest's detach state; without this
+// FMOD's System::init fails with FMOD_ERR_INTERNAL on aarch64 only.
+int create_guest_thread(pthread_t* thread, const pthread_attr_t* attr,
+                        void* (*start_routine)(void*), void* arg) {
+    int rc = call_host_pthread_create(thread, attr, start_routine, arg);
+    if (rc != EINVAL) {
+        return rc;
+    }
+    pthread_attr_t fallback;
+    if (pthread_attr_init(&fallback) != 0) {
+        return rc;
+    }
+    bool ok = true;
+    int detach = PTHREAD_CREATE_JOINABLE;
+    if (attr != nullptr) {
+        if (pthread_attr_getdetachstate(attr, &detach) != 0) {
+            detach = PTHREAD_CREATE_JOINABLE;
+        }
+        ok = pthread_attr_setdetachstate(&fallback, detach) == 0;
+    }
+    size_t requested = 0;
+    if (ok && attr != nullptr && pthread_attr_getstacksize(attr, &requested) != 0) {
+        requested = 0;
+    }
+    size_t host_default = 0;
+    if (ok && pthread_attr_getstacksize(&fallback, &host_default) != 0) {
+        host_default = 0;
+    }
+    constexpr size_t kFallbackMinStack = 2U * 1024U * 1024U;
+    const size_t stack =
+        std::max(kFallbackMinStack, std::max(requested, host_default));
+    if (ok) {
+        ok = pthread_attr_setstacksize(&fallback, stack) == 0;
+    }
+    if (ok && attr != nullptr) {
+        size_t guard = 0;
+        if (pthread_attr_getguardsize(attr, &guard) == 0 &&
+            guard <= stack / 4) {
+            (void)pthread_attr_setguardsize(&fallback, guard);
+        }
+    }
+    if (ok) {
+        rc = call_host_pthread_create(thread, &fallback, start_routine, arg);
+    }
+    pthread_attr_destroy(&fallback);
+    return rc;
 }
 
 #endif
@@ -174,7 +227,11 @@ extern "C" int cordial_pthread_create(pthread_t* thread, const pthread_attr_t* a
     void* caller = __builtin_return_address(0);
     ThreadTraceCtx* ctx = new ThreadTraceCtx{
         start_routine, arg, (uintptr_t)caller, (uintptr_t)start_routine};
+#if defined(__aarch64__)
+    int rc = create_guest_thread(thread, attr, trampoline, ctx);
+#else
     int rc = call_host_pthread_create(thread, attr, trampoline, ctx);
+#endif
     if (rc != 0) {
         delete ctx;
     }

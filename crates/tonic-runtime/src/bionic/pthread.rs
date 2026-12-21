@@ -2146,6 +2146,55 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    fn small_bionic_stack_is_retried_with_a_host_safe_stack() {
+        extern "C" {
+            fn cordial_pthread_create(
+                thread: *mut c_ulong,
+                attr: *const c_void,
+                start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
+                arg: *mut c_void,
+            ) -> c_int;
+            fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int;
+        }
+
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn start(_: *mut c_void) -> *mut c_void {
+            RAN.store(1, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
+
+        let mut attr_storage = [0u64; 7];
+        let attr = attr_storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(attr_init(attr), 0);
+        // FMOD's mixer thread uses a bionic-sized stack below glibc's
+        // aarch64 TLS/guard minimum. 192 KiB is accepted by
+        // pthread_attr_setstacksize (above aarch64's PTHREAD_STACK_MIN) but
+        // rejected by pthread_create while Tonic's 256 KiB guest-TLS reserve
+        // is static TLS. The create path must retry with a host-safe stack
+        // rather than failing System::init.
+        const REQUESTED_STACK: usize = 192 * 1024;
+        assert_eq!(attr_setstacksize(attr, REQUESTED_STACK), 0);
+        RAN.store(0, Ordering::SeqCst);
+        let mut thread: c_ulong = 0;
+        // SAFETY: `attr` is live and initialised; `start` matches the
+        // signature and ignores its argument.
+        let rc = unsafe { cordial_pthread_create(&mut thread, attr, start, std::ptr::null_mut()) };
+        assert_eq!(
+            rc, 0,
+            "small bionic stack must fall back to a host-safe stack"
+        );
+        // SAFETY: `thread` was created above.
+        assert_eq!(unsafe { pthread_join(thread, std::ptr::null_mut()) }, 0);
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        // The original guest attr still reports the stack it was given.
+        let mut got: usize = 0;
+        assert_eq!(attr_getstacksize(attr, &mut got), 0);
+        assert_eq!(got, REQUESTED_STACK);
+        assert_eq!(attr_destroy(attr), 0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
     fn a_null_attr_is_refused_and_left_alone_by_pthread_create() {
         let null = std::ptr::null_mut::<c_void>();
         assert_eq!(attr_init(null), libc_einval());

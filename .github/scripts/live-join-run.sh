@@ -402,7 +402,7 @@ sanitize_line() {
     "[FLog"*|"[DFLog"*) return 1 ;;
   esac
   case "$line" in
-    "[tonic"*|"[engine]"*|"[boot]"*|"[graphics]"*|"[tuning]"*|"[perf]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
+    "[tonic"*|"[engine]"*|"[boot]"*|"[graphics]"*|"[tuning]"*|"[perf]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*|"[audio]"*)
       ;;
     *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
       ;;

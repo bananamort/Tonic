@@ -948,6 +948,7 @@ fn run_inner(
     crate::control::note_state("stopping");
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
+    crate::audio::report_diagnostics();
     if opt.report_unimplemented {
         crate::stubs::report();
         crate::unimplemented::report();
