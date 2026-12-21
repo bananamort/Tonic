@@ -12,11 +12,26 @@
 #include <cstring>
 #include <elf.h>
 #include <jni.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+// Bionic `struct addrinfo` layout (ai_canonname before ai_addr), as
+// `native/netdb_compat.cpp` produces and Roblox expects.
+struct TestBionicAddrinfo {
+    int ai_flags;
+    int ai_family;
+    int ai_socktype;
+    int ai_protocol;
+    socklen_t ai_addrlen;
+    char* ai_canonname;
+    struct sockaddr* ai_addr;
+    struct TestBionicAddrinfo* ai_next;
+};
 
 static_assert(sizeof(char) == 1, "char must be one byte");
 #if defined(__aarch64__)
@@ -44,6 +59,11 @@ int cordial_set_init_params(void* fn, const char* assets, int width, int height,
 size_t cordial_build_user_agent(char* buf, size_t n);
 void cordial_set_display_size(int width, int height);
 int tonic_set_engine_version(const char* version);
+int cordial_getaddrinfo(const char* node, const char* service,
+                        const TestBionicAddrinfo* hints,
+                        TestBionicAddrinfo** res);
+void cordial_freeaddrinfo(TestBionicAddrinfo* info);
+struct hostent* cordial_gethostbyname(const char* name);
 }
 
 namespace {
@@ -215,8 +235,11 @@ std::string jni_string(JNIEnv* env, jobject value) {
 
 struct InitCapture {
     std::string user_agent;
+    std::string build_variant;
     bool is_tablet = false;
     std::string os_version;
+    std::string app_version;
+    std::string app_build_variant;
     std::string device_name;
     std::string manufacturer;
     std::string device_sku;
@@ -251,6 +274,9 @@ void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
     jobject ua = env->GetObjectField(
         params, field_id(init_cls, "userAgent", "Ljava/lang/String;"));
     g_capture.user_agent = jni_string(env, ua);
+    g_capture.build_variant =
+        jni_string(env, env->GetObjectField(
+                            params, field_id(init_cls, "buildVariant", "Ljava/lang/String;")));
     g_capture.is_tablet =
         env->GetBooleanField(params, field_id(init_cls, "isTablet", "Z")) != JNI_FALSE;
 
@@ -262,6 +288,12 @@ void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
     g_capture.os_version =
         jni_string(env, env->GetObjectField(
                             dev, field_id(dev_cls, "osVersion", "Ljava/lang/String;")));
+    g_capture.app_version =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "appVersion", "Ljava/lang/String;")));
+    g_capture.app_build_variant =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "appBuildVariant", "Ljava/lang/String;")));
     g_capture.device_name =
         jni_string(env, env->GetObjectField(
                             dev, field_id(dev_cls, "deviceName", "Ljava/lang/String;")));
@@ -406,6 +438,7 @@ int main() {
         assert(current_ua().find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
                std::string::npos);
         (void)unsetenv("CORDIAL_ENGINE_VERSION");
+        assert(tonic_set_engine_version("2.734.0.917") == 0);
 
         TonicDeviceProfile bad = fixture_to_c(kProfiles[0]);
         bad.android_release = "13";
@@ -439,13 +472,14 @@ int main() {
 
         const std::string sdk = std::to_string(fixture.sdk_int);
         const std::string form = fixture.form_factor == 1 ? "Tablet" : "Phone";
+        const std::string app = "2.734.917";
         const std::string ua = current_ua();
         assert(ua == g_capture.user_agent);
         assert(ua.find(std::string(fixture.manufacturer) + " " + fixture.model + "; " +
                        fixture.android_release) != std::string::npos);
-        assert(ua.find("ROBLOX Android App 0.0.0 " + form +
-                       " Hybrid() GooglePlayStore RobloxApp/0.0.0 "
-                       "(GlobalDist; GooglePlayStore)") != std::string::npos);
+        assert(ua.find("ROBLOX Android App " + app + " " + form +
+                       " Hybrid() GooglePlayStore RobloxApp/" + app +
+                       " (GlobalDist; GooglePlayStore)") != std::string::npos);
         assert(ua.find("Cordial") == std::string::npos);
         assert(ua.find("Windows 11 PC") == std::string::npos);
         const std::string resolution =
@@ -456,6 +490,9 @@ int main() {
 
         // DeviceParams.
         assert(g_capture.os_version == sdk);
+        assert(g_capture.app_version == app);
+        assert(g_capture.app_build_variant == "googleProdRelease");
+        assert(g_capture.build_variant == "googleProdRelease");
         assert(g_capture.device_name == fixture.model);
         assert(g_capture.manufacturer == fixture.manufacturer);
         assert(g_capture.device_sku == fixture.device_sku);
@@ -496,6 +533,8 @@ int main() {
             return jni_string(env, env->GetObjectField(dsp, id));
         };
         assert(dsp_string("osVersion") == sdk);
+        assert(dsp_string("appVersion") == app);
+        assert(dsp_string("appBuildVariant") == "googleProdRelease");
         assert(dsp_string("deviceName") == fixture.model);
         assert(dsp_string("manufacturer") == fixture.manufacturer);
         assert(dsp_string("deviceSku") == fixture.device_sku);
@@ -537,6 +576,7 @@ int main() {
     }
     const TonicDeviceProfile reset_profile = fixture_to_c(kProfiles[0]);
     assert(tonic_set_device_profile(&reset_profile) == 0);
+    assert(tonic_set_engine_version("") == 0);
 
     {
         // CORDIAL_DPI_SCALE remains an explicit PlatformParams.dpiScale
@@ -685,6 +725,29 @@ int main() {
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     assert(tp != 0);
 #endif
+
+    // Crash/backtrace upload hosts are refused before resolution, with
+    // bionic's EAI_NONAME (8) for getaddrinfo and HOST_NOT_FOUND for
+    // gethostbyname; matching is case-insensitive and covers subdomains and
+    // trailing dots.
+    for (const char* host : {
+             "crashes.rbxinfra.com",
+             "CRASHES.RBXINFRA.COM",
+             "upload.crashes.rbxinfra.com",
+             "crashes.rbxinfra.com.",
+             "backtrace.rbx.com",
+             "foo.backtrace.rbx.com.",
+             "backtrace.io",
+             "BACKTRACE.IO.",
+         }) {
+        TestBionicAddrinfo* results =
+            reinterpret_cast<TestBionicAddrinfo*>(static_cast<uintptr_t>(1));
+        assert(cordial_getaddrinfo(host, "443", nullptr, &results) == 8);
+        assert(results == nullptr);
+        h_errno = 0;
+        assert(cordial_gethostbyname(host) == nullptr);
+        assert(h_errno == HOST_NOT_FOUND);
+    }
 
     // UTF-8 input decoding (used for Wayland and X11 key events) must mask
     // high-bit bytes as unsigned. On aarch64 char is already unsigned, while

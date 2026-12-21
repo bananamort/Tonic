@@ -165,21 +165,7 @@ static std::string build_user_agent() {
     // client puts in its User-Agent is three (2.732.1043 for engine
     // 2.732.0.1043), dropping the third. Derived rather than hardcoded, so it
     // cannot go stale across an APK update.
-    std::string app = "0.0.0";
-    const std::string ver = tonic::engine_version();
-    if (!ver.empty()) {
-        std::vector<std::string> parts;
-        size_t start = 0;
-        for (size_t i = 0; i <= ver.size(); ++i) {
-            if (i == ver.size() || ver[i] == '.') {
-                parts.push_back(ver.substr(start, i - start));
-                start = i + 1;
-            }
-        }
-        if (parts.size() == 4) {
-            app = parts[0] + "." + parts[1] + "." + parts[3];
-        }
-    }
+    const std::string app = tonic::app_version();
 
     const std::string width = std::to_string(g_width);
     const std::string height = std::to_string(g_height);
@@ -1338,8 +1324,9 @@ public:
     static std::shared_ptr<DeviceParams> Create(ENV* env, int width, int height) {
         const TonicDeviceProfile& profile = tonic::device_profile();
         auto p = std::make_shared<DeviceParams>();
-        p->appBuildVariant = S("release");
-        p->appVersion = S("");
+        p->appBuildVariant = S("googleProdRelease");
+        const std::string app_version = tonic::app_version();
+        p->appVersion = S(app_version.c_str());
         p->country = S("US");
         p->deviceName = S(profile.model);
         p->deviceSku = S(profile.device_sku);
@@ -1520,7 +1507,7 @@ public:
         // this client's engine logged it without the slash (#2); with the slash
         // the `The base url is` line matches the capture.
         p->baseURL = S(kBaseUrl);
-        p->buildVariant = S("release");
+        p->buildVariant = S("googleProdRelease");
         // See `build_user_agent`. The literal that used to be here was
         // invented, and the comment beside it claimed the opposite.
         //

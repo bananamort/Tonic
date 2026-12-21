@@ -42,6 +42,98 @@ static ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static LEAVE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Mocktail caps the pending launch queue at 8 and acknowledges duplicates
+/// without queueing them again.
+const MAX_PENDING_LAUNCHES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Enqueued,
+    Duplicate,
+    Full,
+}
+
+fn enqueue_pending(pending: &mut Vec<String>, payload: &str) -> EnqueueOutcome {
+    if pending.iter().any(|queued| queued == payload) {
+        return EnqueueOutcome::Duplicate;
+    }
+    if pending.len() >= MAX_PENDING_LAUNCHES {
+        return EnqueueOutcome::Full;
+    }
+    pending.push(payload.to_owned());
+    EnqueueOutcome::Enqueued
+}
+
+#[derive(Default)]
+struct LeaveState {
+    handled: bool,
+}
+
+impl LeaveState {
+    const fn new() -> Self {
+        Self { handled: false }
+    }
+
+    fn reset(&mut self) {
+        self.handled = false;
+    }
+
+    fn claim(&mut self) -> bool {
+        if self.handled {
+            return false;
+        }
+        self.handled = true;
+        true
+    }
+}
+
+static LEAVE_STATE: Mutex<LeaveState> = Mutex::new(LeaveState::new());
+static ACTIVE_LAUNCH: Mutex<Option<String>> = Mutex::new(None);
+
+fn clear_active_launch() {
+    *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn active_launch_matches(json: &str) -> bool {
+    ACTIVE_LAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(json)
+}
+
+fn claim_leave_once() -> bool {
+    let claimed = LEAVE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim();
+    if claimed {
+        clear_active_launch();
+    }
+    claimed
+}
+
+fn reset_leave_state() {
+    LEAVE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
+}
+
+/// A joining/joined log transition or a dispatched launch begins a new game
+/// session, so a later leave must be able to run cleanup again.
+pub(crate) fn note_join() {
+    reset_leave_state();
+}
+
+/// A log-detected disconnect ends the active launch even when the shell never
+/// delivers `gameDidLeave`. Clearing the active payload lets a rejoin to the
+/// same place dispatch again, while leaving the leave-cleanup guard untouched
+/// so the next real leave still runs once.
+pub(crate) fn note_disconnected() {
+    clear_active_launch();
+}
+
 /// A server-targeted or private-server launch requested through the control
 /// socket. Codes are credentials and are never logged.
 #[derive(Clone, PartialEq, Eq)]
@@ -111,11 +203,29 @@ extern "C" fn on_launch(json: *const c_char) {
         println!("[launch] {GAME_LAUNCH} published with a null payload");
         return;
     };
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(raw.to_string_lossy().into_owned());
-    ARRIVED.store(true, std::sync::atomic::Ordering::Release);
+    let payload = raw.to_string_lossy().into_owned();
+    if active_launch_matches(&payload) {
+        println!(
+            "[launch] duplicate active {GAME_LAUNCH} ignored ({} bytes)",
+            payload.len()
+        );
+        return;
+    }
+    let outcome = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        enqueue_pending(&mut pending, &payload)
+    };
+    match outcome {
+        EnqueueOutcome::Enqueued => ARRIVED.store(true, std::sync::atomic::Ordering::Release),
+        EnqueueOutcome::Duplicate => println!(
+            "[launch] duplicate queued {GAME_LAUNCH} ignored ({} bytes)",
+            payload.len()
+        ),
+        EnqueueOutcome::Full => println!(
+            "[launch] pending {GAME_LAUNCH} queue full ({MAX_PENDING_LAUNCHES}); ignored ({} bytes)",
+            payload.len()
+        ),
+    }
 }
 
 pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>, assets: &str, width: i32, height: i32) {
@@ -332,9 +442,14 @@ pub fn tick() {
         }
     }
     if LEAVE.swap(false, std::sync::atomic::Ordering::Acquire) {
-        leave();
-        if LEAVE_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            end_session();
+        let explicit = LEAVE_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if claim_leave_once() {
+            leave();
+            if explicit {
+                end_session();
+            }
+        } else {
+            println!("[launch] duplicate leave request ignored");
         }
     }
     let target = JOIN.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -350,6 +465,10 @@ pub fn tick() {
                 let lib = LIVE_LIB.lock().ok().and_then(|g| *g);
                 match lib {
                     Some(lib) => {
+                        // An explicit control-socket rejoin must be able to
+                        // publish the same place again even when the previous
+                        // launch is still marked active.
+                        clear_active_launch();
                         if let Err(e) = publish_game_launch(lib, &payload) {
                             println!("[launch] could not publish {GAME_LAUNCH}: {e}");
                         }
@@ -404,6 +523,10 @@ fn left() {
         return;
     }
     let Some(armed) = ARMED.get() else { return };
+    if !claim_leave_once() {
+        println!("[launch] duplicate game-left callback ignored");
+        return;
+    }
     println!("[launch] game left; ending session and returning app surface");
     session(armed, &[2, 3]);
     leave();
@@ -472,6 +595,10 @@ fn leave() {
 
 fn start(json: &str) {
     let Some(armed) = ARMED.get() else { return };
+    if active_launch_matches(json) {
+        println!("[launch] duplicate active {GAME_LAUNCH} ignored");
+        return;
+    }
     let (fields, carried, dropped) = match parse(json) {
         Ok(p) => p,
         Err(why) => {
@@ -503,6 +630,8 @@ fn start(json: &str) {
         )
     } {
         Ok(rc) => {
+            reset_leave_state();
+            *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(json.to_owned());
             println!("[launch] nativeAppBridgeV2StartGameWithParam -> {rc}");
             if lifecycle() {
                 session(armed, &[0, 1]);
@@ -592,6 +721,100 @@ pub(crate) fn parse(json: &str) -> Result<(StartGame, Vec<String>, Vec<String>),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn disconnect_and_explicit_rejoin_clear_the_active_launch_without_claiming_leave() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = r#"{"placeId":1818}"#;
+        clear_active_launch();
+        reset_leave_state();
+        PENDING.lock().unwrap().clear();
+        *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload.to_owned());
+
+        // While active, the same payload is still rejected as a duplicate.
+        assert!(active_launch_matches(payload));
+        let payload_c = CString::new(payload).unwrap();
+        on_launch(payload_c.as_ptr());
+        assert!(
+            PENDING.lock().unwrap().is_empty(),
+            "duplicate active launch must not be queued"
+        );
+
+        // A disconnect clears the active launch without consuming leave cleanup.
+        note_disconnected();
+        assert!(!active_launch_matches(payload));
+        on_launch(payload_c.as_ptr());
+        assert_eq!(
+            PENDING.lock().unwrap().as_slice(),
+            &[payload.to_owned()],
+            "same place launch is accepted after a disconnect"
+        );
+        assert!(claim_leave_once(), "disconnect did not claim leave cleanup");
+        assert!(!claim_leave_once(), "duplicate leave cleanup stays ignored");
+
+        // An explicit control-socket rejoin clears the guard before publishing.
+        reset_leave_state();
+        PENDING.lock().unwrap().clear();
+        *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload.to_owned());
+        assert!(active_launch_matches(payload));
+        clear_active_launch();
+        on_launch(payload_c.as_ptr());
+        assert_eq!(
+            PENDING.lock().unwrap().as_slice(),
+            &[payload.to_owned()],
+            "explicit rejoin publishes the same payload again"
+        );
+        assert!(
+            claim_leave_once(),
+            "a rejoin leaves leave cleanup available again"
+        );
+        assert!(!claim_leave_once());
+
+        PENDING.lock().unwrap().clear();
+        clear_active_launch();
+        reset_leave_state();
+        ARRIVED.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn pending_launches_are_deduplicated_and_capped_at_eight() {
+        let mut pending = Vec::new();
+        assert_eq!(
+            enqueue_pending(&mut pending, r#"{"placeId":1818}"#),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_pending(&mut pending, r#"{"placeId":1818}"#),
+            EnqueueOutcome::Duplicate
+        );
+        assert_eq!(pending.len(), 1);
+        for place in 2..=8 {
+            assert_eq!(
+                enqueue_pending(&mut pending, &format!(r#"{{"placeId":{place}}}"#)),
+                EnqueueOutcome::Enqueued
+            );
+        }
+        assert_eq!(pending.len(), MAX_PENDING_LAUNCHES);
+        assert_eq!(
+            enqueue_pending(&mut pending, r#"{"placeId":9}"#),
+            EnqueueOutcome::Full
+        );
+        assert_eq!(pending.len(), MAX_PENDING_LAUNCHES);
+        assert_eq!(pending[0], r#"{"placeId":1818}"#);
+        assert_eq!(pending[7], r#"{"placeId":8}"#);
+    }
+
+    #[test]
+    fn leave_cleanup_is_claimed_once_until_a_new_join_resets_it() {
+        let mut state = LeaveState::new();
+        assert!(state.claim());
+        assert!(!state.claim(), "duplicate leave callback is ignored");
+        state.reset();
+        assert!(state.claim(), "a rejoin can leave again");
+        assert!(!state.claim());
+    }
 
     #[test]
     fn the_deep_link_payload_is_carried_whole() {

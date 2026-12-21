@@ -127,6 +127,7 @@ if(TONIC_BUILD_NATIVE_TESTS)
     tonic_jni_shim
     tonic_elf_probe
     tonic_egl_headless
+    tonic_liblog
     z
     dl
     pthread)

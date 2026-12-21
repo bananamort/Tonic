@@ -234,6 +234,26 @@ fn close_on_leave_for(v: Option<&str>) -> bool {
     matches!(v, Some("1") | Some("true") | Some("yes"))
 }
 
+/// How a log event changes the coarse control state. Disconnects are
+/// transient state changes that preserve the active place; a rejoin moves
+/// through `joining`/`in_game` and resets any previous disconnected/idle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityChange {
+    Activity(&'static str, Option<u64>),
+    State(&'static str),
+    None,
+}
+
+fn activity_change(event: &Event) -> ActivityChange {
+    match event {
+        Event::Joined { place_id, .. } => ActivityChange::Activity("in_game", Some(*place_id)),
+        Event::Joining { place_id, .. } => ActivityChange::Activity("joining", Some(*place_id)),
+        Event::Left => ActivityChange::Activity("idle", None),
+        Event::Disconnected(_) => ActivityChange::State("disconnected"),
+        Event::Server { .. } | Event::SettingsRefreshed => ActivityChange::None,
+    }
+}
+
 /// Poll the engine log once and act on whatever it said. Called every pump
 /// housekeeping tick.
 pub fn poll() {
@@ -241,7 +261,7 @@ pub fn poll() {
     let mut guard = WATCHER.lock().unwrap_or_else(|e| e.into_inner());
     let watcher = guard.get_or_insert_with(|| Watcher::new(logs_dir()));
     for event in watcher.poll() {
-        match event {
+        match &event {
             Event::SettingsRefreshed => {
                 println!("[game] settings refresh observed");
                 crate::flag_reapply::note_engine_refresh();
@@ -252,18 +272,17 @@ pub fn poll() {
                 user_id: _,
             } => {
                 println!("[game] joined place {place_id} (universe {universe_id})");
-                crate::control::note_activity("in_game", Some(place_id));
+                crate::game_launch::note_join();
             }
             Event::Joining { job_id, place_id } => {
                 println!("[game] joining server {job_id} of place {place_id}");
-                crate::control::note_activity("joining", Some(place_id));
+                crate::game_launch::note_join();
             }
             Event::Server { address, port } => {
                 println!("[game] server {address}:{port}");
             }
             Event::Left => {
                 println!("[game] left experience");
-                crate::control::note_activity("idle", None);
                 if close_on_leave() {
                     println!("[game] TONIC_CLOSE_ON_LEAVE set; closing");
                     crate::android::looper::request_quit();
@@ -271,8 +290,15 @@ pub fn poll() {
             }
             Event::Disconnected(reason) => {
                 println!("[game] disconnected: {reason}");
-                crate::control::note_state("disconnected");
+                crate::game_launch::note_disconnected();
             }
+        }
+        match activity_change(&event) {
+            ActivityChange::Activity(state, place_id) => {
+                crate::control::note_activity(state, place_id);
+            }
+            ActivityChange::State(state) => crate::control::note_state(state),
+            ActivityChange::None => {}
         }
     }
 }
@@ -367,6 +393,43 @@ mod tests {
         assert_eq!(parse_disconnect(websocket), None);
         assert_eq!(parse_disconnect(LEAVE), None);
         assert_eq!(parse_disconnect(""), None);
+    }
+
+    #[test]
+    fn a_disconnect_is_transient_while_leave_and_rejoin_transition_cleanly() {
+        let disconnected = Event::Disconnected("Client:Disconnect".into());
+        assert_eq!(
+            activity_change(&disconnected),
+            ActivityChange::State("disconnected")
+        );
+        let joining = Event::Joining {
+            job_id: "3182c122-8e1c-4f50-b0ac-6fb67ba0082f".into(),
+            place_id: 1818,
+        };
+        assert_eq!(
+            activity_change(&joining),
+            ActivityChange::Activity("joining", Some(1818))
+        );
+        let joined = Event::Joined {
+            place_id: 1818,
+            universe_id: 9,
+            user_id: 123,
+        };
+        assert_eq!(
+            activity_change(&joined),
+            ActivityChange::Activity("in_game", Some(1818))
+        );
+        assert_eq!(
+            activity_change(&Event::Left),
+            ActivityChange::Activity("idle", None)
+        );
+        let client =
+            "2026-08-31T03:14:53.338Z,194.338837,bf08c6c0,6,Info [DFLog::NetworkClient] Client:Disconnect";
+        assert_eq!(
+            parse_disconnect(client).as_deref(),
+            Some("Client:Disconnect")
+        );
+        assert_eq!(parse_line(client), None);
     }
 
     #[test]

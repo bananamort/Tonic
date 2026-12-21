@@ -203,11 +203,11 @@ fn null_audio_shim_handles_aaudio_and_opensl() {
     assert_eq!(report.aaudio.channels, 2);
     assert_eq!(report.aaudio.format, 2);
     assert_eq!(report.aaudio.frames_per_burst, 1024);
-    assert_eq!(report.aaudio.buffer_capacity, 1024);
+    assert_eq!(report.aaudio.buffer_capacity, 9216);
     assert_eq!(report.aaudio.input_read_frames, 480);
     assert!(report.aaudio.input_all_zero);
-    assert_eq!(report.aaudio.streams_opened, 2);
-    assert_eq!(report.aaudio.streams_closed, 2);
+    assert_eq!(report.aaudio.streams_opened, 3);
+    assert_eq!(report.aaudio.streams_closed, 3);
     assert!(report.opensl.engine_realized);
     assert!(report.opensl.output_mix_created);
     assert!(report.opensl.audio_player_created);

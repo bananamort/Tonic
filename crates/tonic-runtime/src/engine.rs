@@ -492,6 +492,21 @@ fn run_inner(
         }
     }
 
+    // Mocktail sets base/api URLs early so the engine's service URLs are
+    // absolute instead of resolving `https://apis/`-style bare origins. The
+    // second argument is api.roblox.com rather than a second copy of the web
+    // origin (Cordial's wrong-second-argument run broke sign-in).
+    let base_url_args = ["https://www.roblox.com/", "https://api.roblox.com/"];
+    match call_static_strings_native(
+        lib,
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseUrl",
+        SETTINGS_CLASS,
+        &base_url_args,
+    ) {
+        Ok(()) => println!("[engine] nativeSetBaseUrl ok (early)"),
+        Err(e) => println!("[engine] nativeSetBaseUrl failed (early): {e}"),
+    }
+
     let Some(init_native) =
         lib.symbol("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode")
     else {
@@ -933,6 +948,7 @@ fn run_inner(
     crate::control::note_state("stopping");
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
+    crate::audio::report_diagnostics();
     if opt.report_unimplemented {
         crate::stubs::report();
         crate::unimplemented::report();

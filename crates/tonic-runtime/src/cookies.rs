@@ -8,7 +8,7 @@ use crate::secret_file;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub use tonic_linker_sys::game_activity::Jar;
@@ -29,6 +29,13 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 static OBSERVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static INJECTED: Mutex<Option<(String, Jar)>> = Mutex::new(None);
+/// Set by an explicit sign-out so a later flush or restore cannot resurrect
+/// cookies from the signed-out session. Cleared when a new login is observed.
+static SIGNED_OUT: AtomicBool = AtomicBool::new(false);
+/// Serialises cookie-file persistence with sign-out, and lets an in-flight
+/// flush detect that a sign-out happened while it was querying the engine.
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+static SIGN_OUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn path_for(dir: &Path) -> PathBuf {
     dir.join(FILE)
@@ -82,6 +89,7 @@ pub fn set_injected_cookie(value: &str) -> Result<(), String> {
     if let Ok(mut set) = OBSERVED.lock() {
         set.insert(INJECTED_HOST.to_string());
     }
+    note_login();
     Ok(())
 }
 
@@ -220,14 +228,39 @@ pub fn save(dir: &Path, records: &[(String, Jar)]) -> std::io::Result<()> {
     secret_file::save(dir, FILE, &body)
 }
 
+/// Remove the saved session and discard every in-memory cookie record so a
+/// later periodic/shutdown flush cannot write a signed-out session back out.
 pub fn erase(dir: &Path) -> std::io::Result<()> {
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SIGNED_OUT.store(true, Ordering::Release);
+    SIGN_OUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    DIRTY.store(false, Ordering::Release);
+    if let Ok(mut injected) = INJECTED.lock() {
+        *injected = None;
+    }
+    if let Ok(mut observed) = OBSERVED.lock() {
+        observed.clear();
+    }
     secret_file::erase(dir, FILE)
+}
+
+/// A fresh login re-enables cookie persistence after an earlier sign-out.
+pub fn note_login() {
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SIGNED_OUT.store(false, Ordering::Release);
+}
+
+/// Whether a flush that started at `epoch` has been overtaken by a sign-out.
+/// Checked under [`PERSIST_LOCK`] immediately before saving so a flush already
+/// querying the engine cannot write the signed-out session back to disk.
+fn flush_superseded(epoch: u64) -> bool {
+    SIGNED_OUT.load(Ordering::Acquire) || SIGN_OUT_EPOCH.load(Ordering::Acquire) != epoch
 }
 
 const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn flush_if_dirty() {
-    if !enabled() {
+    if !enabled() || SIGNED_OUT.load(Ordering::Acquire) {
         return;
     }
     if DIRTY.swap(false, Ordering::AcqRel) {
@@ -252,7 +285,8 @@ pub fn flush_if_dirty() {
 }
 
 pub fn flush(reason: &str) {
-    if !enabled() {
+    let epoch = SIGN_OUT_EPOCH.load(Ordering::Acquire);
+    if !enabled() || flush_superseded(epoch) {
         return;
     }
     let native = PULL.load(Ordering::Acquire);
@@ -303,6 +337,11 @@ pub fn flush(reason: &str) {
         return;
     }
     let dir = crate::profile::active();
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if flush_superseded(epoch) {
+        println!("[cookies] {reason}: sign-out happened while flushing; not saved");
+        return;
+    }
     match save(&dir, &records) {
         Ok(()) => {
             let bytes: usize = records.iter().map(|(_, j)| j.len()).sum();
@@ -321,12 +360,17 @@ pub fn flush(reason: &str) {
 /// # Safety
 /// `set_native` must be the exported `nativeSetMultipleCookies` static native.
 pub unsafe fn restore(set_native: *mut std::ffi::c_void) -> usize {
-    let mut records = if enabled() {
+    let signed_out = SIGNED_OUT.load(Ordering::Acquire);
+    let mut records = if enabled() && !signed_out {
         load(&crate::profile::active())
     } else {
         Vec::new()
     };
-    let injected = INJECTED.lock().ok().and_then(|g| g.clone());
+    let injected = if signed_out {
+        None
+    } else {
+        INJECTED.lock().ok().and_then(|g| g.clone())
+    };
     if let Some((host, jar)) = injected {
         records.retain(|(h, _)| h != &host);
         records.push((host, jar));
@@ -387,6 +431,9 @@ pub unsafe fn restore(set_native: *mut std::ffi::c_void) -> usize {
     }
     restored
 }
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Push an extra cookie set lazily used only by tests and diagnostics.
 #[allow(dead_code)]
@@ -505,6 +552,45 @@ mod tests {
             ".roblox.com\tTRUE\t/\tTRUE\t2147483647\t.ROBLOSECURITY\tDUMMY".into(),
         );
         assert_eq!(to_settable(&jar), ".ROBLOSECURITY=DUMMY");
+    }
+
+    #[test]
+    fn erasing_a_session_clears_in_memory_state_and_blocks_restore() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("logout-state");
+        save(
+            &dir,
+            &[(
+                "roblox.com".into(),
+                Jar::from_stored(".ROBLOSECURITY=DUMMY".into()),
+            )],
+        )
+        .unwrap();
+        set_injected_cookie("DUMMY").unwrap();
+        let host = std::ffi::CString::new("apis.roblox.com").unwrap();
+        // SAFETY: `host` is a live NUL-terminated string for this call.
+        unsafe { observe_host(host.as_ptr()) };
+        DIRTY.store(true, Ordering::Release);
+
+        erase(&dir).unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert!(load(&dir).is_empty());
+        assert!(INJECTED.lock().unwrap().is_none());
+        assert!(OBSERVED.lock().unwrap().is_empty());
+        assert!(!DIRTY.load(Ordering::Acquire));
+        assert!(SIGNED_OUT.load(Ordering::Acquire));
+        // SAFETY: a null setter is never dereferenced because restore has no
+        // records left to hand the engine.
+        assert_eq!(unsafe { restore(std::ptr::null_mut()) }, 0);
+
+        // A flush that started before the sign-out must stay rejected even
+        // after a fresh login clears the signed-out flag.
+        let stale_epoch = SIGN_OUT_EPOCH.load(Ordering::Acquire).wrapping_sub(1);
+        note_login();
+        assert!(!SIGNED_OUT.load(Ordering::Acquire));
+        assert!(flush_superseded(stale_epoch));
+        assert!(!flush_superseded(SIGN_OUT_EPOCH.load(Ordering::Acquire)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

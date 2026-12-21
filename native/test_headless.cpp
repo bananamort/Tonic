@@ -657,11 +657,29 @@ void test_aaudio() {
     assert(AAudioStream_getChannelCount(output) == 2);
     assert(AAudioStream_getFormat(output) == AAUDIO_FORMAT_PCM_FLOAT);
     assert(AAudioStream_getFramesPerBurst(output) == 1024);
-    assert(AAudioStream_getBufferCapacityInFrames(output) == 1024);
+    assert(AAudioStream_getBufferCapacityInFrames(output) == 9216);
+    assert(AAudioStream_getBufferSizeInFrames(output) == 9216);
     assert(AAudioStream_getState(output) == AAUDIO_STREAM_STATE_OPEN);
-    assert(AAudioStream_setBufferSizeInFrames(output, 512) == 1024);
+    assert(AAudioStream_setBufferSizeInFrames(output, 512) == 512);
+    assert(AAudioStream_getBufferSizeInFrames(output) == 512);
+    assert(AAudioStream_setBufferSizeInFrames(output, 0) == 1);
+    assert(AAudioStream_getBufferSizeInFrames(output) == 1);
+    assert(AAudioStream_setBufferSizeInFrames(output, 20000) == 9216);
+    assert(AAudioStream_getBufferSizeInFrames(output) == 9216);
+    aaudio_stream_state_t next_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    assert(AAudioStream_waitForStateChange(output, AAUDIO_STREAM_STATE_OPEN,
+                                           &next_state, 0) == AAUDIO_ERROR_TIMEOUT);
+    assert(next_state == AAUDIO_STREAM_STATE_OPEN);
+    next_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    assert(AAudioStream_waitForStateChange(
+               output, AAUDIO_STREAM_STATE_UNINITIALIZED, &next_state, 0) == AAUDIO_OK);
+    assert(next_state == AAUDIO_STREAM_STATE_OPEN);
     assert(AAudioStream_requestStart(output) == AAUDIO_OK);
     assert(AAudioStream_getState(output) == AAUDIO_STREAM_STATE_STARTED);
+    next_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    assert(AAudioStream_waitForStateChange(output, AAUDIO_STREAM_STATE_OPEN,
+                                           &next_state, 0) == AAUDIO_OK);
+    assert(next_state == AAUDIO_STREAM_STATE_STARTED);
     assert(AAudioStream_getXRunCount(output) == 0);
     assert(AAudioStream_requestPause(output) == AAUDIO_OK);
     assert(AAudioStream_getState(output) == AAUDIO_STREAM_STATE_PAUSED);

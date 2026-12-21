@@ -225,13 +225,15 @@ fn publish(id: &Identity) {
 /// # Safety
 /// `data`, if non-null, must be a NUL-terminated C string valid for this call.
 pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
-    // Before the identity gate: a link held for the sign-in (#151) needs to
-    // know the shell signed in whether or not this module is keeping the
-    // identity.
-    if !data.is_null() {
-        crate::deeplink::note_sign_in();
+    if data.is_null() {
+        return;
     }
-    if data.is_null() || !enabled() {
+    // Before the identity gate: cookie persistence and a link held for sign-in
+    // (#151) both need to know the shell signed in, whether or not this module
+    // is keeping the identity.
+    crate::cookies::note_login();
+    crate::deeplink::note_sign_in();
+    if !enabled() {
         return;
     }
     // SAFETY: the C side passes a NUL-terminated buffer valid for the call.
@@ -260,8 +262,14 @@ pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
     }
 }
 
-pub extern "C" fn observe_logout() {
-    ENGINE_DID_LOG_IN.store(false, Ordering::Release);
+/// Everything an explicit sign-out removes from disk and in-memory state.
+fn logout_in(dir: &Path) {
+    // Erase the stored .ROBLOSECURITY/session cookies even when identity
+    // persistence itself is disabled; sign-out must never leave a replayable
+    // session behind.
+    if let Err(e) = crate::cookies::erase(dir) {
+        eprintln!("[cookies] could not remove saved session on sign-out: {e}");
+    }
     if !enabled() {
         return;
     }
@@ -270,12 +278,16 @@ pub extern "C" fn observe_logout() {
         .map(|mut c| c.take().is_some())
         .unwrap_or(false);
     tonic_linker_sys::game_activity::identity_clear();
-    let dir = crate::profile::active();
-    match erase(&dir) {
+    match erase(dir) {
         Ok(()) if had => println!("  [identity] signed out; saved identity removed"),
         Ok(()) => {}
         Err(e) => eprintln!("[identity] could not remove saved identity: {e}"),
     }
+}
+
+pub extern "C" fn observe_logout() {
+    ENGINE_DID_LOG_IN.store(false, Ordering::Release);
+    logout_in(&crate::profile::active());
 }
 
 /// Clear the engine's `DID_LOG_IN` confirmation for a new app-shell boot.
@@ -499,6 +511,35 @@ mod tests {
         assert!(load(&dir).is_none());
         assert!(!dir.join(FILE).exists());
         assert!(erase(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_logout_clears_saved_identity_and_session_cookies() {
+        let _guard = crate::cookies::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("logout-cookies");
+        let id = parse(SAMPLE).unwrap();
+        save(&dir, &id).unwrap();
+        crate::cookies::save(
+            &dir,
+            &[(
+                "roblox.com".into(),
+                crate::cookies::Jar::from_stored(".ROBLOSECURITY=DUMMY".into()),
+            )],
+        )
+        .unwrap();
+        if let Ok(mut current) = CURRENT.lock() {
+            *current = Some(id);
+        }
+        logout_in(&dir);
+        assert!(load(&dir).is_none());
+        assert!(!dir.join(FILE).exists());
+        assert!(crate::cookies::load(&dir).is_empty());
+        assert!(!dir.join("cookies").exists());
+        assert!(CURRENT.lock().map(|c| c.is_none()).unwrap_or(true));
+        crate::cookies::note_login();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

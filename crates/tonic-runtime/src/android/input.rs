@@ -3541,6 +3541,153 @@ pub fn is_paste_shortcut(keysym: c_ulong, meta: i32) -> bool {
     ctrl_only && (keysym == 'v' as c_ulong || keysym == 'V' as c_ulong)
 }
 
+// ------------------------------------------------- UTF-16 / grapheme helpers
+
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+fn byte_for_utf16(text: &str, target_utf16: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if target_utf16 <= seen {
+            return byte;
+        }
+        let next = seen + ch.len_utf16();
+        if target_utf16 < next {
+            // The target fell inside a surrogate pair: stay on the codepoint
+            // start so slicing never splits UTF-8.
+            return byte;
+        }
+        seen = next;
+    }
+    text.len()
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+/// Combining marks, variation selectors, emoji modifiers and tags. This is the
+/// subset of Unicode extenders needed for cluster-safe editing without adding
+/// a dependency; ZWJ is handled separately by the boundary walker.
+fn is_grapheme_extend(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x08E1
+            | 0x08E3..=0x0903
+            | 0x093A..=0x093C
+            | 0x0941..=0x0948
+            | 0x094D
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Byte offsets of grapheme-cluster boundaries, including 0 and `text.len()`.
+fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    let mut boundaries = vec![0];
+    if text.is_empty() {
+        return boundaries;
+    }
+    let mut previous = None;
+    let mut previous_was_zwj = false;
+    let mut regional_run = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if byte > 0 {
+            let joins_previous = match previous {
+                Some('\r') if ch == '\n' => true,
+                _ if previous_was_zwj => true,
+                _ if ch == '\u{200D}' || is_grapheme_extend(ch) => true,
+                Some(prev)
+                    if is_regional_indicator(prev)
+                        && is_regional_indicator(ch)
+                        && regional_run % 2 == 1 =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !joins_previous {
+                boundaries.push(byte);
+            }
+        }
+        if is_regional_indicator(ch) {
+            regional_run += 1;
+        } else if !is_grapheme_extend(ch) && ch != '\u{200D}' {
+            regional_run = 0;
+        }
+        previous_was_zwj = ch == '\u{200D}';
+        previous = Some(ch);
+    }
+    if boundaries.last().copied() != Some(text.len()) {
+        boundaries.push(text.len());
+    }
+    boundaries
+}
+
+/// UTF-16 offsets of the same grapheme-cluster boundaries.
+fn grapheme_utf16_boundaries(text: &str) -> Vec<usize> {
+    grapheme_boundaries(text)
+        .into_iter()
+        .map(|byte| utf16_len(&text[..byte]))
+        .collect()
+}
+
+fn snap_to_grapheme_boundary(text: &str, requested_utf16: usize) -> usize {
+    let mut boundary = 0;
+    for candidate in grapheme_utf16_boundaries(text) {
+        if candidate > requested_utf16 {
+            break;
+        }
+        boundary = candidate;
+    }
+    boundary
+}
+
+/// The first cluster boundary at or after `requested_utf16`. Used after an
+/// insertion, where a combining mark or ZWJ in the following text can merge
+/// with the inserted text and pull the new caret into the middle of a cluster.
+fn snap_up_to_grapheme_boundary(text: &str, requested_utf16: usize) -> usize {
+    grapheme_utf16_boundaries(text)
+        .into_iter()
+        .find(|&candidate| candidate >= requested_utf16)
+        .unwrap_or_else(|| utf16_len(text))
+}
+
 // ------------------------------------------------------------------ text entry
 
 static TEXT_BUFFER: Mutex<TextField> = Mutex::new(TextField::new());
@@ -3555,8 +3702,11 @@ static TEXT_BUFFER: Mutex<TextField> = Mutex::new(TextField::new());
 /// the caret back, so arrows and clicking into the middle of a field could not
 /// work by construction.
 ///
-/// The caret is counted in `char`s, not bytes, because that is what the engine
-/// is told and what a person means by "third character".
+/// The caret is counted in UTF-16 code units, the unit Android's
+/// `InputConnection` and Roblox's text-box cursor use. An astral character
+/// such as an emoji is one Rust `char` but two code units, and edits move by
+/// whole grapheme clusters so combining marks and ZWJ sequences are never
+/// split.
 ///
 /// This state is display-server independent by construction: it is driven by
 /// committed text and caret movements (`Edit`), which is exactly the vocabulary
@@ -3577,76 +3727,95 @@ impl TextField {
 
     /// Byte offset of the caret, for slicing.
     fn byte_offset(&self) -> usize {
-        self.text
-            .char_indices()
-            .nth(self.caret)
-            .map(|(i, _)| i)
-            .unwrap_or(self.text.len())
+        byte_for_utf16(&self.text, self.caret)
     }
 
-    fn len_chars(&self) -> usize {
-        self.text.chars().count()
+    fn len_utf16(&self) -> usize {
+        utf16_len(&self.text)
     }
 
     fn seed(&mut self, text: String) {
-        self.caret = text.chars().count();
+        self.caret = utf16_len(&text);
         self.text = text;
     }
 
     /// As [`Self::seed`], but with the caret placed explicitly rather than at
     /// the end — for seeding from `InputConnection.setState`, which reports a
-    /// real selection, unlike `showKeyboard`'s byte array which carries no
-    /// caret at all. Clamped into range: a stale or out-of-sync `selectionEnd`
-    /// from the engine must not panic the char-boundary arithmetic elsewhere
-    /// in this struct.
-    fn seed_with_caret(&mut self, text: String, caret_chars: i32) {
-        let len = text.chars().count();
-        self.caret = caret_chars.max(0) as usize;
-        if self.caret > len {
-            self.caret = len;
-        }
+    /// real UTF-16 selection, unlike `showKeyboard`'s byte array which carries
+    /// no caret at all. Clamped and snapped to a grapheme boundary: a stale or
+    /// out-of-sync `selectionEnd` from the engine must not panic the arithmetic
+    /// elsewhere in this struct.
+    fn seed_with_caret(&mut self, text: String, caret_utf16: i32) {
+        let requested = caret_utf16.max(0) as usize;
+        self.caret = snap_to_grapheme_boundary(&text, requested);
         self.text = text;
     }
 
     fn insert(&mut self, s: &str) {
         let at = self.byte_offset();
         self.text.insert_str(at, s);
-        self.caret += s.chars().count();
+        let requested = self.caret + utf16_len(s);
+        self.caret = snap_up_to_grapheme_boundary(&self.text, requested);
     }
 
-    /// Delete the character before the caret. False when there is nothing to
-    /// delete, so the caller can avoid sending an unchanged state.
+    /// Delete the grapheme cluster before the caret. False when there is
+    /// nothing to delete, so the caller can avoid sending an unchanged state.
     fn backspace(&mut self) -> bool {
-        if self.caret == 0 {
+        let boundaries = grapheme_utf16_boundaries(&self.text);
+        let Some(previous) = boundaries
+            .iter()
+            .rev()
+            .copied()
+            .find(|&boundary| boundary < self.caret)
+        else {
             return false;
-        }
-        self.caret -= 1;
-        let at = self.byte_offset();
-        self.text.remove(at);
+        };
+        let start = byte_for_utf16(&self.text, previous);
+        let end = byte_for_utf16(&self.text, self.caret);
+        self.text.replace_range(start..end, "");
+        self.caret = previous;
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 
-    /// Delete the character at the caret — the `Delete` key, as distinct from
-    /// backspace. Without it, correcting a typo means deleting everything after
-    /// it too.
+    /// Delete the grapheme cluster at the caret — the `Delete` key, as distinct
+    /// from backspace. Without it, correcting a typo means deleting everything
+    /// after it too.
     fn delete(&mut self) -> bool {
-        if self.caret >= self.len_chars() {
+        let boundaries = grapheme_utf16_boundaries(&self.text);
+        let Some(next) = boundaries
+            .iter()
+            .copied()
+            .find(|&boundary| boundary > self.caret)
+        else {
             return false;
-        }
-        let at = self.byte_offset();
-        self.text.remove(at);
+        };
+        let start = self.byte_offset();
+        let end = byte_for_utf16(&self.text, next);
+        self.text.replace_range(start..end, "");
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 
-    /// Move the caret. Returns whether it moved, so a Left at position zero
-    /// does not resend identical state.
+    /// Move the caret by one grapheme cluster. Returns whether it moved, so a
+    /// Left at position zero does not resend identical state.
     fn move_caret(&mut self, to: Caret) -> bool {
         let before = self.caret;
+        let boundaries = grapheme_utf16_boundaries(&self.text);
         self.caret = match to {
-            Caret::Left => self.caret.saturating_sub(1),
-            Caret::Right => (self.caret + 1).min(self.len_chars()),
+            Caret::Left => boundaries
+                .iter()
+                .rev()
+                .copied()
+                .find(|&boundary| boundary < before)
+                .unwrap_or(0),
+            Caret::Right => boundaries
+                .iter()
+                .copied()
+                .find(|&boundary| boundary > before)
+                .unwrap_or_else(|| self.len_utf16()),
             Caret::Home => 0,
-            Caret::End => self.len_chars(),
+            Caret::End => self.len_utf16(),
         };
         self.caret != before
     }
@@ -3658,40 +3827,43 @@ impl TextField {
     /// never has to know the client's internal representation — but this
     /// buffer is a `String`, so a byte count that does not land on a UTF-8
     /// character boundary would panic on `remove`/slicing rather than
-    /// misbehave quietly. Both cuts are clamped to the nearest valid boundary
-    /// at or before the requested byte offset, which only ever deletes less
-    /// than asked, never more and never a partial codepoint.
+    /// misbehave quietly. Both cuts are snapped to grapheme-cluster boundaries
+    /// at or before the requested byte offset (and inside the caret's side), so
+    /// a partial codepoint or a lone combining mark is never cut out. The caret
+    /// is updated in UTF-16 code units to stay aligned with the engine's cursor.
     fn delete_surrounding(&mut self, before: usize, after: usize) -> bool {
         let caret_byte = self.byte_offset();
+        let boundaries = grapheme_boundaries(&self.text);
 
         let start = if before == 0 {
             caret_byte
         } else {
             let want = caret_byte.saturating_sub(before);
-            // Walk forward from `want` to the next real boundary rather than
-            // backward from `caret_byte`, so a `want` that already landed
-            // exactly on a boundary is left alone rather than over-deleting
-            // one extra character.
-            (want..=caret_byte)
-                .find(|&i| self.text.is_char_boundary(i))
+            boundaries
+                .iter()
+                .copied()
+                .find(|&boundary| boundary >= want && boundary <= caret_byte)
                 .unwrap_or(caret_byte)
         };
         let end = if after == 0 {
             caret_byte
         } else {
-            let want = (caret_byte + after).min(self.text.len());
-            (caret_byte..=want)
+            let want = caret_byte.saturating_add(after).min(self.text.len());
+            boundaries
+                .iter()
                 .rev()
-                .find(|&i| self.text.is_char_boundary(i))
+                .copied()
+                .find(|&boundary| boundary >= caret_byte && boundary <= want)
                 .unwrap_or(caret_byte)
         };
         if start == end {
             return false;
         }
 
-        let removed_chars_before_caret = self.text[start..caret_byte].chars().count();
+        let removed_utf16_before_caret = utf16_len(&self.text[start..caret_byte]);
         self.text.replace_range(start..end, "");
-        self.caret = self.caret.saturating_sub(removed_chars_before_caret);
+        self.caret = self.caret.saturating_sub(removed_utf16_before_caret);
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 }
@@ -3908,7 +4080,7 @@ fn replace_if_focused(
         return Ok(0);
     }
     compose_replacement(field, text, replace_all, max_bytes)?;
-    Ok(field.len_chars())
+    Ok(field.len_utf16())
 }
 
 /// The devctl `paste`/`settext` buffer path: X11 with `CORDIAL_X11_EDITOR=off`
@@ -3997,8 +4169,7 @@ pub fn text_buffer_peek() -> (String, i32) {
 /// said the box contained.
 pub fn adopt_editor_text(text: &str, caret: i32) {
     let mut buf = TEXT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    let caret = caret.max(0) as usize;
-    let caret = caret.min(text.chars().count());
+    let caret = snap_to_grapheme_boundary(text, caret.max(0) as usize);
     if buf.text == text && buf.caret == caret {
         return;
     }
@@ -4093,10 +4264,10 @@ fn echo_guard<R>(f: impl FnOnce(&mut EchoGuard) -> R) -> R {
 /// end. A caret that was at the end follows the text, as it would in a field
 /// something is appending to; anything else is a different string, and "after
 /// the last character" is the one position that is never out of range. Counts
-/// are characters, not bytes.
+/// are UTF-16 code units, matching what the engine is told.
 fn caret_after_engine_text(old: &str, old_caret: usize, new: &str) -> usize {
-    let new_len = new.chars().count();
-    let old_len = old.chars().count();
+    let new_len = utf16_len(new);
+    let old_len = utf16_len(old);
     if !old.is_empty() && new.starts_with(old) && old_caret < old_len {
         old_caret.min(new_len)
     } else {
@@ -4850,8 +5021,12 @@ mod tests {
         assert_eq!(caret_after_engine_text("ok", 2, ""), 0);
         // A different string: the old position means nothing in it.
         assert_eq!(caret_after_engine_text("abc", 1, "xy"), 2);
-        // Characters, not bytes.
+        // UTF-16 code units, not bytes.
         assert_eq!(caret_after_engine_text("a", 0, "h\u{e9}llo"), 5);
+        // Surrogate pairs count as two units in the extension and rewrite paths.
+        assert_eq!(caret_after_engine_text("a", 1, "a😀"), 3);
+        assert_eq!(caret_after_engine_text("😀b", 2, "😀bc"), 2);
+        assert_eq!(caret_after_engine_text("😀b", 3, "😀"), 2);
         // Shrinking never leaves the caret past the end.
         assert_eq!(caret_after_engine_text("abcdef", 5, "ab"), 2);
     }
@@ -5055,6 +5230,150 @@ mod tests {
     }
 
     #[test]
+    fn utf16_caret_counts_surrogate_pairs_and_deletes_whole_emoji_clusters() {
+        let mut f = TextField::new();
+        f.seed("a😀b".into());
+        // 'a' = 1 UTF-16 unit, 😀 = a surrogate pair (2), 'b' = 1.
+        assert_eq!(f.caret, 4);
+        assert!(f.move_caret(Caret::Left));
+        assert_eq!(f.caret, 3, "before b");
+        assert!(f.move_caret(Caret::Left));
+        assert_eq!(f.caret, 1, "before the whole surrogate pair, not inside it");
+        assert!(f.move_caret(Caret::Right));
+        assert_eq!(f.caret, 3, "after the whole surrogate pair");
+        f.move_caret(Caret::Home);
+        f.insert("x");
+        assert_eq!(f.text, "xa😀b");
+        assert_eq!(f.caret, 1);
+        f.move_caret(Caret::End);
+        assert!(f.backspace());
+        assert_eq!(f.text, "xa😀");
+        assert_eq!(f.caret, 4);
+        assert!(f.backspace());
+        assert_eq!(f.text, "xa");
+        assert_eq!(f.caret, 2, "backspace removed the pair as one cluster");
+
+        let mut d = TextField::new();
+        d.seed("😀x".into());
+        d.move_caret(Caret::Home);
+        assert!(d.delete());
+        assert_eq!(d.text, "x");
+        assert_eq!(d.caret, 0);
+
+        let mut flagged = TextField::new();
+        flagged.seed_with_caret("😀".into(), 1);
+        assert_eq!(flagged.caret, 0, "mid-surrogate selection snaps back");
+        flagged.seed_with_caret("😀".into(), 99);
+        assert_eq!(
+            flagged.caret, 2,
+            "selection is clamped to the UTF-16 length"
+        );
+
+        let family = "👨‍👩‍👧‍👦";
+        let mut zwj = TextField::new();
+        zwj.seed(format!("{family}x"));
+        assert_eq!(zwj.caret, 12);
+        assert!(zwj.move_caret(Caret::Left));
+        assert_eq!(zwj.caret, 11);
+        assert!(zwj.move_caret(Caret::Left));
+        assert_eq!(zwj.caret, 0, "a ZWJ emoji is one cluster");
+        assert!(zwj.move_caret(Caret::Right));
+        assert_eq!(zwj.caret, 11);
+        zwj.move_caret(Caret::End);
+        assert!(zwj.backspace());
+        assert_eq!(zwj.text, family);
+        assert_eq!(zwj.caret, 11);
+        assert!(zwj.backspace());
+        assert_eq!(zwj.text, "");
+        assert_eq!(zwj.caret, 0);
+
+        // Two regional indicators form one flag cluster, and the next pair is
+        // a separate cluster rather than one long run.
+        let flags = "🇺🇸🇨🇦x";
+        let mut flag = TextField::new();
+        flag.seed(flags.into());
+        assert_eq!(flag.caret, 9);
+        assert!(flag.move_caret(Caret::Left));
+        assert_eq!(flag.caret, 8, "before x");
+        assert!(flag.move_caret(Caret::Left));
+        assert_eq!(flag.caret, 4, "Canada is one flag cluster");
+        assert!(flag.move_caret(Caret::Left));
+        assert_eq!(flag.caret, 0, "United States is one flag cluster");
+    }
+
+    #[test]
+    fn inserting_before_a_combining_mark_keeps_the_caret_at_a_cluster_boundary() {
+        let mut f = TextField::new();
+        // A leading combining mark joins the character that follows it.
+        f.seed("\u{301}b".into());
+        f.move_caret(Caret::Home);
+        f.insert("a");
+        assert_eq!(f.text, "a\u{301}b");
+        assert_eq!(f.caret, 2, "caret moves past the merged base+mark cluster");
+        assert!(f.backspace());
+        assert_eq!(f.text, "b");
+        assert_eq!(f.caret, 0);
+    }
+
+    #[test]
+    fn combining_marks_move_and_delete_as_one_grapheme_cluster() {
+        let mut f = TextField::new();
+        f.seed("e\u{301}x".into());
+        assert_eq!(f.caret, 3);
+        assert!(f.move_caret(Caret::Left));
+        assert_eq!(f.caret, 2, "before x");
+        assert!(f.move_caret(Caret::Left));
+        assert_eq!(f.caret, 0, "before the base+mark cluster");
+        assert!(f.move_caret(Caret::Right));
+        assert_eq!(f.caret, 2, "skips both base and combining mark");
+        f.move_caret(Caret::End);
+        assert!(f.backspace());
+        assert_eq!(f.text, "e\u{301}");
+        assert_eq!(f.caret, 2);
+        assert!(f.backspace());
+        assert_eq!(f.text, "");
+        assert_eq!(f.caret, 0);
+
+        let mut d = TextField::new();
+        d.seed("e\u{301}x".into());
+        d.move_caret(Caret::Home);
+        assert!(d.delete());
+        assert_eq!(d.text, "x");
+        assert_eq!(d.caret, 0);
+    }
+
+    #[test]
+    fn delete_surrounding_preserves_utf16_caret_across_emoji_and_combining_marks() {
+        let mut f = TextField::new();
+        f.seed("a😀b".into());
+        f.move_caret(Caret::Home);
+        f.move_caret(Caret::Right); // after 'a', before 😀
+        assert_eq!(f.caret, 1);
+        assert!(f.delete_surrounding(0, 4)); // the whole 4-byte emoji
+        assert_eq!(f.text, "ab");
+        assert_eq!(f.caret, 1);
+
+        let mut g = TextField::new();
+        g.seed("a😀b".into());
+        g.move_caret(Caret::Left); // before 'b'
+        assert_eq!(g.caret, 3);
+        assert!(g.delete_surrounding(5, 0)); // 'a' + 4-byte emoji = 5 bytes
+        assert_eq!(g.text, "b");
+        assert_eq!(
+            g.caret, 0,
+            "removed 'a' (1) plus the emoji (2) UTF-16 units"
+        );
+
+        let mut h = TextField::new();
+        h.seed("e\u{301}".into());
+        assert!(!h.delete_surrounding(1, 0), "never splits the mark");
+        assert_eq!(h.text, "e\u{301}");
+        assert!(h.delete_surrounding(3, 0));
+        assert_eq!(h.text, "");
+        assert_eq!(h.caret, 0);
+    }
+
+    #[test]
     fn the_caret_is_counted_in_characters_not_bytes() {
         // The engine is told a character offset. Counting bytes puts the caret
         // mid-codepoint for any non-ASCII input and slices a String there, which
@@ -5128,6 +5447,48 @@ mod tests {
                                // delete is therefore the correct, safe answer, not a bug.
         assert!(!f.delete_surrounding(1, 0));
         assert_eq!(f.text, "café");
+    }
+
+    #[test]
+    fn delete_surrounding_saturates_huge_after_and_edits_snap_caret_after_flag_merge() {
+        // A bogus huge `after` must clamp without overflowing `caret_byte + after`.
+        let mut huge = TextField::new();
+        huge.seed("\u{1F1FA}x\u{1F1F8}".into());
+        huge.move_caret(Caret::Home);
+        huge.move_caret(Caret::Right);
+        assert!(huge.delete_surrounding(0, usize::MAX));
+        assert_eq!(huge.text, "\u{1F1FA}");
+        assert_eq!(huge.caret, 2);
+
+        // Removing 'x' merges two lone regional indicators into one flag
+        // cluster; backspace and delete must snap the caret out of the cluster.
+        let mut back = TextField::new();
+        back.seed("\u{1F1FA}x\u{1F1F8}".into());
+        back.move_caret(Caret::Home);
+        back.move_caret(Caret::Right);
+        back.move_caret(Caret::Right);
+        assert_eq!(back.caret, 3);
+        assert!(back.backspace());
+        assert_eq!(back.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(back.caret, 0);
+
+        let mut forward = TextField::new();
+        forward.seed("\u{1F1FA}x\u{1F1F8}".into());
+        forward.move_caret(Caret::Home);
+        forward.move_caret(Caret::Right);
+        assert_eq!(forward.caret, 2);
+        assert!(forward.delete());
+        assert_eq!(forward.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(forward.caret, 0);
+
+        let mut surrounding = TextField::new();
+        surrounding.seed("\u{1F1FA}x\u{1F1F8}".into());
+        surrounding.move_caret(Caret::Home);
+        surrounding.move_caret(Caret::Right);
+        surrounding.move_caret(Caret::Right);
+        assert!(surrounding.delete_surrounding(1, 0));
+        assert_eq!(surrounding.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(surrounding.caret, 0);
     }
 
     #[test]

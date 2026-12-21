@@ -1269,7 +1269,7 @@ pub fn announce_audio_backend() {
 ///
 /// Unlike OpenSL ES above, none of these are linked: `libroblox.so` has no
 /// undefined `AAudio*` symbols at all. It reaches them by `dlopen`ing
-/// `libaaudio.so` and `dlsym`ing the 25 names in
+/// `libaaudio.so` and `dlsym`ing the 26 names in
 /// `docs/analysis/aaudio-contract.md` — but only after
 /// `org.fmod.FMOD.supportsAAudio()` has said yes, which is the actual gate
 /// and which was measured, not assumed; see the comment on that method.
@@ -1287,7 +1287,8 @@ pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
 #[cfg(test)]
 mod aaudio_tests {
     /// The 25 names `libroblox.so` 2.734.0.917 looks up, from
-    /// `docs/analysis/aaudio-contract.md`.
+    /// `docs/analysis/aaudio-contract.md`, plus `waitForStateChange` which
+    /// Mocktail/Cordial name for newer builds and Tonic exposes for parity.
     ///
     /// Duplicated here on purpose rather than generated from the C++ table:
     /// this is the assertion that the table and the measurement still agree.
@@ -1321,6 +1322,7 @@ mod aaudio_tests {
         "AAudioStream_requestStart",
         "AAudioStream_requestStop",
         "AAudioStream_setBufferSizeInFrames",
+        "AAudioStream_waitForStateChange",
     ];
 
     #[test]
@@ -1404,7 +1406,9 @@ pub fn game_activity_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // ------------------------------------------------------------------- netdb
 
-/// `getaddrinfo`/`freeaddrinfo` in bionic's layout — `native/netdb_compat.cpp`.
+/// `getaddrinfo`/`freeaddrinfo` in bionic's layout, plus `gethostbyname`, in
+/// `native/netdb_compat.cpp`. Crash/backtrace upload hosts are blocked with
+/// bionic `EAI_NONAME` (and `HOST_NOT_FOUND` for `gethostbyname`).
 ///
 /// Without these the engine cannot resolve a single hostname: bionic's
 /// `AI_DEFAULT` sets a bit glibc rejects with `EAI_BADFLAGS`, and a result that
@@ -1625,8 +1629,34 @@ mod netdb_tests {
     }
 
     #[test]
+    fn blocked_crash_upload_hosts_are_refused_before_resolution() {
+        let gai = gai();
+        for host in [
+            c"crashes.rbxinfra.com",
+            c"CRASHES.RBXINFRA.COM",
+            c"upload.crashes.rbxinfra.com",
+            c"crashes.rbxinfra.com.",
+            c"backtrace.rbx.com",
+            c"foo.backtrace.rbx.com.",
+            c"backtrace.io",
+            c"BACKTRACE.IO.",
+        ] {
+            let mut res: *mut BionicAddrinfo = std::ptr::dangling_mut();
+            // SAFETY: `host` is a NUL-terminated literal; `res` is writable.
+            let rc = unsafe { gai(host.as_ptr(), c"443".as_ptr(), std::ptr::null(), &mut res) };
+            assert_eq!(rc, 8, "bionic EAI_NONAME for {host:?}");
+            assert!(res.is_null(), "blocked lookup left a result for {host:?}");
+        }
+    }
+
+    #[test]
     fn a_numeric_lookup_returns_the_bionic_layout() {
         lookup_numeric(gai(), freeai());
+    }
+
+    #[test]
+    fn gethostbyname_is_overridden() {
+        assert_ne!(find("gethostbyname"), 0);
     }
 
     #[test]

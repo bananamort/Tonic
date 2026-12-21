@@ -402,7 +402,7 @@ sanitize_line() {
     "[FLog"*|"[DFLog"*) return 1 ;;
   esac
   case "$line" in
-    "[tonic"*|"[engine]"*|"[boot]"*|"[graphics]"*|"[tuning]"*|"[perf]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*)
+    "[tonic"*|"[engine]"*|"[boot]"*|"[graphics]"*|"[tuning]"*|"[perf]"*|"[window]"*|"[cookies]"*|"[identity]"*|"[deeplink]"*|"[game]"*|"[fetch-apk]"*|"[settings]"*|"[flags]"*|"[storage]"*|"[unimplemented]"*|"[stubs]"*|"[bootstrap"*|"[roblox]"*|"[messagebus]"*|"[audio]"*)
       ;;
     *"[stub]"*|*"[android]"*|*"[launch]"*|*"[post]"*|*"[cordial]"*|*"[unanswered"*|*"[media]"*|*"[identity]"*|*"[cookies]"*|*"[settings]"*|*"[flags]"*|*dlopen*|*"panicked at"*|*abort*|*fatal*|*"error:"*)
       ;;
@@ -463,6 +463,21 @@ dump_lifecycle_log() {
   echo "[live] engine lifecycle fingerprint (redacted, max ${ENGINE_LOG_LINE_CAP} lines):" >&2
   dump_engine_log_matches "$LIFECYCLE_FINGERPRINT" \
     "[live] engine logs contained no lifecycle fingerprint lines"
+  local counts fmod_err bad_url_err
+  counts=$(
+    {
+      for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
+        [ -f "$f" ] || continue
+        cat "$f" 2>/dev/null || true
+      done
+    } | { grep -viE "$SENSITIVE_ENGINE_LINE" || true; } | awk '
+      /FMOD initialization failed|FMOD_RESULT:/ { fmod += 1 }
+      /Could not resolve host: (apis|users)|https:\/\/\/experience-signals-ingest/ { url += 1 }
+      END { printf "%d %d\n", fmod + 0, url + 0 }
+    '
+  ) || counts="0 0"
+  read -r fmod_err bad_url_err <<<"$counts"
+  echo "[live] engine log counts: fmod_err=${fmod_err:-0} bad_url_err=${bad_url_err:-0}"
 }
 
 dump_kick_log() {

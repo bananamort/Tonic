@@ -850,7 +850,31 @@ struct BionicAttr {
     state: AtomicU32,
     real_lo: AtomicU32,
     real_hi: AtomicU32,
-    _reserved: [u32; 11],
+    requested_stack_lo: AtomicU32,
+    requested_stack_hi: AtomicU32,
+    _reserved: [u32; 9],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl BionicAttr {
+    fn clear_requested_stack(&self) {
+        self.requested_stack_lo.store(0, Ordering::Relaxed);
+        self.requested_stack_hi.store(0, Ordering::Relaxed);
+    }
+
+    fn set_requested_stack(&self, stacksize: usize) {
+        let size = stacksize as u64;
+        self.requested_stack_lo
+            .store(size as u32, Ordering::Relaxed);
+        self.requested_stack_hi
+            .store((size >> 32) as u32, Ordering::Relaxed);
+    }
+
+    fn requested_stack(&self) -> usize {
+        let lo = self.requested_stack_lo.load(Ordering::Relaxed) as u64;
+        let hi = self.requested_stack_hi.load(Ordering::Relaxed) as u64;
+        (lo | (hi << 32)) as usize
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -862,6 +886,7 @@ pub extern "C" fn attr_init(attr: *mut c_void) -> c_int {
     let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
         return libc_einval();
     };
+    a.clear_requested_stack();
     status_of(reinit(a, |p| {
         // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
         // `pthread_attr_t`.
@@ -875,6 +900,7 @@ pub extern "C" fn attr_destroy(attr: *mut c_void) -> c_int {
     let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
         return libc_einval();
     };
+    a.clear_requested_stack();
     destroy_backing(a);
     0
 }
@@ -895,7 +921,8 @@ fn attr_backing(a: &BionicAttr) -> Option<*mut c_void> {
 }
 
 /// Run `op` on the real glibc attr behind a bionic one, or EINVAL for a null
-/// or corrupt one. Every setter and getter below is this plus one glibc call.
+/// or corrupt one. The remaining setters and getters below are this plus one
+/// glibc call; stack-size translation keeps its own path.
 ///
 /// # Safety
 ///
@@ -911,17 +938,95 @@ unsafe fn with_attr(attr: *const c_void, op: impl FnOnce(*mut c_void) -> c_int) 
     }
 }
 
+/// Android aarch64's bionic `PTHREAD_STACK_MIN` (16 KiB).
+#[cfg(target_arch = "aarch64")]
+const BIONIC_AARCH64_STACK_MIN: usize = 16 * 1024;
+/// Minimum host-side stack slack left beyond the guest TLS reserve.
+#[cfg(target_arch = "aarch64")]
+const MIN_HOST_STACK_SLACK: usize = 64 * 1024;
+
+#[cfg(target_arch = "aarch64")]
+fn positive_sysconf(name: c_int) -> Option<usize> {
+    // SAFETY: `sysconf` reads a process constant and takes no pointers.
+    let value = unsafe { libc::sysconf(name) };
+    usize::try_from(value).ok().filter(|&v| v > 0)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn page_align_up(value: usize, page_size: usize) -> Option<usize> {
+    if page_size == 0 {
+        return None;
+    }
+    let remainder = value % page_size;
+    if remainder == 0 {
+        Some(value)
+    } else {
+        value.checked_add(page_size - remainder)
+    }
+}
+
+/// Translate a bionic stack-size request into the larger host stack glibc
+/// needs on aarch64. glibc carves static TLS (including Tonic's guest-TLS
+/// reserve), the TCB and a host-sized minimum stack out of the allocation,
+/// while bionic keeps TLS outside the usable stack. The original bionic value
+/// is returned by [`attr_getstacksize`] from `BionicAttr`.
+#[cfg(target_arch = "aarch64")]
+fn translated_stack_size(stacksize: usize) -> Option<usize> {
+    if stacksize < BIONIC_AARCH64_STACK_MIN {
+        return None;
+    }
+    let page_size = positive_sysconf(libc::_SC_PAGESIZE)?;
+    let host_stack_min = positive_sysconf(libc::_SC_THREAD_STACK_MIN)?;
+    let reserve_and_slack = tonic_linker_sys::guest_tls_reserve_size()
+        .checked_add(host_stack_min.max(MIN_HOST_STACK_SLACK))?;
+    let overhead = page_align_up(reserve_and_slack, page_size)?;
+    page_align_up(stacksize.checked_add(overhead)?, page_size)
+}
+
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn attr_setstacksize(attr: *mut c_void, stacksize: usize) -> c_int {
-    // SAFETY: bionic's contract is a 56-byte pthread_attr_t, and the closure
-    // hands the backing object to a glibc attr function.
-    unsafe { with_attr(attr, |b| pthread_attr_setstacksize(b, stacksize)) }
+    // SAFETY: bionic's contract is a 56-byte pthread_attr_t.
+    let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
+        return libc_einval();
+    };
+    let Some(translated) = translated_stack_size(stacksize) else {
+        return libc_einval();
+    };
+    let Some(backing) = attr_backing(a) else {
+        return libc_einval();
+    };
+    // SAFETY: `backing` is the live glibc attr behind the caller's;
+    // `translated` already includes the host's static-TLS/TCB overhead.
+    let rc = unsafe { pthread_attr_setstacksize(backing, translated) };
+    if rc == 0 {
+        a.set_requested_stack(stacksize);
+    }
+    rc
 }
 
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn attr_getstacksize(attr: *const c_void, out: *mut usize) -> c_int {
-    // SAFETY: as above; `out` is the caller's, written by glibc.
-    unsafe { with_attr(attr, |b| pthread_attr_getstacksize(b, out)) }
+    if out.is_null() {
+        return libc_einval();
+    }
+    // SAFETY: bionic's contract is a 56-byte pthread_attr_t.
+    let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
+        return libc_einval();
+    };
+    let Some(backing) = attr_backing(a) else {
+        return libc_einval();
+    };
+    let requested = a.requested_stack();
+    if requested != 0 {
+        // SAFETY: `out` was checked non-null and is the caller's writable
+        // output pointer.
+        unsafe { *out = requested };
+        return 0;
+    }
+    // SAFETY: `backing` is the live glibc attr behind the caller's, and `out`
+    // was checked non-null; a `pthread_getattr_np` attr was cleared above so
+    // glibc reports the live thread's real host stack size.
+    unsafe { pthread_attr_getstacksize(backing, out) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -970,8 +1075,20 @@ pub extern "C" fn attr_setstack(
     stackaddr: *mut c_void,
     stacksize: usize,
 ) -> c_int {
-    // SAFETY: as above.
-    unsafe { with_attr(attr, |b| pthread_attr_setstack(b, stackaddr, stacksize)) }
+    // SAFETY: bionic's contract is a 56-byte pthread_attr_t.
+    let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
+        return libc_einval();
+    };
+    let Some(backing) = attr_backing(a) else {
+        return libc_einval();
+    };
+    // SAFETY: `backing` is the live glibc attr behind the caller's, and the
+    // caller supplies `stackaddr`/`stacksize` per POSIX `pthread_attr_setstack`.
+    let rc = unsafe { pthread_attr_setstack(backing, stackaddr, stacksize) };
+    if rc == 0 {
+        a.clear_requested_stack();
+    }
+    rc
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -998,7 +1115,9 @@ fn getattr_np_on(a: &BionicAttr, thread: c_ulong) -> c_int {
     // Unlike every other attr function, this one *writes* the attr rather
     // than reading one the caller built -- so any existing backing is
     // replaced, the same posture `mutex_init`/`cond_init` take on an
-    // explicit re-init, rather than reused.
+    // explicit re-init, rather than reused. Clear any recorded bionic stack
+    // request so `attr_getstacksize` reports glibc's live-thread stack size.
+    a.clear_requested_stack();
     let mut result: c_int = 0;
     let backing = reinit(a, |p| {
         // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
@@ -2141,6 +2260,130 @@ mod tests {
              the attr it was created with, round-tripped through \
              pthread_create and pthread_getattr_np (saw {seen})"
         );
+        assert_eq!(attr_destroy(attr), 0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn attr_setstacksize_rejects_stacks_below_the_android_minimum() {
+        let mut attr_storage = [0u64; 7];
+        let attr = attr_storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(attr_init(attr), 0);
+        assert_eq!(attr_setstacksize(attr, 4096), libc_einval());
+        assert_eq!(attr_setstacksize(attr, 16 * 1024 - 1), libc_einval());
+        assert_eq!(attr_destroy(attr), 0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn small_bionic_stacks_run_and_round_trip_directly() {
+        extern "C" {
+            fn cordial_pthread_create(
+                thread: *mut c_ulong,
+                attr: *const c_void,
+                start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
+                arg: *mut c_void,
+            ) -> c_int;
+            fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int;
+        }
+
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn start(_: *mut c_void) -> *mut c_void {
+            RAN.store(1, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
+
+        // Android aarch64's 16 KiB minimum and FMOD's 192 KiB mixer-thread
+        // request both fit bionic's contract but are below glibc's static-TLS
+        // floor. The attr translation must make them create directly on the
+        // first try without a create-time fallback.
+        for requested in [16 * 1024usize, 192 * 1024] {
+            let mut attr_storage = [0u64; 7];
+            let attr = attr_storage.as_mut_ptr() as *mut c_void;
+            assert_eq!(attr_init(attr), 0);
+            assert_eq!(
+                attr_setstacksize(attr, requested),
+                0,
+                "bionic stack size {requested} must translate before reaching glibc"
+            );
+            let mut before: usize = 0;
+            assert_eq!(attr_getstacksize(attr, &mut before), 0);
+            assert_eq!(before, requested);
+
+            RAN.store(0, Ordering::SeqCst);
+            let mut thread: c_ulong = 0;
+            // SAFETY: `attr` is live and initialised; `start` matches the
+            // signature and ignores its argument.
+            let rc =
+                unsafe { cordial_pthread_create(&mut thread, attr, start, std::ptr::null_mut()) };
+            assert_eq!(
+                rc, 0,
+                "directly translated {requested}-byte stack must create on the first try"
+            );
+            // SAFETY: `thread` was created above.
+            assert_eq!(unsafe { pthread_join(thread, std::ptr::null_mut()) }, 0);
+            assert_eq!(RAN.load(Ordering::SeqCst), 1);
+
+            let mut got: usize = 0;
+            assert_eq!(attr_getstacksize(attr, &mut got), 0);
+            assert_eq!(got, requested);
+            assert_eq!(attr_destroy(attr), 0);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn translated_300kib_stack_keeps_requested_room_above_tls_reserve() {
+        extern "C" {
+            fn cordial_pthread_create(
+                thread: *mut c_ulong,
+                attr: *const c_void,
+                start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
+                arg: *mut c_void,
+            ) -> c_int;
+            fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int;
+            fn pthread_self() -> c_ulong;
+        }
+
+        static LIVE_STACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const REQUESTED_STACK: usize = 300 * 1024;
+
+        extern "C" fn start(_: *mut c_void) -> *mut c_void {
+            let mut self_attr_storage = [0u64; 7];
+            let self_attr = self_attr_storage.as_mut_ptr() as *mut c_void;
+            // SAFETY: `pthread_self` takes no arguments and returns the
+            // calling thread's own handle.
+            let me = unsafe { pthread_self() };
+            assert_eq!(getattr_np(me, self_attr), 0);
+            let mut size: usize = 0;
+            assert_eq!(attr_getstacksize(self_attr, &mut size), 0);
+            LIVE_STACK.store(size, Ordering::SeqCst);
+            assert_eq!(attr_destroy(self_attr), 0);
+            std::ptr::null_mut()
+        }
+
+        let mut attr_storage = [0u64; 7];
+        let attr = attr_storage.as_mut_ptr() as *mut c_void;
+        assert_eq!(attr_init(attr), 0);
+        assert_eq!(attr_setstacksize(attr, REQUESTED_STACK), 0);
+        let mut thread: c_ulong = 0;
+        // SAFETY: `attr` is live and initialised; `start` matches the
+        // signature and ignores its argument.
+        let rc = unsafe { cordial_pthread_create(&mut thread, attr, start, std::ptr::null_mut()) };
+        assert_eq!(rc, 0, "300 KiB translated stack must create");
+        // SAFETY: `thread` was created above.
+        assert_eq!(unsafe { pthread_join(thread, std::ptr::null_mut()) }, 0);
+
+        let live = LIVE_STACK.load(Ordering::SeqCst);
+        let minimum = REQUESTED_STACK + tonic_linker_sys::guest_tls_reserve_size();
+        assert!(
+            live >= minimum,
+            "live 300 KiB thread stack must remain above the guest-TLS reserve \
+             (live={live}, minimum={minimum})"
+        );
+        let mut got: usize = 0;
+        assert_eq!(attr_getstacksize(attr, &mut got), 0);
+        assert_eq!(got, REQUESTED_STACK);
         assert_eq!(attr_destroy(attr), 0);
     }
 

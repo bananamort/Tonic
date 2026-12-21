@@ -201,4 +201,26 @@ std::string engine_version() {
     return {};
 }
 
+/// The three-part app version Roblox puts in its User-Agent and device
+/// parameters, derived from the four-part engine version
+/// (`2.734.0.917` -> `2.734.917`). Falls back to "0.0.0" when the version is
+/// missing or not four-part, matching the User-Agent fallback.
+std::string app_version() {
+    const std::string ver = engine_version();
+    const size_t first = ver.find('.');
+    if (first == std::string::npos || first == 0) {
+        return "0.0.0";
+    }
+    const size_t second = ver.find('.', first + 1);
+    if (second == std::string::npos || second == first + 1) {
+        return "0.0.0";
+    }
+    const size_t third = ver.find('.', second + 1);
+    if (third == std::string::npos || third == second + 1 ||
+        third + 1 >= ver.size() || ver.find('.', third + 1) != std::string::npos) {
+        return "0.0.0";
+    }
+    return ver.substr(0, second) + "." + ver.substr(third + 1);
+}
+
 } // namespace tonic

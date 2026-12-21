@@ -39,14 +39,57 @@
 //
 // `struct hostent` is identical in both and needs no translation.
 
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <cstddef>
+#include <string_view>
 
 #include <netdb.h>
 #include <sys/socket.h>
 
 namespace {
+
+constexpr int kBionicEaiNoName = 8;
+constexpr std::array<std::string_view, 3> kBlockedCrashUploadSuffixes = {
+    "crashes.rbxinfra.com",
+    "backtrace.rbx.com",
+    "backtrace.io",
+};
+
+bool equal_ascii_case_insensitive(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    for (size_t i = 0; i < left.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(left[i]);
+        const unsigned char b = static_cast<unsigned char>(right[i]);
+        const char lower_a =
+            (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : static_cast<char>(a);
+        const char lower_b =
+            (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : static_cast<char>(b);
+        if (lower_a != lower_b) return false;
+    }
+    return true;
+}
+
+bool is_host_or_subdomain(std::string_view host, std::string_view suffix) {
+    if (equal_ascii_case_insensitive(host, suffix)) return true;
+    if (host.size() <= suffix.size()) return false;
+    if (host[host.size() - suffix.size() - 1] != '.') return false;
+    return equal_ascii_case_insensitive(
+        host.substr(host.size() - suffix.size()), suffix);
+}
+
+bool is_blocked_crash_upload_host(const char* node) {
+    if (node == nullptr) return false;
+    std::string_view host(node);
+    while (!host.empty() && host.back() == '.') {
+        host.remove_suffix(1);
+    }
+    for (const std::string_view suffix : kBlockedCrashUploadSuffixes) {
+        if (is_host_or_subdomain(host, suffix)) return true;
+    }
+    return false;
+}
 
 /// `struct addrinfo` exactly as Roblox was compiled to see it.
 struct BionicAddrinfo {
@@ -128,6 +171,10 @@ extern "C" {
 /// our own memory instead of a lifetime shared with glibc's allocator.
 int cordial_getaddrinfo(const char* node, const char* service,
                         const BionicAddrinfo* hints, BionicAddrinfo** res) {
+    if (is_blocked_crash_upload_host(node)) {
+        if (res) *res = nullptr;
+        return kBionicEaiNoName;
+    }
     struct addrinfo host_hints;
     struct addrinfo* host_hints_p = nullptr;
     if (hints) {
@@ -189,6 +236,16 @@ void cordial_freeaddrinfo(BionicAddrinfo* p) {
     free_bionic_list(p);
 }
 
+/// bionic-layout `gethostbyname`, forwarded to the host resolver with the same
+/// crash/backtrace upload-host blocklist as `getaddrinfo`.
+struct hostent* cordial_gethostbyname(const char* name) {
+    if (is_blocked_crash_upload_host(name)) {
+        h_errno = HOST_NOT_FOUND;
+        return nullptr;
+    }
+    return ::gethostbyname(name);
+}
+
 } // extern "C"
 
 extern "C" struct CordialNetdbSymbol {
@@ -200,6 +257,7 @@ extern "C" const CordialNetdbSymbol* cordial_netdb_symbols(size_t* count) {
     static const CordialNetdbSymbol table[] = {
         {"getaddrinfo", (void*)&cordial_getaddrinfo},
         {"freeaddrinfo", (void*)&cordial_freeaddrinfo},
+        {"gethostbyname", (void*)&cordial_gethostbyname},
     };
     *count = sizeof(table) / sizeof(table[0]);
     return table;
