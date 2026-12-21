@@ -94,6 +94,9 @@ pub const OPENSLES_LIBRARY_NAME: &str = "libOpenSLES.so";
 /// * `pthread_atfork`, `pthread_attr_*`, `pthread_getattr_np`, and the five
 ///   `pthread_mutex_*` entry points: overridden on aarch64 in
 ///   `bionic/pthread.rs` for bionic's 40-byte mutex / 56-byte attr layouts.
+///   `pthread_atfork` is also excluded on x86_64: glibc 2.39 exports only a
+///   non-default `GLIBC_2.2.5` version, so `dlsym` does not resolve it and it
+///   falls to the TSV stub instead.
 ///
 /// Checked matching on aarch64: `struct stat` (128 B), `epoll_event` (16 B),
 /// `dirent` (280 B, `d_name` at 19), `sysinfo` (112 B), `utsname` (390 B),
@@ -266,8 +269,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "pread64",
     "printf",
     // aarch64 overrides these in bionic/pthread.rs (bionic mutex/attr sizes).
-    #[cfg(target_arch = "x86_64")]
-    "pthread_atfork",
     #[cfg(target_arch = "x86_64")]
     "pthread_attr_destroy",
     #[cfg(target_arch = "x86_64")]
@@ -1478,6 +1479,7 @@ mod tests {
         }
 
         let libc = HostLib::open("libc.so.6", "libc.so").expect("host libc.so.6 opens");
+        assert!(!names.contains("pthread_atfork"));
         for &name in SAFE_HOST_LIBC {
             let mapped = host_libc_symbol(name);
             assert!(

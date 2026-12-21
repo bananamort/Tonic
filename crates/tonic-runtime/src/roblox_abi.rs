@@ -70,7 +70,6 @@ pub enum HookId {
     NativeAppBridgeV2LeaveGame,
     NativeAppBridgeStartLuaAppDM,
     NativeAppBridgeSetInitParams,
-    NativeAppBridgeStart,
     NativeGameGlobalInit,
     NativeUpdateAdapterInit,
     NativeInitClientSettings,
@@ -276,13 +275,6 @@ pub const HOOKS: &[HookSpec] = &[
     hook(
         HookId::NativeAppBridgeSetInitParams,
         "Java_com_roblox_client_startup_MainGameActivity_nativeAppBridgeSetInitParams",
-        &[],
-        Requirement::Optional,
-        Subsystem::AppBridge,
-    ),
-    hook(
-        HookId::NativeAppBridgeStart,
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams",
         &[],
         Requirement::Optional,
         Subsystem::AppBridge,
@@ -949,7 +941,7 @@ mod tests {
                 assert!(primaries.insert(alias), "alias {alias} is also a primary");
             }
         }
-        assert_eq!(HOOKS.len(), 88, "registry changed; update this count");
+        assert_eq!(HOOKS.len(), 87, "registry changed; update this count");
     }
 
     #[test]
