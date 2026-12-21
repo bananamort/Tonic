@@ -60,14 +60,14 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
 - **Phase 7 — Profiling & VPS Density Optimization:**
   - 7A: lazy assets (`76–77%` opens skipped decompression) + `--perf-threads`.
   - 7B: zero built-in FastFlags; `--llvmpipe-threads` (`1` minimal / `auto` cpu-render), `--malloc-arena-max` (`2` minimal / `auto` cpu-render).
-  - 7C: boot-deferred `DrawSkip::All` default in `minimal` (`cpu-render` stays `Off`, engages when the single boot reaches its interactive home): `x86_64` `47.4%`→`32.7%` overall (`11.1–11.5%` steady in `50703240191`), `arm64` `112.6%`→`17.9%` overall (`9.8–10.5%` steady in `50710105019`), `last_place=1818` verified on both.
+  - 7C: boot-deferred `DrawSkip::All` default in `minimal` (`cpu-render` stays `Off`, engages when the single boot reaches its interactive home): `x86_64` `17.9%` overall and `arm64` `18.3%` overall in `50720366837`, `last_place=1818` verified on both.
   - 5-min `supervisor_multi` soak (`50689047603`): flat RSS/FDs on `alpha` + guest `beta`, `restarts=0`, isolation/redaction clean, `code=0 signal=none`.
-  - `#92` freeze detection/recovery in `tonic-supervisor` (`RenderView destroyed[` prefix, `FROZEN_AFTER=10s`, `MAX_RESTARTS=2`, `TONIC_NO_FREEZE_RESTART` opt-out) + log-only warning in `tonic-runtime`.
+  - Mocktail V2 single-boot startup replaced Cordial's two-boot handshake (removing `Forcing finalize` and `post_gate`); the former `#92` freeze-restart workaround was removed.
   - Ops note: `ROBLOX_COOKIE` for `live-join` must be minted over the same `WG_CONF` exit IP (Account Session Protection); passive `Set-Cookie` capture enabled.
 - **Phase 8 — Future Roblox Version Resilience:**
   - Add an offline `tonic-runtime audit-apk` subcommand (zero cookies/accounts required) that inspects any `x86_64` or `arm64-v8a` APK's `libroblox.so` for new `unprovidable`/`stub` imports, changed/missing JNI `Java_*` hooks (`GameActivity`, `MessageBus`, `NativeTextBoxInfo`, etc.), ELF `p_align`/`DT_RELR`/TLS alignment (`<= 64` on `aarch64`), and FastFlag drift.
   - Add an optional zero-cookie APK canary workflow (manual or scheduled) running `audit-apk` against latest APKPure `x86_64` and `arm64-v8a` builds to catch breaking Roblox updates early, and ensure loud, structured diagnostics on symbol/JNI mismatches.
-  - Trim static build-snapshot coupling (`undefined-symbols.tsv`, `native-flag-names.txt`) where dynamic ELF/runtime discovery already covers it.
+  - Trim static build-snapshot coupling (`undefined-symbols.tsv`) where dynamic ELF/runtime discovery already covers it.
 - **Phase 9 — Code Cleanup & Repo Restructuring:**
   - Prune verified-dead Cordial desktop baggage (unused mod-overlay/watcher code in `asset.rs`, desktop IME/clipboard/VR/GTK/keyring/Flatpak/AppImage/gamepad leftovers) in small PRs gated by `ci` (`x86_64` + `arm64`), `fuzz`, and dual-arch `live-join` (`minimal` + `cpu-render`).
   - Split oversized modules (`input.rs`, `game_activity.rs`, `init_params.cpp`, `asset.rs`, `game_activity.cpp`, `android_classes.cpp`) by responsibility while keeping safe parsing/ZIP/control logic in Rust and FFI/JNI/EGL/Bionic glue in C/C++.

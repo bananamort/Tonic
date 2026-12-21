@@ -34,8 +34,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
-use tonic_core::freeze_recovery::{self, Next, Verdict, Watcher};
+use std::time::{Duration, Instant};
 use tonic_core::ipc::{read_frame, write_frame, ControlRequest, ControlResponse};
 
 /// Proxy environment variables passed identically to each worker when
@@ -102,8 +101,6 @@ struct Instance {
     child: Option<RunningChild>,
     pending_action: Option<PendingAction>,
     restarts: u32,
-    freeze_restarts: u32,
-    freeze_watch: Option<Watcher>,
     next_start: Option<Instant>,
     last_exit_code: Option<i32>,
     last_exit_signal: Option<i32>,
@@ -139,7 +136,6 @@ pub struct Supervisor {
     options: SupervisorOptions,
     stopping: bool,
     shutdown_initiated: bool,
-    last_freeze_poll: Option<Instant>,
 }
 
 impl Supervisor {
@@ -174,8 +170,6 @@ impl Supervisor {
                 child: None,
                 pending_action: None,
                 restarts: 0,
-                freeze_restarts: 0,
-                freeze_watch: None,
                 next_start: None,
                 last_exit_code: None,
                 last_exit_signal: None,
@@ -194,7 +188,6 @@ impl Supervisor {
             options,
             stopping: false,
             shutdown_initiated: false,
-            last_freeze_poll: None,
         })
     }
 
@@ -229,7 +222,6 @@ impl Supervisor {
                 self.begin_stopping();
             }
             self.poll_children();
-            self.poll_freezes();
             self.process_pending_actions();
             self.prune_finished_threads();
             if self.stopping && !self.shutdown_initiated {
@@ -518,8 +510,6 @@ impl Supervisor {
             let inst = &mut self.instances[idx];
             inst.desired_running = true;
             inst.restarts = 0;
-            inst.freeze_restarts = 0;
-            inst.freeze_watch = None;
             inst.next_start = None;
             inst.shutdown_deadline = None;
             inst.kill_sent = false;
@@ -575,9 +565,7 @@ impl Supervisor {
             inst.desired_running = true;
             if explicit {
                 inst.restarts = 0;
-                inst.freeze_restarts = 0;
             }
-            inst.freeze_watch = None;
             inst.next_start = None;
             inst.shutdown_deadline = None;
             inst.kill_sent = false;
@@ -646,8 +634,6 @@ impl Supervisor {
             child: None,
             pending_action: None,
             restarts: 0,
-            freeze_restarts: 0,
-            freeze_watch: None,
             next_start: None,
             last_exit_code: None,
             last_exit_signal: None,
@@ -857,8 +843,6 @@ impl Supervisor {
             .map(|inst| inst.config.clone())
             .collect();
         let cookie_vars = manifest_cookie_env_vars(&worker, &instances);
-        let spawn_time = SystemTime::now();
-        let freeze_watcher = Watcher::since(paths.data_dir.join("files/appData/logs"), spawn_time);
         let mut command = build_worker_command(
             &worker,
             &config,
@@ -902,7 +886,6 @@ impl Supervisor {
                         pid: Arc::new(Mutex::new(Some(pid))),
                     });
                     inst.state = InstanceState::Running;
-                    inst.freeze_watch = Some(freeze_watcher);
                     inst.next_start = None;
                     inst.shutdown_deadline = None;
                     inst.kill_sent = false;
@@ -947,7 +930,6 @@ impl Supervisor {
             }
             if let Some((pid, code, signal)) = reaped {
                 inst.child = None;
-                inst.freeze_watch = None;
                 inst.shutdown_deadline = None;
                 inst.kill_sent = false;
                 inst.last_exit_code = code;
@@ -1073,93 +1055,6 @@ impl Supervisor {
                     ),
                 );
                 self.write_state(idx);
-            }
-        }
-    }
-
-    /// Poll each running worker's engine log at most once per second for the
-    /// #92 startup-finalize freeze shape. A frozen worker is stopped through
-    /// the existing non-blocking stop/restart path; `freeze_restarts` caps the
-    /// automatic attempts at `MAX_RESTARTS + 1` launches.
-    fn poll_freezes(&mut self) {
-        if self.stopping {
-            return;
-        }
-        if !freeze_recovery::enabled(std::env::var("TONIC_NO_FREEZE_RESTART").ok().as_deref()) {
-            return;
-        }
-        let now = Instant::now();
-        if self
-            .last_freeze_poll
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return;
-        }
-        self.last_freeze_poll = Some(now);
-        for idx in 0..self.instances.len() {
-            let ready = {
-                let inst = &self.instances[idx];
-                inst.child.is_some()
-                    && inst.desired_running
-                    && inst.pending_action.is_none()
-                    && inst.state == InstanceState::Running
-            };
-            if !ready {
-                continue;
-            }
-            let verdict = {
-                let inst = &mut self.instances[idx];
-                match inst.freeze_watch.as_mut() {
-                    Some(watcher) if !watcher.timed_out() => watcher.poll(),
-                    Some(_) => {
-                        inst.freeze_watch = None;
-                        continue;
-                    }
-                    None => continue,
-                }
-            };
-            match verdict {
-                Verdict::Frozen => self.handle_freeze(idx),
-                Verdict::Healthy => self.instances[idx].freeze_watch = None,
-                Verdict::Undecided => {}
-            }
-        }
-    }
-
-    fn handle_freeze(&mut self, idx: usize) {
-        let name = self.instances[idx].config.name.clone();
-        let log = Arc::clone(&self.instances[idx].log);
-        let redactor = self.redactor.clone();
-        let restarts = self.instances[idx].freeze_restarts;
-        match freeze_recovery::after_freeze(restarts) {
-            Next::Restart { attempt, of } => {
-                self.instances[idx].freeze_restarts = restarts.saturating_add(1);
-                append_log(
-                    &log,
-                    &redactor,
-                    &format!(
-                        "[supervisor] instance={name} freeze detected (#92); restarting ({attempt} of {of})"
-                    ),
-                );
-                self.instances[idx].freeze_watch = None;
-                if let Some(target) = self.prepare_instance_stop(idx) {
-                    self.spawn_stop_task(target);
-                }
-                self.instances[idx].pending_action = Some(PendingAction::Restart(None));
-            }
-            Next::GiveUp => {
-                append_log(
-                    &log,
-                    &redactor,
-                    &format!(
-                        "[supervisor] instance={name} freeze detected (#92); giving up after {} attempts",
-                        freeze_recovery::MAX_RESTARTS + 1
-                    ),
-                );
-                self.instances[idx].freeze_watch = None;
-                if let Some(target) = self.prepare_instance_stop(idx) {
-                    self.spawn_stop_task(target);
-                }
             }
         }
     }

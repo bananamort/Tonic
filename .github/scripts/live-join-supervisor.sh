@@ -456,8 +456,21 @@ if ! grep -Eq "\[game\] joined place ${PLACE_ID}( |$)" "$ALPHA_LOG"; then
   print_log_tail "$ALPHA_LOG" 120
   die "alpha redacted log is missing [game] joined place ${PLACE_ID}"
 fi
-if grep -Eq "\[game\] disconnected:|\[game\] left experience|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" \
+# A single-boot startup logs `leaveUGCGameInternal` before the game join
+# begins (the app shell handing over to the experience). Only a leave after
+# joining has started, or an explicit disconnect/error hook, proves a kick.
+LEFT_AFTER_JOIN=0
+if grep -Eq "\[game\] disconnected:|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" \
   "$ALPHA_LOG"; then
+  LEFT_AFTER_JOIN=1
+elif awk '
+  /^\[game\] (joining server|joined place|server )/ { joined = 1 }
+  /^\[game\] left experience/ && joined { left = 1 }
+  END { exit(left ? 0 : 1) }
+' "$ALPHA_LOG"; then
+  LEFT_AFTER_JOIN=1
+fi
+if [ "$LEFT_AFTER_JOIN" -eq 1 ]; then
   die "alpha disconnected or was kicked during the soak"
 fi
 if ! grep -Fq '[cookies] injected' "$ALPHA_LOG"; then

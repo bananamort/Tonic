@@ -336,59 +336,6 @@ extern "C" {
 }
 
 extern "C" {
-    fn cordial_set_bootstrap(f: Option<extern "C" fn()>);
-}
-
-/// Install what `GameActivity.bootstrapTheApp()` runs.
-///
-/// The engine calls that method from inside `initializeNativeCode` and reads
-/// its flags verdict on the next line, so this has to be installed before
-/// [`init`] rather than after it. Delivering the settings after
-/// `initializeNativeCode` returned is what Cordial did for months, and it is
-/// why the verdict was always `onFlagsFailed` no matter what the document
-/// contained: the engine had already asked and been told nothing.
-///
-/// Passing `None` restores the previous behaviour, which is the control for
-/// any measurement of this.
-pub fn set_bootstrap(f: Option<extern "C" fn()>) {
-    // SAFETY: stores a function pointer the C++ side only ever reads.
-    unsafe { cordial_set_bootstrap(f) }
-}
-
-extern "C" {
-    fn cordial_game_activity_start(
-        handle: i64,
-        width: c_int,
-        height: c_int,
-        format: c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-}
-
-/// Drive the Activity lifecycle and hand the engine its surface.
-pub fn start(handle: i64, width: i32, height: i32, format: i32) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: `handle` came from `initialize`; `err` is a live buffer.
-    let rc = unsafe {
-        cordial_game_activity_start(
-            handle,
-            width,
-            height,
-            format,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let end = err.iter().position(|&b| b == 0).unwrap_or(err.len());
-        Err(String::from_utf8_lossy(&err[..end]).into_owned())
-    }
-}
-
-extern "C" {
     fn cordial_set_init_params(
         f: *mut c_void,
         assets: *const c_char,

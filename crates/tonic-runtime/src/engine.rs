@@ -225,7 +225,6 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
     let _ = PROCESS_START.get_or_init(std::time::Instant::now);
-    crate::freeze_watch::note_start();
     // Apply Mesa/allocator knobs before `perf::start` or any other thread can
     // spawn, and before Mesa is dlopened.
     let process_tuning = opt.graphics.apply_process_tuning();
@@ -719,8 +718,8 @@ fn run_inner(
     // before the app bridge starts: nativeInitClientSettings(String, String,
     // String)I takes the settings JSON and two auxiliary strings, and
     // nativePostClientSettingsLoadedInitialization3(List)V takes the empty
-    // previous-exit-reason list. This replaces Cordial's deferred
-    // bootstrapTheApp handshake and late post-settings retry.
+    // previous-exit-reason list. This replaces Cordial's deferred two-boot
+    // handshake and late post-settings retry.
     let settings_native = symbol_addr(
         lib,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",

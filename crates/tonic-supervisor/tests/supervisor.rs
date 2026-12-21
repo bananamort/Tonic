@@ -786,63 +786,6 @@ fn restart_policies_backoff_retry_caps_and_terminal_states() {
 }
 
 #[test]
-fn freeze_recovery_restarts_twice_then_gives_up_cleanly() {
-    let dir = TestDir::new("freeze-recovery");
-    let root = dir.path.join("root");
-    let manifest_path = dir.path.join("manifest.json");
-    write_manifest(
-        &manifest_path,
-        &json!({
-            "worker": { "program": stub_bin().to_string_lossy() },
-            "instances": [{
-                "name": "frozen",
-                "args": ["--freeze-log"],
-                "restart": "never",
-                "backoff_ms": 20,
-                "max_backoff_ms": 50
-            }]
-        }),
-    );
-    let run = SupervisorRun::start(&dir, &root, &manifest_path, &[], 1000);
-    let _ = run.wait_for_running(&["frozen"], Duration::from_secs(8));
-    let log_path = root.join("frozen").join("worker.log");
-    let worker_log = || std::fs::read_to_string(&log_path).unwrap_or_default();
-    let reached_give_up = wait_until(Duration::from_secs(60), || {
-        let text = worker_log();
-        text.contains("freeze detected (#92); restarting (2 of 3)")
-            && text.contains("freeze detected (#92); restarting (3 of 3)")
-            && text.contains("freeze detected (#92); giving up after 3 attempts")
-    });
-    let text = worker_log();
-    assert!(
-        reached_give_up,
-        "freeze recovery did not reach give-up within 60s; worker log:\n{text}"
-    );
-    assert_eq!(
-        text.matches("started run=").count(),
-        3,
-        "expected initial launch plus MAX_RESTARTS=2; worker log:\n{text}"
-    );
-    assert!(
-        !text.contains("Forcing finalize") && !text.contains("RenderView destroyed"),
-        "supervisor must not log raw engine lines; worker log:\n{text}"
-    );
-    let stopped = wait_until(Duration::from_secs(5), || {
-        let (summary, _) = instance_status(&run, "frozen");
-        summary.state == "stopped" && summary.pid.is_none()
-    });
-    assert!(stopped, "frozen worker was not stopped after give-up");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        worker_log().matches("started run=").count(),
-        3,
-        "no fourth launch after give-up"
-    );
-    let status = run.stop_all();
-    assert_eq!(status.code(), Some(0));
-}
-
-#[test]
 fn screenshot_command_returns_owner_only_png_and_refuses_minimal() {
     let dir = TestDir::new("screenshot");
     let root = dir.path.join("root");

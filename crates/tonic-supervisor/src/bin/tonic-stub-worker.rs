@@ -52,7 +52,6 @@ struct Args {
     mode: GraphicsMode,
     fps: u16,
     no_control: bool,
-    freeze_log: bool,
 }
 
 impl Default for Args {
@@ -68,7 +67,6 @@ impl Default for Args {
             mode: GraphicsMode::Minimal,
             fps: 5,
             no_control: false,
-            freeze_log: false,
         }
     }
 }
@@ -160,10 +158,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--no-control" => {
                 parsed.no_control = true;
-                i += 1;
-            }
-            "--freeze-log" => {
-                parsed.freeze_log = true;
                 i += 1;
             }
             other => return Err(format!("unknown stub worker argument: {other}")),
@@ -768,21 +762,6 @@ fn run() -> Result<i32, String> {
     let files_dir = std::env::var_os("TONIC_FILES_DIR").map(PathBuf::from);
     if let Some(dir) = &files_dir {
         ensure_owner_dir(dir)?;
-    }
-    if args.freeze_log {
-        let dir = files_dir
-            .as_ref()
-            .map(|dir| dir.join("files/appData/logs"))
-            .ok_or_else(|| "--freeze-log requires TONIC_FILES_DIR".to_string())?;
-        ensure_owner_dir(&dir)?;
-        let log = dir.join("Player_frozen_Player.log");
-        let frozen = "\
-2026-12-20T23:45:09.739Z,1.739342,1e62ed40,6,Info [FLog::NativeDM] ... getFlags: success = true, payload's size = 1651706.
-2026-12-20T23:45:10.680Z,2.680050,1e62ed40,6 [FLog::SurfaceController] SurfaceController[_:1]::~SurfaceController, count: 1
-2026-12-20T23:45:10.680Z,2.680056,1e62ed40,6,Warning [FLog::SingleSurfaceApp] Forcing finalize experience coordinator with state 1
-";
-        std::fs::write(&log, frozen).map_err(|e| format!("write {}: {e}", log.display()))?;
-        let _ = std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600));
     }
     let report_path = args
         .report

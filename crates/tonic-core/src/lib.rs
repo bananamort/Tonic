@@ -8,7 +8,6 @@ pub mod cookies;
 pub mod deeplink;
 pub mod device_profile;
 pub mod fflags;
-pub mod freeze_recovery;
 pub mod ipc;
 pub mod png;
 pub mod profile;

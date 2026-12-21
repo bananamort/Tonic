@@ -26,7 +26,6 @@ pub mod engine;
 mod ffi_util;
 pub mod flag_reapply;
 pub mod flags;
-pub mod freeze_watch;
 pub mod game_launch;
 pub mod game_log;
 pub mod graphics;
