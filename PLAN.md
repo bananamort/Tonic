@@ -64,7 +64,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
   - 5-min Mocktail `supervisor_multi` soak (`50734543807`): `x86_64` `alpha` `14.6%` CPU (`9.2–12.1%` steady), `963.4 MiB`, FDs `79→37`, `beta` `10.5%` / `774.0 MiB`; `arm64` `alpha` `14.4%` CPU (`9.7–11.1%` steady), `979.6 MiB`, FDs `39→40`, `beta` `13.8%` / `783.7 MiB`; `0` `Forcing finalize` on both; `restarts=0`, isolation/redaction clean, `code=0 signal=none`.
   - Mocktail V2 single-boot startup replaced Cordial's two-boot handshake (removing `Forcing finalize` and `post_gate`); the former `#92` freeze-restart workaround was removed.
   - Ops note: `ROBLOX_COOKIE` for `live-join` must be minted over the same `WG_CONF` exit IP (Account Session Protection); passive `Set-Cookie` capture enabled.
-- **Phase 8 — Cordial vs Mocktail Audit & Targeted Ports:**
+- **Phase 8 — Cordial vs Mocktail Audit & Targeted Ports (done):**
   - Read-only Cordial-vs-Mocktail audit completed at `7b4fa27` (skipping Mocktail's 14 guessed `InitParams` fields, `HttpClient` spin guard already measured at `0%` steady CPU, `#92` freeze watchdog already retired, and desktop/GPU/FFlag items). Implement verified wins in order:
   - **Batch 1 — Real Bugs & Real-Android Fidelity:**
     - Call `cookies::erase` on logout (`identity.rs` + `cookies.rs`) so explicit sign-out removes `.ROBLOSECURITY` from disk and does not re-inject it on the next launch; add regression tests.
@@ -76,6 +76,7 @@ Fork combining **Cordial's** Rust + C/C++ architecture (AOSP Bionic linker, `lib
     - Add Mocktail's crash/backtrace upload host blocklist (`crashes.rbxinfra.com`, `backtrace.rbx.com`, `backtrace.io`) and `gethostbyname` parity in `native/netdb_compat.cpp` + `crates/tonic-runtime/src/bionic/mod.rs` with unit tests.
   - **Batch 3 — Text Input Correctness:**
     - Fix UTF-16 code-unit caret/selection and grapheme-cluster deletion in `crates/tonic-runtime/src/android/input.rs` (for `SendText` and windowed `cpu-render`), with unit tests for emoji, surrogate pairs, combining marks, and delete-surrounding.
+  - **Verified live-join (`50904830830` on `fbc3c51`):** `x86_64` and `arm64` both `flags_failed=0`, `fmod_err=0`, `bad_url_err=0`, `last_place=1818`; `x86_64` `20.0%` CPU / `985.1 MiB`, `arm64` `23.1%` CPU / `1036.4 MiB`. Includes upfront `aarch64` Bionic->glibc `pthread_attr_setstacksize` translation for Tonic's 256 KiB guest-TLS reserve, fixing FMOD init without a Java fallback.
 - **Phase 9 — Future Roblox Version Resilience & Diagnostics:**
   - Add an offline `tonic-runtime audit-apk` subcommand (zero cookies/accounts required) that inspects any `x86_64` or `arm64-v8a` APK's `libroblox.so` for new `unprovidable`/`stub` imports, changed/missing JNI `Java_*` hooks (`GameActivity`, `MessageBus`, `NativeTextBoxInfo`, etc.), ELF `p_align`/`DT_RELR`/TLS alignment (`<= 64` on `aarch64`), and FastFlag drift; wire required native export preflight into APK install/switch (`update/install.rs`).
   - Add an optional zero-cookie APK canary workflow (manual or scheduled) running `audit-apk` against latest APKPure `x86_64` and `arm64-v8a` builds to catch breaking Roblox updates early, and ensure loud, structured diagnostics on symbol/JNI mismatches.
