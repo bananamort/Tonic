@@ -34,7 +34,6 @@ pub mod identity;
 pub mod linking;
 pub mod perf;
 pub mod permissions;
-pub mod post_gate;
 pub mod profile;
 pub mod roblox_api;
 pub mod screenshot;

@@ -5,15 +5,20 @@
 //! surfaces removed. Tonic uses the headless EGL adapter, virtual GameActivity
 //! window and silent-null audio shims wired in Phases 1A/1B.
 //!
+//! Startup follows Mocktail's supported V2 launch sequence: the client-settings
+//! handshake (`nativeInitClientSettings` then
+//! `nativePostClientSettingsLoadedInitialization3`) runs synchronously before
+//! `nativeAppBridgeV2InitWithParams`, then `StartLuaAppDM` inline, the task
+//! scheduler foregrounded, `StartAppWithParams`, and the app/game
+//! `UpdateSurface` calls. AGDK lifecycle/surface callbacks, `bootstrapTheApp`
+//! deferral, native flag initialisation, and startup retries are deliberately
+//! not used.
+//!
 //! **INFERRED:** offline CI verifies compilation, synthetic-ELF boot, unit
 //! contracts and the APK/parser surface, but cannot execute `libroblox.so` or
-//! reach Roblox services. The live native call ordering in this module (AGDK
-//! initializeNativeCode/`bootstrapTheApp` delivery, app-bridge start, cookie
-//! and identity push, join URL delivery, and sustained connection) and the
+//! reach Roblox services. The live native call ordering in this module and the
 //! live `users.roblox.com/v1/users/authenticated` response shape are
-//! UNEXECUTED until the manual `workflow_dispatch` live-join job is run. It is
-//! adapted from Cordial's measured sequence and is marked INFERRED rather than
-//! claimed as verified.
+//! UNEXECUTED until the manual `workflow_dispatch` live-join job is run.
 
 use crate::cli::{EngineOptions, FetchApkOptions};
 use crate::graphics::{DrawSkip, HeadlessGraphics};
@@ -21,7 +26,6 @@ use crate::profile;
 use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tonic_core::ipc::GraphicsMode;
@@ -153,19 +157,6 @@ fn call_bare_native(lib: Library, symbol_name: &str) -> Result<(), String> {
     unsafe { game_activity::call_bare(f) }
 }
 
-struct BootstrapPlan {
-    settings_native: usize,
-    post_native: usize,
-    flags_native: usize,
-    settings: String,
-    settings_source: String,
-    flag_names: String,
-    library: String,
-}
-
-static BOOTSTRAP: OnceLock<BootstrapPlan> = OnceLock::new();
-static BOOTSTRAP_RAN: AtomicBool = AtomicBool::new(false);
-static SETTINGS_DELIVERED: AtomicBool = AtomicBool::new(false);
 static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
 
 fn elapsed_ms() -> u128 {
@@ -173,85 +164,6 @@ fn elapsed_ms() -> u128 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis()
-}
-
-fn wait_for_settings_delivery(bootstrap_installed: bool) {
-    if !bootstrap_installed {
-        return;
-    }
-    let start = std::time::Instant::now();
-    let timeout = Duration::from_secs(5);
-    while !SETTINGS_DELIVERED.load(Ordering::SeqCst) {
-        if start.elapsed() > timeout {
-            println!(
-                "[bootstrap] still no client settings after {timeout:?}; continuing without waiting"
-            );
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-extern "C" fn run_bootstrap() {
-    let Some(plan) = BOOTSTRAP.get() else {
-        eprintln!("  bootstrapTheApp: nothing planned");
-        return;
-    };
-    if BOOTSTRAP_RAN.swap(true, Ordering::SeqCst) {
-        println!("  bootstrapTheApp: already delivered");
-        return;
-    }
-    println!("  bootstrapTheApp: delivering settings and flags");
-    println!(
-        "  client settings: {} bytes ({})",
-        plan.settings.len(),
-        plan.settings_source
-    );
-    if plan.settings_native == 0 {
-        println!(
-            "  nativeInitClientSettings is NOT EXPORTED by this libroblox.so ({})",
-            plan.library
-        );
-        SETTINGS_DELIVERED.store(true, Ordering::SeqCst);
-    } else {
-        // SAFETY: `settings_native` was resolved from libroblox.so; the
-        // settings string and literals outlive the call.
-        match unsafe {
-            game_activity::init_client_settings(
-                plan.settings_native as *mut c_void,
-                &plan.settings,
-                "",
-                "",
-            )
-        } {
-            Ok(code) => println!("    nativeInitClientSettings -> {code}"),
-            Err(e) => println!("    nativeInitClientSettings failed: {e}"),
-        }
-        SETTINGS_DELIVERED.store(true, Ordering::SeqCst);
-        let native = plan.settings_native;
-        crate::flag_reapply::start(crate::flag_reapply::Hooks {
-            call: Box::new(move |settings| {
-                // SAFETY: `native` was resolved from the loaded, never-unloaded
-                // libroblox.so and is a static JNI native.
-                unsafe {
-                    game_activity::init_client_settings(native as *mut c_void, settings, "", "")
-                }
-            }),
-            document: Box::new(crate::client_settings::reapply_document),
-        });
-    }
-    if plan.flags_native == 0 {
-        println!("  nativeInitializeNativeFlags is not exported by this build");
-    } else {
-        // SAFETY: `flags_native` was resolved from libroblox.so; flag_names
-        // outlives the call.
-        match unsafe {
-            game_activity::init_flags(plan.flags_native as *mut c_void, &plan.flag_names)
-        } {
-            Ok(()) => println!("    flags initialised"),
-            Err(e) => println!("    flag init failed: {e}"),
-        }
-    }
 }
 
 /// `fetch-apk`: obtain, verify against Roblox's pinned signing certificate and
@@ -335,8 +247,6 @@ fn run_inner(
     opt: EngineOptions,
     process_tuning: &crate::graphics::ProcessTuning,
 ) -> Result<(), String> {
-    crate::post_gate::note_start();
-
     let _claim = profile::claim_profile(&opt.profile)?;
     println!("[engine] profile: {}", profile::active().display());
     let device_profile = crate::device_profile::resolve_and_activate(
@@ -559,30 +469,8 @@ fn run_inner(
         return Err("could not prepare ALooper for the current thread".into());
     }
 
-    let (settings_body, settings_source) = crate::client_settings::load_reporting(None);
+    let (settings_body, _) = crate::client_settings::load_reporting(None);
     let settings = settings_body.unwrap_or_default();
-    let flag_names = include_str!("native-flag-names.txt");
-    let plan = BootstrapPlan {
-        settings_native: symbol_addr(
-            lib,
-            "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
-        ),
-        post_native: symbol_addr(
-            lib,
-            "Java_com_roblox_engine_jni_NativeGLInterface_nativePostClientSettingsLoadedInitialization3",
-        ),
-        flags_native: symbol_addr(
-            lib,
-            "Java_com_roblox_client_flags_FlagJniInterface_nativeInitializeNativeFlags",
-        ),
-        settings,
-        settings_source: settings_source.to_string(),
-        flag_names: flag_names.to_string(),
-        library: library_path.display().to_string(),
-    };
-    let _ = BOOTSTRAP.set(plan);
-    game_activity::set_bootstrap(Some(run_bootstrap));
-    println!("[engine] bootstrapTheApp installed");
 
     let cacert_ready = Path::new(&format!("{files}/exe/cacert.pem")).exists();
     for (name, args) in [
@@ -616,7 +504,6 @@ fn run_inner(
     let initialized = unsafe { game_activity::initialize(init_native, &files, &files, &files) };
     let handle = initialized.map_err(|e| format!("initializeNativeCode failed: {e}"))?;
     println!("[engine] native handle {handle:#x}");
-    wait_for_settings_delivery(true);
 
     crate::android::config::set_screen(viewport_width, viewport_height);
     game_activity::set_display_size(viewport_width, viewport_height);
@@ -818,31 +705,6 @@ fn run_inner(
         }
     }
 
-    let activity = "com.roblox.client.ActivityNativeMain";
-    const LIFECYCLE_PREFIX: &str =
-        "Java_com_roblox_universalapp_activitylifecyclecallbacks_JNIActivityLifecycleCallbacks_";
-    let mut fired = 0usize;
-    for stage in [
-        "nativeOnPreCreated",
-        "nativeOnCreated",
-        "nativeOnPostCreated",
-        "nativeOnPreStarted",
-        "nativeOnStarted",
-        "nativeOnPostStarted",
-        "nativeOnPreResumed",
-        "nativeOnResumed",
-        "nativeOnPostResumed",
-    ] {
-        if let Some(f) = lib.symbol(&format!("{LIFECYCLE_PREFIX}{stage}")) {
-            // SAFETY: resolved lifecycle export; activity string outlives call.
-            match unsafe { game_activity::activity_lifecycle(f, activity) } {
-                Ok(()) => fired += 1,
-                Err(e) => println!("[engine] {stage} failed: {e}"),
-            }
-        }
-    }
-    println!("[engine] activity lifecycle: {fired}/9 fired");
-
     for name in [
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeGameGlobalInit",
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateAdapterInit",
@@ -850,6 +712,77 @@ fn run_inner(
         match call_bare_native(lib, name) {
             Ok(()) => println!("[engine] {} ok", short_name(name)),
             Err(e) => println!("[engine] {} failed: {e}", short_name(name)),
+        }
+    }
+
+    // Mocktail V2 startup delivers the client-settings document synchronously
+    // before the app bridge starts: nativeInitClientSettings(String, String,
+    // String)I takes the settings JSON and two auxiliary strings, and
+    // nativePostClientSettingsLoadedInitialization3(List)V takes the empty
+    // previous-exit-reason list. This replaces Cordial's deferred
+    // bootstrapTheApp handshake and late post-settings retry.
+    let settings_native = symbol_addr(
+        lib,
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
+    );
+    if settings_native == 0 {
+        println!(
+            "[boot] +{}ms nativeInitClientSettings not exported by this build",
+            elapsed_ms()
+        );
+    } else {
+        println!(
+            "[boot] +{}ms nativeInitClientSettings start ({} bytes)",
+            elapsed_ms(),
+            settings.len()
+        );
+        // SAFETY: `settings_native` was resolved from libroblox.so and the
+        // settings string and literals outlive the call.
+        match unsafe {
+            game_activity::init_client_settings(settings_native as *mut c_void, &settings, "", "")
+        } {
+            Ok(code) => println!(
+                "[boot] +{}ms nativeInitClientSettings -> {code}",
+                elapsed_ms()
+            ),
+            Err(e) => println!(
+                "[boot] +{}ms nativeInitClientSettings failed: {e}",
+                elapsed_ms()
+            ),
+        }
+        let native = settings_native;
+        crate::flag_reapply::start(crate::flag_reapply::Hooks {
+            call: Box::new(move |settings| {
+                // SAFETY: `native` was resolved from the loaded, never-unloaded
+                // libroblox.so and is a static JNI native.
+                unsafe {
+                    game_activity::init_client_settings(native as *mut c_void, settings, "", "")
+                }
+            }),
+            document: Box::new(crate::client_settings::reapply_document),
+        });
+    }
+    let post_native = symbol_addr(
+        lib,
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativePostClientSettingsLoadedInitialization3",
+    );
+    if post_native == 0 {
+        println!(
+            "[boot] +{}ms nativePostClientSettingsLoadedInitialization3 not exported by this build",
+            elapsed_ms()
+        );
+    } else {
+        // SAFETY: `post_native` was resolved from libroblox.so and is a static
+        // JNI native taking a List; the C shim supplies an empty ArrayList.
+        match unsafe { game_activity::post_client_settings_loaded(post_native as *mut c_void) } {
+            Ok(()) => println!(
+                "[boot] +{}ms nativePostClientSettingsLoadedInitialization3 ok",
+                elapsed_ms()
+            ),
+            Err(e) => println!(
+                "[boot] +{}ms nativePostClientSettingsLoadedInitialization3 failed: {e}",
+                elapsed_ms()
+            ),
         }
     }
 
@@ -988,30 +921,16 @@ fn run_inner(
         }
     }
 
-    game_activity::start(handle, viewport_width, viewport_height, FORMAT_RGBA_8888)
-        .map_err(|e| format!("GameActivity surface/lifecycle failed: {e}"))?;
-    println!("[engine] AGDK surface, lifecycle and focus callbacks delivered");
-
     match game_activity::set_input_connection(handle) {
         Ok(Some(())) => println!("[engine] InputConnection registered"),
         Ok(None) => println!("[engine] setInputConnectionNative not registered yet"),
         Err(e) => println!("[engine] setInputConnectionNative failed: {e}"),
     }
 
-    if let Some(f) = lib.symbol("Java_com_roblox_client_startup_MainGameActivity_nativeRetryInit") {
-        // SAFETY: resolved nativeRetryInit export from libroblox.so.
-        match unsafe { game_activity::call_bare(f) } {
-            Ok(()) => println!("[engine] retryInit ok"),
-            Err(e) => println!("[engine] retryInit failed: {e}"),
-        }
-    }
-
-    spawn_late_post_with_logs(lib, files.clone());
-
     crate::control::note_state_if_current("starting", "running");
     let secs = opt.run_seconds;
     println!("[engine] pumping ALooper for {secs}s");
-    crate::android::looper::pump(Duration::from_secs(secs), Some(handle));
+    crate::android::looper::pump(Duration::from_secs(secs), None);
     crate::control::note_state("stopping");
     crate::cookies::flush("shutdown");
     crate::storage::report(Path::new(&files));
@@ -1027,55 +946,4 @@ fn run_inner(
         game_activity::last_place()
     );
     Ok(())
-}
-
-fn spawn_late_post_with_logs(lib: Library, files: String) {
-    let post_native = BOOTSTRAP.get().map_or(0, |p| p.post_native);
-    let retry_native = symbol_addr(
-        lib,
-        "Java_com_roblox_client_startup_MainGameActivity_nativeRetryInit",
-    );
-    if post_native == 0 && retry_native == 0 {
-        return;
-    }
-    let logs_dir = PathBuf::from(files).join("appData/logs");
-    let _ = std::thread::Builder::new()
-        .name("tonic-late-post".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
-            let gate = std::env::var("TONIC_POST_GATE")
-                .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
-                .unwrap_or(true);
-            if gate && game_activity::flags_failed() != 0 {
-                println!("  [post] +{}ms post gate start", elapsed_ms());
-                crate::post_gate::hold(&logs_dir);
-                println!("  [post] +{}ms post gate finish", elapsed_ms());
-            }
-            if post_native != 0 {
-                // SAFETY: `post_native` was resolved from libroblox.so and is
-                // a static JNI native that outlives the process.
-                match unsafe {
-                    game_activity::post_client_settings_loaded(post_native as *mut c_void)
-                } {
-                    Ok(()) => println!(
-                        "  [post] +{}ms postClientSettingsLoadedInitialization3 ok",
-                        elapsed_ms()
-                    ),
-                    Err(e) => {
-                        println!(
-                            "  [post] +{}ms postClientSettingsLoadedInitialization3 failed: {e}",
-                            elapsed_ms()
-                        )
-                    }
-                }
-            }
-            if retry_native != 0 {
-                // SAFETY: `retry_native` was resolved from libroblox.so and is
-                // a zero-argument static JNI native.
-                match unsafe { game_activity::call_bare(retry_native as *mut c_void) } {
-                    Ok(()) => println!("  [post] +{}ms nativeRetryInit ok", elapsed_ms()),
-                    Err(e) => println!("  [post] +{}ms nativeRetryInit failed: {e}", elapsed_ms()),
-                }
-            }
-        });
 }

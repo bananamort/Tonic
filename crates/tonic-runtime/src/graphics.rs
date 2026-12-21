@@ -43,12 +43,10 @@ pub fn mode_label(mode: GraphicsMode) -> &'static str {
 }
 
 /// Whether startup has progressed far enough to engage a deferred draw-skip
-/// policy. Mirrors `game_launch::should_dispatch_launch`: a clean flag load
-/// reaches its interactive home on the first shell, while a flag failure is
-/// followed by the late post-settings/retry handshake that starts a second
-/// app shell, so readiness comes from `home_ready >= 2`.
-pub fn startup_draw_skip_ready(home_ready: u32, flags_failed: u32, home_interactive: bool) -> bool {
-    home_ready >= 2 || (flags_failed == 0 && home_interactive)
+/// policy. Mirrors `game_launch::should_dispatch_launch`: the single app shell
+/// boot is ready once it reaches its interactive home.
+pub fn startup_draw_skip_ready(home_interactive: bool) -> bool {
+    home_interactive
 }
 
 /// Parse a `<WxH>` viewport or render size, enforcing positive bounds.
@@ -563,11 +561,9 @@ static DEFERRED_DRAW_SKIP_ARMED: AtomicBool = AtomicBool::new(false);
 
 fn take_deferred_draw_skip_if_ready(
     deferred: &Mutex<Option<DrawSkip>>,
-    home_ready: u32,
-    flags_failed: u32,
     home_interactive: bool,
 ) -> Option<DrawSkip> {
-    if !startup_draw_skip_ready(home_ready, flags_failed, home_interactive) {
+    if !startup_draw_skip_ready(home_interactive) {
         return None;
     }
     deferred.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -599,12 +595,9 @@ fn defer_runtime_config(
 fn engage_deferred_draw_skip(
     deferred: &Mutex<Option<DrawSkip>>,
     active: &GraphicsConfig,
-    home_ready: u32,
-    flags_failed: u32,
     home_interactive: bool,
 ) -> Option<GraphicsConfig> {
-    let draw_skip =
-        take_deferred_draw_skip_if_ready(deferred, home_ready, flags_failed, home_interactive)?;
+    let draw_skip = take_deferred_draw_skip_if_ready(deferred, home_interactive)?;
     let mut engaged = *active;
     engaged.draw_skip = draw_skip;
     Some(engaged)
@@ -634,7 +627,7 @@ pub fn tick_deferred_draw_skip() {
     let home_ready = tonic_linker_sys::game_activity::home_ready();
     let flags_failed = tonic_linker_sys::game_activity::flags_failed();
     let home_interactive = tonic_linker_sys::game_activity::home_interactive();
-    if !startup_draw_skip_ready(home_ready, flags_failed, home_interactive) {
+    if !startup_draw_skip_ready(home_interactive) {
         return;
     }
     let mut active = ACTIVE_GRAPHICS_CONFIG
@@ -643,13 +636,9 @@ pub fn tick_deferred_draw_skip() {
     let Some(active_config) = *active else {
         return;
     };
-    let Some(engaged) = engage_deferred_draw_skip(
-        &DEFERRED_DRAW_SKIP,
-        &active_config,
-        home_ready,
-        flags_failed,
-        home_interactive,
-    ) else {
+    let Some(engaged) =
+        engage_deferred_draw_skip(&DEFERRED_DRAW_SKIP, &active_config, home_interactive)
+    else {
         return;
     };
     DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
@@ -926,21 +915,9 @@ mod tests {
     }
 
     #[test]
-    fn startup_draw_skip_waits_for_the_second_shell_or_an_interactive_clean_home() {
-        // home_ready < 2 with flags_failed > 0 stays deferred even if an
-        // earlier shell reported HOME_PAGE_INTERACTIVE.
-        assert!(!startup_draw_skip_ready(0, 1, false));
-        assert!(!startup_draw_skip_ready(1, 1, false));
-        assert!(!startup_draw_skip_ready(1, 1, true));
-        // The late retry's second app shell reaches home_ready >= 2.
-        assert!(startup_draw_skip_ready(2, 1, false));
-        assert!(startup_draw_skip_ready(2, 1, true));
-        assert!(startup_draw_skip_ready(3, 0, false));
-        // With no flag failure, the first interactive home is ready.
-        assert!(startup_draw_skip_ready(0, 0, true));
-        assert!(startup_draw_skip_ready(1, 0, true));
-        assert!(!startup_draw_skip_ready(0, 0, false));
-        assert!(!startup_draw_skip_ready(1, 0, false));
+    fn startup_draw_skip_waits_for_the_single_boot_interactive_home() {
+        assert!(!startup_draw_skip_ready(false));
+        assert!(startup_draw_skip_ready(true));
     }
 
     #[test]
@@ -952,26 +929,26 @@ mod tests {
         active.target_height = 90;
         active.skip_swaps = false;
         assert_eq!(
-            engage_deferred_draw_skip(&deferred, &active, 1, 1, true),
+            engage_deferred_draw_skip(&deferred, &active, false),
             None,
-            "home_ready < 2 with flags_failed > 0 must stay deferred"
+            "startup must stay deferred until the home is interactive"
         );
         assert_eq!(*deferred.lock().unwrap(), Some(DrawSkip::All));
-        let engaged = engage_deferred_draw_skip(&deferred, &active, 2, 1, false)
-            .expect("home_ready >= 2 must engage");
+        let engaged = engage_deferred_draw_skip(&deferred, &active, true)
+            .expect("an interactive home must engage the deferred policy");
         assert_eq!(engaged.draw_skip, DrawSkip::All);
         // The active (possibly SetMode-updated) config is preserved.
         assert_eq!(engaged.fps, 7);
         assert_eq!((engaged.target_width, engaged.target_height), (160, 90));
         assert!(!engaged.skip_swaps);
         assert_eq!(
-            engage_deferred_draw_skip(&deferred, &active, 2, 1, false),
+            engage_deferred_draw_skip(&deferred, &active, true),
             None,
             "engagement must be one-shot"
         );
         let clean = std::sync::Mutex::new(Some(DrawSkip::EveryN(2)));
-        let engaged = engage_deferred_draw_skip(&clean, &active, 0, 0, true)
-            .expect("flags_failed == 0 && home_interactive must engage");
+        let engaged = engage_deferred_draw_skip(&clean, &active, true)
+            .expect("an interactive home must engage the deferred policy");
         assert_eq!(engaged.draw_skip, DrawSkip::EveryN(2));
     }
 
