@@ -8,7 +8,8 @@
 # directories, locks, flags, logs, and control sockets. While they run it
 # asserts distinct PIDs/profiles/locks and zero secret leaks, lets alpha finish
 # its `--run` soak, stops the supervisor cleanly, verifies alpha's redacted log
-# joined place PLACE_ID, and prints sanitized [perf] interval/mem/summary lines.
+# joined place PLACE_ID, and prints sanitized [tuning]/[boot]/[perf] lines plus
+# alpha engine-log lifecycle/error diagnostics on pass and failure.
 set -euo pipefail
 umask 077
 
@@ -141,6 +142,59 @@ print_log_tail() {
   local lines="${2:-80}"
   [ -f "$file" ] || return 0
   tail -n "$lines" "$file" | redact_stream >&2 || true
+}
+
+print_log_head() {
+  local file="$1"
+  local lines="${2:-120}"
+  [ -f "$file" ] || return 0
+  head -n "$lines" "$file" | redact_stream >&2 || true
+}
+
+LIFECYCLE_FINGERPRINT='Forcing finalize|RenderView destroyed|~UgcExperienceController|~SurfaceController|stepDataModelJob: No DM yet|Bind workspace now|getFlags: success|onFlagsFailed|startLuaApp_|startApp|StartGame|SurfaceController::'
+ENGINE_DISCONNECT_ERROR='Disconnection Notification|Client:Disconnect|Error|HttpTraceError|Could not resolve|status:40|Timedout'
+SENSITIVE_ENGINE_LINE='cookie|ROBLOSECURITY|token|userId|username|displayName'
+ENGINE_LOG_LINE_CAP=80
+
+dump_alpha_engine_log_matches() {
+  local pattern="$1"
+  local empty_message="$2"
+  local found=0
+  local f line
+  while IFS= read -r line; do
+    [ "$found" -lt "$ENGINE_LOG_LINE_CAP" ] || break
+    [ -n "$line" ] || continue
+    redact_line "$line" >&2
+    found=$((found + 1))
+  done < <(
+    for f in "$ROOT/alpha/data/files/appData/logs"/*.log; do
+      [ -f "$f" ] || continue
+      grep -E "$pattern" "$f" 2>/dev/null || true
+    done | grep -viE "$SENSITIVE_ENGINE_LINE" || true
+  )
+  if [ "$found" -eq 0 ]; then
+    echo "$empty_message" >&2
+  fi
+}
+
+dump_alpha_lifecycle_log() {
+  echo "[live-supervisor] alpha engine lifecycle fingerprint (redacted, max ${ENGINE_LOG_LINE_CAP} lines):" >&2
+  dump_alpha_engine_log_matches "$LIFECYCLE_FINGERPRINT" \
+    "[live-supervisor] alpha engine logs contained no lifecycle fingerprint lines"
+}
+
+dump_alpha_kick_log() {
+  echo "[live-supervisor] alpha engine disconnect/error lines (redacted, max ${ENGINE_LOG_LINE_CAP} lines):" >&2
+  dump_alpha_engine_log_matches \
+    "${ENGINE_DISCONNECT_ERROR}|${LIFECYCLE_FINGERPRINT}" \
+    "[live-supervisor] alpha engine logs contained no disconnect/error lines"
+}
+
+print_alpha_failure_diagnostics() {
+  print_log_head "$ALPHA_LOG" 120
+  print_log_tail "$ALPHA_LOG" 120
+  dump_alpha_lifecycle_log
+  dump_alpha_kick_log
 }
 
 echo "[live-supervisor] arch=${LIVE_JOIN_ARCH:-unknown} pagesize=$(getconf PAGESIZE)"
@@ -453,7 +507,7 @@ for name in alpha beta; do
   fi
 done
 if ! grep -Eq "\[game\] joined place ${PLACE_ID}( |$)" "$ALPHA_LOG"; then
-  print_log_tail "$ALPHA_LOG" 120
+  print_alpha_failure_diagnostics
   die "alpha redacted log is missing [game] joined place ${PLACE_ID}"
 fi
 # A single-boot startup logs `leaveUGCGameInternal` before the game join
@@ -471,6 +525,7 @@ elif awk '
   LEFT_AFTER_JOIN=1
 fi
 if [ "$LEFT_AFTER_JOIN" -eq 1 ]; then
+  print_alpha_failure_diagnostics
   die "alpha disconnected or was kicked during the soak"
 fi
 if ! grep -Fq '[cookies] injected' "$ALPHA_LOG"; then
@@ -484,9 +539,11 @@ log "verified alpha redacted log join evidence: [game] joined place ${PLACE_ID}"
 log "clean exit: alpha and beta exited code=0 signal=none; secrets=clean; locks=no-collisions"
 log "result: alpha_pid=${ALPHA_PID} pixel-8 auth=cookie_env beta_pid=${BETA_PID} galaxy-s23 guest shared_apk=1 shared_lib_dir=1 isolated_profiles=1 isolated_sockets=1 isolated_locks=1"
 
-echo "[live-supervisor] alpha redacted [tuning]/[perf] lines:"
-grep -E '\[tuning\]|\[perf\] (interval|mem|summary) ' "$ALPHA_LOG" \
+dump_alpha_lifecycle_log
+
+echo "[live-supervisor] alpha redacted [tuning]/[boot]/[perf] lines:"
+grep -E '\[tuning\]|\[boot\]|\[perf\] (interval|mem|summary|egl) ' "$ALPHA_LOG" \
   | redact_stream || true
-echo "[live-supervisor] beta redacted [tuning]/[perf] lines:"
-grep -E '\[tuning\]|\[perf\] (interval|mem|summary) ' "$BETA_LOG" \
+echo "[live-supervisor] beta redacted [tuning]/[boot]/[perf] lines:"
+grep -E '\[tuning\]|\[boot\]|\[perf\] (interval|mem|summary|egl) ' "$BETA_LOG" \
   | redact_stream || true
