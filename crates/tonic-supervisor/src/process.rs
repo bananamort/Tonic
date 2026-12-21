@@ -573,8 +573,8 @@ impl Supervisor {
         {
             let inst = &mut self.instances[idx];
             inst.desired_running = true;
-            inst.restarts = 0;
             if explicit {
+                inst.restarts = 0;
                 inst.freeze_restarts = 0;
             }
             inst.freeze_watch = None;

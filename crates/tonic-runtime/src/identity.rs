@@ -2,7 +2,8 @@
 //!
 //! Adapted from Cordial's `identity.rs` (GPL-3.0-or-later), with the desktop
 //! Secret Service stripped in favour of Tonic's owner-only profile file store.
-//! Headless CI has no prior GUI `DID_LOG_IN`, so [`adopt_from_cookie`] can ask
+//! Headless CI has no prior GUI `DID_LOG_IN`, so
+//! [`adopt_from_cookie_with_rotation`] can ask
 //! `users.roblox.com/v1/users/authenticated` with an injected
 //! `.ROBLOSECURITY` cookie when no cached identity exists. User ids,
 //! usernames and cookies are never logged.
@@ -163,12 +164,9 @@ where
         .ok_or_else(|| "authenticated user response did not contain a usable identity".into())
 }
 
-pub fn fetch_authenticated(cookie: &str) -> Result<Identity, String> {
-    fetch_authenticated_with_rotation(cookie).map(|(identity, _)| identity)
-}
-
-/// Like [`fetch_authenticated`], also returning a rotated `.ROBLOSECURITY`
-/// value when Roblox included one in a `Set-Cookie` response header.
+/// Like [`fetch_authenticated_with`], also returning a rotated
+/// `.ROBLOSECURITY` value when Roblox included one in a `Set-Cookie` response
+/// header.
 pub fn fetch_authenticated_with_rotation(
     cookie: &str,
 ) -> Result<(Identity, Option<String>), String> {
@@ -375,10 +373,6 @@ pub fn adopt_from_cookie_with_rotation(cookie: &str) -> (bool, Option<String>) {
             (false, None)
         }
     }
-}
-
-pub fn adopt_from_cookie(cookie: &str) -> bool {
-    adopt_from_cookie_with_rotation(cookie).0
 }
 
 /// # Safety

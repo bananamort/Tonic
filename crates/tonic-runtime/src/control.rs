@@ -1303,7 +1303,7 @@ mod tests {
         backend.set_mode(GraphicsMode::Minimal).unwrap();
         assert_eq!(backend.mode(), GraphicsMode::Minimal);
         let stored = backend.current_config();
-        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::Off);
+        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::All);
         assert!(!stored.draw_skip_explicit);
 
         let mut explicit_config = GraphicsConfig::for_mode(GraphicsMode::Minimal);

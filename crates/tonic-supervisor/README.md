@@ -108,10 +108,10 @@ below can be appended to `worker.args` or an instance's `args` and work in
 either graphics mode:
 
 - `--skip-draws <off|all|every-n>` / `--draw-skip <N>` (`1` = off)
-  controls draw-call skipping. Default: `off` in both `minimal` and
-  `cpu-render`; both flags override that default in either mode. Live
-  `set-mode` applies the target mode's default when the flag was omitted
-  (preserving explicit overrides), so mode switches do not leave
+  controls draw-call skipping. Default: `all` boot-deferred in `minimal`,
+  `off` in `cpu-render`; both flags override that default in either mode.
+  Live `set-mode` applies the target mode's default when the flag was
+  omitted (preserving explicit overrides), so mode switches do not leave
   `cpu-render` screenshots draw-starved.
 - `--llvmpipe-threads <1..=64|auto>` sets `LP_NUM_THREADS` before Mesa
   loads. Default: `1` in `minimal` (only when `LP_NUM_THREADS` is unset) and

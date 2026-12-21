@@ -36,9 +36,10 @@ engine options:
   --render-scale <S>           downscale render target from viewport, 0.05..=1.0
   --skip-swaps                 skip eglSwapBuffers (default in minimal)
   --no-skip-swaps              perform eglSwapBuffers (default in cpu-render)
-  --skip-draws <mode>          off | all | every-n (default: off in minimal and cpu-render)
-  --draw-skip <N>              keep one draw call in every N; 1 = off (overrides the
-                               default; default: 1 = off)
+  --skip-draws <mode>          off | all | every-n (default: all boot-deferred in
+                               minimal, off in cpu-render)
+  --draw-skip <N>              keep one draw call in every N; 1 = off (overrides
+                               the default)
   --llvmpipe-threads <N|auto>  Mesa llvmpipe LP_NUM_THREADS, 1..=64 (default: 1 in
                                minimal unless LP_NUM_THREADS is set; auto in cpu-render;
                                explicit auto clears LP_NUM_THREADS)
@@ -540,7 +541,7 @@ mod tests {
             (64, 64)
         );
         assert!(opt.graphics.skip_swaps);
-        assert_eq!(opt.graphics.draw_skip, DrawSkip::Off);
+        assert_eq!(opt.graphics.draw_skip, DrawSkip::All);
         assert!(!opt.graphics.draw_skip_explicit);
         assert_eq!(opt.graphics.llvmpipe_threads, LlvmpipeThreads::Count(1));
         assert_eq!(opt.graphics.malloc_arena_max, MallocArenaMax::Count(2));

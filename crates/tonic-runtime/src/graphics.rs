@@ -126,7 +126,7 @@ impl DrawSkip {
         }
     }
 
-    /// Parse `--draw-skip <N>`, where `1` is off (the default) and
+    /// Parse `--draw-skip <N>`, where `1` is off and
     /// `2..=i32::MAX` keeps one draw call in every `N`.
     pub fn parse_draw_skip(text: &str) -> Option<Self> {
         let count: u32 = text.trim().parse().ok()?;
@@ -140,7 +140,7 @@ impl DrawSkip {
 
     pub fn default_for(mode: GraphicsMode) -> Self {
         match mode {
-            GraphicsMode::Minimal => Self::Off,
+            GraphicsMode::Minimal => Self::All,
             GraphicsMode::CpuRender => Self::Off,
         }
     }
@@ -1011,7 +1011,7 @@ mod tests {
         assert_eq!((minimal.target_width, minimal.target_height), (64, 64));
         assert!(minimal.skip_swaps);
         assert_eq!(minimal.fps, 5);
-        assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert_eq!(minimal.draw_skip, DrawSkip::All);
         assert!(!minimal.draw_skip_explicit);
         assert_eq!(minimal.llvmpipe_threads, LlvmpipeThreads::Count(1));
         assert_eq!(minimal.malloc_arena_max, MallocArenaMax::Count(2));
@@ -1183,13 +1183,13 @@ mod tests {
 
     #[test]
     fn draw_skip_defaults_are_mode_aware_and_explicit_overrides_stick() {
-        assert_eq!(DrawSkip::default_for(GraphicsMode::Minimal), DrawSkip::Off);
+        assert_eq!(DrawSkip::default_for(GraphicsMode::Minimal), DrawSkip::All);
         assert_eq!(
             DrawSkip::default_for(GraphicsMode::CpuRender),
             DrawSkip::Off
         );
         let minimal = GraphicsConfig::for_mode(GraphicsMode::Minimal);
-        assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert_eq!(minimal.draw_skip, DrawSkip::All);
         assert!(!minimal.draw_skip_explicit);
         let render = GraphicsConfig::for_mode(GraphicsMode::CpuRender);
         assert_eq!(render.draw_skip, DrawSkip::Off);

@@ -209,11 +209,6 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Begin watching a client whose log has not been written yet.
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self::since(dir.into(), SystemTime::now())
-    }
-
     /// Begin watching a client spawned at `since` (take the timestamp before
     /// spawning so a log from the new client cannot predate it).
     pub fn since(dir: PathBuf, since: SystemTime) -> Self {
