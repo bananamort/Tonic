@@ -498,7 +498,20 @@ if [ -n "${ROBLOX_COOKIE:-}" ]; then
     dump_kick_log
     exit 1
   fi
-  if grep -Eq "\[game\] disconnected:|\[game\] left experience|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" /tmp/tonic-sanitized.log; then
+  # A single-boot startup logs `leaveUGCGameInternal` before the game join
+  # begins (the app shell handing over to the experience). Only a leave after
+  # joining has started, or an explicit disconnect/error hook, proves a kick.
+  LEFT_AFTER_JOIN=0
+  if grep -Eq "\[game\] disconnected:|\[roblox\] exitGameWithError|\[roblox\] gameDidLeave" /tmp/tonic-sanitized.log; then
+    LEFT_AFTER_JOIN=1
+  elif awk '
+    /^\[game\] (joining server|joined place|server )/ { joined = 1 }
+    /^\[game\] left experience/ && joined { left = 1 }
+    END { exit(left ? 0 : 1) }
+  ' /tmp/tonic-sanitized.log; then
+    LEFT_AFTER_JOIN=1
+  fi
+  if [ "$LEFT_AFTER_JOIN" -eq 1 ]; then
     echo "[live] disconnected/kicked before 120s run ended" >&2
     dump_kick_log
     exit 1
