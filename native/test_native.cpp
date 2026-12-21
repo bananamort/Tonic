@@ -215,8 +215,11 @@ std::string jni_string(JNIEnv* env, jobject value) {
 
 struct InitCapture {
     std::string user_agent;
+    std::string build_variant;
     bool is_tablet = false;
     std::string os_version;
+    std::string app_version;
+    std::string app_build_variant;
     std::string device_name;
     std::string manufacturer;
     std::string device_sku;
@@ -251,6 +254,9 @@ void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
     jobject ua = env->GetObjectField(
         params, field_id(init_cls, "userAgent", "Ljava/lang/String;"));
     g_capture.user_agent = jni_string(env, ua);
+    g_capture.build_variant =
+        jni_string(env, env->GetObjectField(
+                            params, field_id(init_cls, "buildVariant", "Ljava/lang/String;")));
     g_capture.is_tablet =
         env->GetBooleanField(params, field_id(init_cls, "isTablet", "Z")) != JNI_FALSE;
 
@@ -262,6 +268,12 @@ void capture_init_params(JNIEnv* env, jobject /*activity*/, jobject params) {
     g_capture.os_version =
         jni_string(env, env->GetObjectField(
                             dev, field_id(dev_cls, "osVersion", "Ljava/lang/String;")));
+    g_capture.app_version =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "appVersion", "Ljava/lang/String;")));
+    g_capture.app_build_variant =
+        jni_string(env, env->GetObjectField(
+                            dev, field_id(dev_cls, "appBuildVariant", "Ljava/lang/String;")));
     g_capture.device_name =
         jni_string(env, env->GetObjectField(
                             dev, field_id(dev_cls, "deviceName", "Ljava/lang/String;")));
@@ -406,6 +418,7 @@ int main() {
         assert(current_ua().find("ROBLOX Android App 0.0.0 Phone Hybrid()") !=
                std::string::npos);
         (void)unsetenv("CORDIAL_ENGINE_VERSION");
+        assert(tonic_set_engine_version("2.734.0.917") == 0);
 
         TonicDeviceProfile bad = fixture_to_c(kProfiles[0]);
         bad.android_release = "13";
@@ -439,13 +452,14 @@ int main() {
 
         const std::string sdk = std::to_string(fixture.sdk_int);
         const std::string form = fixture.form_factor == 1 ? "Tablet" : "Phone";
+        const std::string app = "2.734.917";
         const std::string ua = current_ua();
         assert(ua == g_capture.user_agent);
         assert(ua.find(std::string(fixture.manufacturer) + " " + fixture.model + "; " +
                        fixture.android_release) != std::string::npos);
-        assert(ua.find("ROBLOX Android App 0.0.0 " + form +
-                       " Hybrid() GooglePlayStore RobloxApp/0.0.0 "
-                       "(GlobalDist; GooglePlayStore)") != std::string::npos);
+        assert(ua.find("ROBLOX Android App " + app + " " + form +
+                       " Hybrid() GooglePlayStore RobloxApp/" + app +
+                       " (GlobalDist; GooglePlayStore)") != std::string::npos);
         assert(ua.find("Cordial") == std::string::npos);
         assert(ua.find("Windows 11 PC") == std::string::npos);
         const std::string resolution =
@@ -456,6 +470,9 @@ int main() {
 
         // DeviceParams.
         assert(g_capture.os_version == sdk);
+        assert(g_capture.app_version == app);
+        assert(g_capture.app_build_variant == "googleProdRelease");
+        assert(g_capture.build_variant == "googleProdRelease");
         assert(g_capture.device_name == fixture.model);
         assert(g_capture.manufacturer == fixture.manufacturer);
         assert(g_capture.device_sku == fixture.device_sku);
@@ -496,6 +513,8 @@ int main() {
             return jni_string(env, env->GetObjectField(dsp, id));
         };
         assert(dsp_string("osVersion") == sdk);
+        assert(dsp_string("appVersion") == app);
+        assert(dsp_string("appBuildVariant") == "googleProdRelease");
         assert(dsp_string("deviceName") == fixture.model);
         assert(dsp_string("manufacturer") == fixture.manufacturer);
         assert(dsp_string("deviceSku") == fixture.device_sku);
@@ -537,6 +556,7 @@ int main() {
     }
     const TonicDeviceProfile reset_profile = fixture_to_c(kProfiles[0]);
     assert(tonic_set_device_profile(&reset_profile) == 0);
+    assert(tonic_set_engine_version("") == 0);
 
     {
         // CORDIAL_DPI_SCALE remains an explicit PlatformParams.dpiScale

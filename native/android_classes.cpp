@@ -633,8 +633,9 @@ public:
         p->manufacturer    = str(profile.manufacturer);
         p->deviceSku       = str(profile.device_sku);
         p->socModel        = str(profile.soc_model);
-        p->appBuildVariant = str("release");
-        p->appVersion      = str("");
+        p->appBuildVariant = str("googleProdRelease");
+        const std::string app_version = tonic::app_version();
+        p->appVersion      = str(app_version.c_str());
         p->cpu64Bit        = true;
         return p;
     }

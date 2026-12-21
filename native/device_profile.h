@@ -52,6 +52,7 @@ const TonicDeviceProfile& device_profile();
 const char* device_profile_form_factor();
 std::string device_sdk_version();
 std::string engine_version();
+std::string app_version();
 } // namespace tonic
 #endif
 

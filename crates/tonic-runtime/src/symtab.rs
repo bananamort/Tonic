@@ -1414,7 +1414,7 @@ mod tests {
                 .iter()
                 .filter(|e| e.symbol.starts_with("AAudio"))
                 .count(),
-            25
+            26
         );
         let opensl = table
             .libraries

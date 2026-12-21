@@ -76,6 +76,7 @@ struct AAudioStream {
     int32_t sample_rate = static_cast<int32_t>(kSampleRate);
     int32_t frames_per_burst = kOutputBurstFrames;
     int32_t buffer_capacity = kOutputBurstFrames;
+    int32_t buffer_size = kOutputBurstFrames;
     AAudioStream_dataCallback data_callback = nullptr;
     void* data_user = nullptr;
     AAudioStream_errorCallback error_callback = nullptr;
@@ -271,7 +272,10 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* builder,
     s->channels = static_cast<int32_t>(input ? kInputChannels : kOutputChannels);
     s->sample_rate = static_cast<int32_t>(kSampleRate);
     s->frames_per_burst = input ? kInputBurstFrames : kOutputBurstFrames;
-    s->buffer_capacity = input ? kInputRingFrames : s->frames_per_burst;
+    s->buffer_capacity = builder->buffer_capacity > 0
+                             ? builder->buffer_capacity
+                             : (input ? kInputRingFrames : s->frames_per_burst);
+    s->buffer_size = s->buffer_capacity;
     s->data_callback = builder->data_callback;
     s->data_user = builder->data_user;
     s->error_callback = builder->error_callback;
@@ -339,13 +343,31 @@ aaudio_result_t AAudioStream_waitForStateChange(AAudioStream* stream,
                                                 aaudio_stream_state_t currentState,
                                                 aaudio_stream_state_t* nextState,
                                                 int64_t timeoutNanoseconds) {
-    (void)currentState;
-    (void)timeoutNanoseconds;
     if (stream == nullptr) return AAUDIO_ERROR_NULL;
-    if (nextState != nullptr) {
-        *nextState = stream->state.load(std::memory_order_relaxed);
+    const int64_t wait_ns = timeoutNanoseconds > 0 ? timeoutNanoseconds : 0;
+    const auto timeout = std::chrono::nanoseconds(wait_ns);
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        const aaudio_stream_state_t state =
+            stream->state.load(std::memory_order_acquire);
+        if (state != currentState) {
+            if (nextState != nullptr) *nextState = state;
+            return AAUDIO_OK;
+        }
+        if (wait_ns == 0) {
+            if (nextState != nullptr) *nextState = state;
+            return AAUDIO_ERROR_TIMEOUT;
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (elapsed >= timeout) {
+            if (nextState != nullptr) *nextState = state;
+            return AAUDIO_ERROR_TIMEOUT;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(timeout - elapsed);
+        std::this_thread::sleep_for(
+            std::min(remaining, std::chrono::nanoseconds(1000000)));
     }
-    return AAUDIO_OK;
 }
 
 int32_t AAudioStream_getSampleRate(AAudioStream* stream) {
@@ -369,14 +391,17 @@ int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream* stream) {
 }
 
 int32_t AAudioStream_getBufferSizeInFrames(AAudioStream* stream) {
-    return AAudioStream_getBufferCapacityInFrames(stream);
+    return stream != nullptr ? stream->buffer_size : 0;
 }
 
 aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream* stream,
                                                    int32_t numFrames) {
-    (void)numFrames;
     if (stream == nullptr) return AAUDIO_ERROR_NULL;
-    return AAudioStream_getBufferCapacityInFrames(stream);
+    if (stream->buffer_capacity <= 0) return AAUDIO_ERROR_INVALID_STATE;
+    const int32_t clamped =
+        std::clamp(numFrames, 1, stream->buffer_capacity);
+    stream->buffer_size = clamped;
+    return clamped;
 }
 
 int32_t AAudioStream_getXRunCount(AAudioStream* stream) {
@@ -465,6 +490,8 @@ static const TonicAudioSymbol kTonicAaudioSymbols[] = {
     {"AAudioStream_requestStop", reinterpret_cast<void*>(&AAudioStream_requestStop)},
     {"AAudioStream_setBufferSizeInFrames",
      reinterpret_cast<void*>(&AAudioStream_setBufferSizeInFrames)},
+    {"AAudioStream_waitForStateChange",
+     reinterpret_cast<void*>(&AAudioStream_waitForStateChange)},
 };
 
 const TonicAudioSymbol* tonic_aaudio_symbols(size_t* count) {

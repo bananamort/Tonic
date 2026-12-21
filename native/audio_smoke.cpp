@@ -38,8 +38,33 @@ bool aaudio_checks(TonicAudioSmokeReport* out) {
     out->buffer_capacity = AAudioStream_getBufferCapacityInFrames(output);
     if (out->sample_rate != 48000 || out->channels != 2 ||
         out->format != AAUDIO_FORMAT_PCM_FLOAT ||
-        out->frames_per_burst != 1024 || out->buffer_capacity != 1024 ||
+        out->frames_per_burst != 1024 || out->buffer_capacity != 9216 ||
+        AAudioStream_getBufferSizeInFrames(output) != 9216 ||
         AAudioStream_getState(output) != AAUDIO_STREAM_STATE_OPEN) {
+        AAudioStream_close(output);
+        return false;
+    }
+    if (AAudioStream_setBufferSizeInFrames(output, 2048) != 2048 ||
+        AAudioStream_getBufferSizeInFrames(output) != 2048 ||
+        AAudioStream_setBufferSizeInFrames(output, 0) != 1 ||
+        AAudioStream_getBufferSizeInFrames(output) != 1 ||
+        AAudioStream_setBufferSizeInFrames(output, 100000) != 9216 ||
+        AAudioStream_getBufferSizeInFrames(output) != 9216) {
+        AAudioStream_close(output);
+        return false;
+    }
+    aaudio_stream_state_t next_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    if (AAudioStream_waitForStateChange(output, AAUDIO_STREAM_STATE_OPEN,
+                                        &next_state, 0) != AAUDIO_ERROR_TIMEOUT ||
+        next_state != AAUDIO_STREAM_STATE_OPEN) {
+        AAudioStream_close(output);
+        return false;
+    }
+    next_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    if (AAudioStream_waitForStateChange(
+            output, AAUDIO_STREAM_STATE_UNINITIALIZED, &next_state, 0) !=
+            AAUDIO_OK ||
+        next_state != AAUDIO_STREAM_STATE_OPEN) {
         AAudioStream_close(output);
         return false;
     }
@@ -50,6 +75,28 @@ bool aaudio_checks(TonicAudioSmokeReport* out) {
         AAudioStream_requestStop(output) != AAUDIO_OK ||
         AAudioStream_getState(output) != AAUDIO_STREAM_STATE_STOPPED ||
         AAudioStream_close(output) != AAUDIO_OK) {
+        return false;
+    }
+
+    AAudioStreamBuilder* default_builder = nullptr;
+    if (AAudio_createStreamBuilder(&default_builder) != AAUDIO_OK ||
+        default_builder == nullptr) {
+        return false;
+    }
+    AAudioStreamBuilder_setDirection(default_builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setFormat(default_builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStream* default_output = nullptr;
+    if (AAudioStreamBuilder_openStream(default_builder, &default_output) !=
+            AAUDIO_OK ||
+        default_output == nullptr) {
+        AAudioStreamBuilder_delete(default_builder);
+        return false;
+    }
+    AAudioStreamBuilder_delete(default_builder);
+    if (AAudioStream_getFramesPerBurst(default_output) != 1024 ||
+        AAudioStream_getBufferCapacityInFrames(default_output) != 1024 ||
+        AAudioStream_getBufferSizeInFrames(default_output) != 1024 ||
+        AAudioStream_close(default_output) != AAUDIO_OK) {
         return false;
     }
 
@@ -100,8 +147,8 @@ bool aaudio_checks(TonicAudioSmokeReport* out) {
         tonic_aaudio_streams_opened() - opened_before;
     out->aaudio_streams_closed =
         tonic_aaudio_streams_closed() - closed_before;
-    return out->aaudio_streams_opened == 2 &&
-           out->aaudio_streams_closed == 2;
+    return out->aaudio_streams_opened == 3 &&
+           out->aaudio_streams_closed == 3;
 }
 
 bool opensl_checks(TonicAudioSmokeReport* out) {

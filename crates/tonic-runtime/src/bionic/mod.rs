@@ -1269,7 +1269,7 @@ pub fn announce_audio_backend() {
 ///
 /// Unlike OpenSL ES above, none of these are linked: `libroblox.so` has no
 /// undefined `AAudio*` symbols at all. It reaches them by `dlopen`ing
-/// `libaaudio.so` and `dlsym`ing the 25 names in
+/// `libaaudio.so` and `dlsym`ing the 26 names in
 /// `docs/analysis/aaudio-contract.md` — but only after
 /// `org.fmod.FMOD.supportsAAudio()` has said yes, which is the actual gate
 /// and which was measured, not assumed; see the comment on that method.
@@ -1287,7 +1287,8 @@ pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
 #[cfg(test)]
 mod aaudio_tests {
     /// The 25 names `libroblox.so` 2.734.0.917 looks up, from
-    /// `docs/analysis/aaudio-contract.md`.
+    /// `docs/analysis/aaudio-contract.md`, plus `waitForStateChange` which
+    /// Mocktail/Cordial name for newer builds and Tonic exposes for parity.
     ///
     /// Duplicated here on purpose rather than generated from the C++ table:
     /// this is the assertion that the table and the measurement still agree.
@@ -1321,6 +1322,7 @@ mod aaudio_tests {
         "AAudioStream_requestStart",
         "AAudioStream_requestStop",
         "AAudioStream_setBufferSizeInFrames",
+        "AAudioStream_waitForStateChange",
     ];
 
     #[test]
