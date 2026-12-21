@@ -434,11 +434,13 @@ runtime_diagnosis() {
 }
 LIFECYCLE_FINGERPRINT='Forcing finalize|RenderView destroyed|~UgcExperienceController|~SurfaceController|stepDataModelJob: No DM yet|Bind workspace now|getFlags: success|onFlagsFailed|startLuaApp_|startApp|StartGame|SurfaceController::'
 SENSITIVE_ENGINE_LINE='cookie|ROBLOSECURITY|token|userId|username|displayName'
+ENGINE_HARMLESS_SPAM='failed to create shader|\[FLog::FMOD\]|FMOD initialization failed'
 ENGINE_LOG_LINE_CAP=80
 
 dump_engine_log_matches() {
   local pattern="$1"
   local empty_message="$2"
+  local exclude_pattern="${3:-a^}"
   local found=0
   local f line
   while IFS= read -r line; do
@@ -450,7 +452,7 @@ dump_engine_log_matches() {
     for f in /tmp/tonic-profiles/live/data/files/appData/logs/*.log; do
       [ -f "$f" ] || continue
       grep -E "$pattern" "$f" 2>/dev/null || true
-    done | grep -viE "$SENSITIVE_ENGINE_LINE" || true
+    done | grep -viE "$SENSITIVE_ENGINE_LINE" | grep -viE "$exclude_pattern" || true
   )
   if [ "$found" -eq 0 ]; then
     echo "$empty_message" >&2
@@ -466,7 +468,8 @@ dump_lifecycle_log() {
 dump_kick_log() {
   dump_engine_log_matches \
     "Disconnection Notification|Client:Disconnect|Error|${LIFECYCLE_FINGERPRINT}" \
-    "[live] engine logs contained no disconnect/error lines"
+    "[live] engine logs contained no disconnect/error lines" \
+    "$ENGINE_HARMLESS_SPAM"
 }
 
 dump_lifecycle_log

@@ -152,13 +152,15 @@ print_log_head() {
 }
 
 LIFECYCLE_FINGERPRINT='Forcing finalize|RenderView destroyed|~UgcExperienceController|~SurfaceController|stepDataModelJob: No DM yet|Bind workspace now|getFlags: success|onFlagsFailed|startLuaApp_|startApp|StartGame|SurfaceController::'
-ENGINE_DISCONNECT_ERROR='Disconnection Notification|Client:Disconnect|Error|HttpTraceError|Could not resolve|status:40|Timedout'
+ENGINE_DISCONNECT_ERROR='Disconnection Notification|Client:Disconnect|Error|HttpTraceError|Could not resolve|status:(4[0-9]{2}|5[0-9]{2})|Timedout'
 SENSITIVE_ENGINE_LINE='cookie|ROBLOSECURITY|token|userId|username|displayName'
+ENGINE_HARMLESS_SPAM='failed to create shader|\[FLog::FMOD\]|FMOD initialization failed'
 ENGINE_LOG_LINE_CAP=80
 
 dump_alpha_engine_log_matches() {
   local pattern="$1"
   local empty_message="$2"
+  local exclude_pattern="${3:-a^}"
   local found=0
   local f line
   while IFS= read -r line; do
@@ -170,7 +172,7 @@ dump_alpha_engine_log_matches() {
     for f in "$ROOT/alpha/data/files/appData/logs"/*.log; do
       [ -f "$f" ] || continue
       grep -E "$pattern" "$f" 2>/dev/null || true
-    done | grep -viE "$SENSITIVE_ENGINE_LINE" || true
+    done | grep -viE "$SENSITIVE_ENGINE_LINE" | grep -viE "$exclude_pattern" || true
   )
   if [ "$found" -eq 0 ]; then
     echo "$empty_message" >&2
@@ -187,7 +189,8 @@ dump_alpha_kick_log() {
   echo "[live-supervisor] alpha engine disconnect/error lines (redacted, max ${ENGINE_LOG_LINE_CAP} lines):" >&2
   dump_alpha_engine_log_matches \
     "${ENGINE_DISCONNECT_ERROR}|${LIFECYCLE_FINGERPRINT}" \
-    "[live-supervisor] alpha engine logs contained no disconnect/error lines"
+    "[live-supervisor] alpha engine logs contained no disconnect/error lines" \
+    "$ENGINE_HARMLESS_SPAM"
 }
 
 print_alpha_failure_diagnostics() {
