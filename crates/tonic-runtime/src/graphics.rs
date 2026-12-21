@@ -691,6 +691,8 @@ pub fn configure_config(config: &GraphicsConfig) -> Result<(), String> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(*config);
     }
+    *DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
     result
 }
 

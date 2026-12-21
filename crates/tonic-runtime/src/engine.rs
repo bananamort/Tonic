@@ -313,6 +313,7 @@ pub fn fetch_apk(opt: &FetchApkOptions) -> Result<(), String> {
 /// so Roblox's Android atexit handlers do not run during teardown.
 pub fn run(opt: EngineOptions) -> ! {
     let _ = PROCESS_START.get_or_init(std::time::Instant::now);
+    crate::freeze_watch::note_start();
     // Apply Mesa/allocator knobs before `perf::start` or any other thread can
     // spawn, and before Mesa is dlopened.
     let process_tuning = opt.graphics.apply_process_tuning();

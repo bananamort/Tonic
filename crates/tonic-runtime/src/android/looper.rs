@@ -389,6 +389,7 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
         // must be called from it rather than a background helper thread.
         crate::cookies::flush_if_dirty();
         crate::game_log::poll();
+        crate::freeze_watch::poll();
         crate::deeplink::tick();
         crate::game_launch::tick();
         crate::graphics::tick_deferred_draw_skip();

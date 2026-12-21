@@ -380,6 +380,7 @@ fn format_assets_line(stats: crate::android::asset::AssetStats) -> String {
     )
 }
 
+// Native EGL draw/swap counters reset when deferred draw-skip engages via apply_runtime_config.
 fn format_egl_line(draw_counts: (u64, u64, u64), swap_counts: (u64, u64, u64)) -> String {
     let (draw_calls, draws_performed, draws_skipped) = draw_counts;
     let (swap_requests, swaps_performed, swaps_skipped) = swap_counts;
