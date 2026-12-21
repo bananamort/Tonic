@@ -211,7 +211,6 @@ const SAFE_HOST_LIBC: &[&str] = &[
     "getenv",
     "geteuid",
     "getgid",
-    "gethostbyname",
     "gethostname",
     "getnameinfo",
     "getopt_long",

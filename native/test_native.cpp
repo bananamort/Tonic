@@ -12,11 +12,26 @@
 #include <cstring>
 #include <elf.h>
 #include <jni.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+// Bionic `struct addrinfo` layout (ai_canonname before ai_addr), as
+// `native/netdb_compat.cpp` produces and Roblox expects.
+struct TestBionicAddrinfo {
+    int ai_flags;
+    int ai_family;
+    int ai_socktype;
+    int ai_protocol;
+    socklen_t ai_addrlen;
+    char* ai_canonname;
+    struct sockaddr* ai_addr;
+    struct TestBionicAddrinfo* ai_next;
+};
 
 static_assert(sizeof(char) == 1, "char must be one byte");
 #if defined(__aarch64__)
@@ -44,6 +59,11 @@ int cordial_set_init_params(void* fn, const char* assets, int width, int height,
 size_t cordial_build_user_agent(char* buf, size_t n);
 void cordial_set_display_size(int width, int height);
 int tonic_set_engine_version(const char* version);
+int cordial_getaddrinfo(const char* node, const char* service,
+                        const TestBionicAddrinfo* hints,
+                        TestBionicAddrinfo** res);
+void cordial_freeaddrinfo(TestBionicAddrinfo* info);
+struct hostent* cordial_gethostbyname(const char* name);
 }
 
 namespace {
@@ -705,6 +725,29 @@ int main() {
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
     assert(tp != 0);
 #endif
+
+    // Crash/backtrace upload hosts are refused before resolution, with
+    // bionic's EAI_NONAME (8) for getaddrinfo and HOST_NOT_FOUND for
+    // gethostbyname; matching is case-insensitive and covers subdomains and
+    // trailing dots.
+    for (const char* host : {
+             "crashes.rbxinfra.com",
+             "CRASHES.RBXINFRA.COM",
+             "upload.crashes.rbxinfra.com",
+             "crashes.rbxinfra.com.",
+             "backtrace.rbx.com",
+             "foo.backtrace.rbx.com.",
+             "backtrace.io",
+             "BACKTRACE.IO.",
+         }) {
+        TestBionicAddrinfo* results =
+            reinterpret_cast<TestBionicAddrinfo*>(static_cast<uintptr_t>(1));
+        assert(cordial_getaddrinfo(host, "443", nullptr, &results) == 8);
+        assert(results == nullptr);
+        h_errno = 0;
+        assert(cordial_gethostbyname(host) == nullptr);
+        assert(h_errno == HOST_NOT_FOUND);
+    }
 
     // UTF-8 input decoding (used for Wayland and X11 key events) must mask
     // high-bit bytes as unsigned. On aarch64 char is already unsigned, while

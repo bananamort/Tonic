@@ -1406,7 +1406,9 @@ pub fn game_activity_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // ------------------------------------------------------------------- netdb
 
-/// `getaddrinfo`/`freeaddrinfo` in bionic's layout — `native/netdb_compat.cpp`.
+/// `getaddrinfo`/`freeaddrinfo` in bionic's layout, plus `gethostbyname`, in
+/// `native/netdb_compat.cpp`. Crash/backtrace upload hosts are blocked with
+/// bionic `EAI_NONAME` (and `HOST_NOT_FOUND` for `gethostbyname`).
 ///
 /// Without these the engine cannot resolve a single hostname: bionic's
 /// `AI_DEFAULT` sets a bit glibc rejects with `EAI_BADFLAGS`, and a result that
@@ -1627,8 +1629,34 @@ mod netdb_tests {
     }
 
     #[test]
+    fn blocked_crash_upload_hosts_are_refused_before_resolution() {
+        let gai = gai();
+        for host in [
+            c"crashes.rbxinfra.com",
+            c"CRASHES.RBXINFRA.COM",
+            c"upload.crashes.rbxinfra.com",
+            c"crashes.rbxinfra.com.",
+            c"backtrace.rbx.com",
+            c"foo.backtrace.rbx.com.",
+            c"backtrace.io",
+            c"BACKTRACE.IO.",
+        ] {
+            let mut res: *mut BionicAddrinfo = std::ptr::dangling_mut();
+            // SAFETY: `host` is a NUL-terminated literal; `res` is writable.
+            let rc = unsafe { gai(host.as_ptr(), c"443".as_ptr(), std::ptr::null(), &mut res) };
+            assert_eq!(rc, 8, "bionic EAI_NONAME for {host:?}");
+            assert!(res.is_null(), "blocked lookup left a result for {host:?}");
+        }
+    }
+
+    #[test]
     fn a_numeric_lookup_returns_the_bionic_layout() {
         lookup_numeric(gai(), freeai());
+    }
+
+    #[test]
+    fn gethostbyname_is_overridden() {
+        assert_ne!(find("gethostbyname"), 0);
     }
 
     #[test]
