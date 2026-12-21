@@ -129,6 +129,21 @@ pub fn init_guest_tls_for_current_thread() {
     unsafe { tonic_tls_init_thread() };
 }
 
+/// Size in bytes of Tonic's fixed aarch64 guest-TLS reserve.
+///
+/// This is exported by the patched linker so bionic `pthread_attr_setstacksize`
+/// can translate an Android stack request to the larger host stack glibc needs
+/// without duplicating the reserve size in another crate.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub fn guest_tls_reserve_size() -> usize {
+    extern "C" {
+        fn tonic_tls_reserve_size() -> usize;
+    }
+    // SAFETY: returns the linker's compile-time reserve size and touches no
+    // caller memory.
+    unsafe { tonic_tls_reserve_size() }
+}
+
 /// Register a virtual library: an soname that exists only as the symbol table
 /// given here.
 pub fn register(name: &str, symbols: &[(String, *mut c_void)]) -> Result<Library, String> {
