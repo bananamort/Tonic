@@ -391,6 +391,7 @@ pub fn pump(duration: std::time::Duration, game_activity_handle: Option<i64>) {
         crate::game_log::poll();
         crate::deeplink::tick();
         crate::game_launch::tick();
+        crate::graphics::tick_deferred_draw_skip();
     }
 }
 

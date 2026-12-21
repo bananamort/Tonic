@@ -403,6 +403,18 @@ pub fn current_swap_counts() -> (u64, u64, u64) {
     }
 }
 
+/// Current `(draw_calls, draws_performed, draws_skipped)` counters.
+pub fn current_draw_counts() -> (u64, u64, u64) {
+    // SAFETY: pure getters over adapter state.
+    unsafe {
+        (
+            tonic_headless_egl_draw_calls(),
+            tonic_headless_egl_draws_performed(),
+            tonic_headless_egl_draws_skipped(),
+        )
+    }
+}
+
 pub fn configure(config: HeadlessConfig) -> Result<(), String> {
     // SAFETY: configure only receives integers and touches no caller-owned memory.
     let rc = unsafe {

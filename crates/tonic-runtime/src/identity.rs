@@ -2,7 +2,8 @@
 //!
 //! Adapted from Cordial's `identity.rs` (GPL-3.0-or-later), with the desktop
 //! Secret Service stripped in favour of Tonic's owner-only profile file store.
-//! Headless CI has no prior GUI `DID_LOG_IN`, so [`adopt_from_cookie`] can ask
+//! Headless CI has no prior GUI `DID_LOG_IN`, so
+//! [`adopt_from_cookie_with_rotation`] can ask
 //! `users.roblox.com/v1/users/authenticated` with an injected
 //! `.ROBLOSECURITY` cookie when no cached identity exists. User ids,
 //! usernames and cookies are never logged.
@@ -163,11 +164,23 @@ where
         .ok_or_else(|| "authenticated user response did not contain a usable identity".into())
 }
 
-pub fn fetch_authenticated(cookie: &str) -> Result<Identity, String> {
-    fetch_authenticated_with(cookie, |url, header| {
-        crate::update::http::get_text_with_headers(url, &[("Cookie", header)])
-            .map_err(|e| e.to_string())
-    })
+/// Like [`fetch_authenticated_with`], also returning a rotated
+/// `.ROBLOSECURITY` value when Roblox included one in a `Set-Cookie` response
+/// header.
+pub fn fetch_authenticated_with_rotation(
+    cookie: &str,
+) -> Result<(Identity, Option<String>), String> {
+    let header = format!(".ROBLOSECURITY={cookie}");
+    let (body, set_cookies) = crate::update::http::get_text_with_headers_capture(
+        AUTH_URL,
+        &[("Cookie", header.as_str()), ("Accept", "application/json")],
+    )
+    .map_err(|e| e.to_string())?;
+    let identity = parse_authenticated_response(&body).ok_or_else(|| {
+        "authenticated user response did not contain a usable identity".to_string()
+    })?;
+    let rotated = crate::cookies::rotated_cookie_from_set_cookies(&set_cookies);
+    Ok((identity, rotated))
 }
 
 pub fn load(dir: &Path) -> Option<Identity> {
@@ -324,18 +337,23 @@ pub fn engine_signed_in() -> bool {
 
 /// Fetch identity from the authenticated endpoint for a `.ROBLOSECURITY`
 /// cookie when no cached identity exists, then publish it to the mirrors and
-/// store it in the profile.
-pub fn adopt_from_cookie(cookie: &str) -> bool {
+/// store it in the profile. Returns whether an identity was adopted and any
+/// rotated cookie value received in a `Set-Cookie` response header.
+pub fn adopt_from_cookie_with_rotation(cookie: &str) -> (bool, Option<String>) {
     if !enabled() {
-        return false;
+        return (false, None);
     }
     if let Ok(current) = CURRENT.lock() {
         if current.is_some() {
-            return true;
+            return (true, None);
         }
     }
-    match fetch_authenticated(cookie) {
-        Ok(id) => {
+    match fetch_authenticated_with_rotation(cookie) {
+        Ok((id, rotated)) => {
+            println!(
+                "  [identity] authenticated lookup: set_cookie={}",
+                if rotated.is_some() { "yes" } else { "no" }
+            );
             if let Ok(mut current) = CURRENT.lock() {
                 *current = Some(id.clone());
             }
@@ -348,11 +366,11 @@ pub fn adopt_from_cookie(cookie: &str) -> bool {
                 ),
                 Err(e) => eprintln!("[identity] authenticated user not saved: {e}"),
             }
-            true
+            (true, rotated)
         }
         Err(e) => {
             eprintln!("[identity] authenticated lookup failed: {e}");
-            false
+            (false, None)
         }
     }
 }

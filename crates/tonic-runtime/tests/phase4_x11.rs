@@ -218,7 +218,7 @@ fn x11_window_presents_resizes_forwards_input_and_closes_under_xvfb() {
         None,
         None,
         Some(false),
-        DrawSkip::Off,
+        Some(DrawSkip::Off),
         None,
         None,
     )

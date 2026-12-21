@@ -27,12 +27,31 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 
 /// GET `url` with optional request headers and return the response body text.
 pub fn get_text_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<String, Unreachable> {
+    get_text_with_headers_capture(url, headers).map(|(body, _)| body)
+}
+
+/// GET `url` and return the body text plus every `Set-Cookie` response header.
+///
+/// Roblox rotates `.ROBLOSECURITY` through `Set-Cookie`; callers that send an
+/// authenticated request must inspect these values rather than assuming their
+/// stored cookie remains current.
+pub fn get_text_with_headers_capture(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<(String, Vec<String>), Unreachable> {
     let host = url_policy::host_of(url)?;
     let agent = url_policy::agent(CONNECT, TIMEOUT);
     let (final_url, mut response) =
         url_policy::walk(&agent, url, &url_policy::Allowed::exactly(host), headers)?;
 
     let status = response.status().as_u16();
+    let set_cookies: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .collect();
     let body = response
         .body_mut()
         .with_config()
@@ -50,7 +69,7 @@ pub fn get_text_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<Stri
             body,
         });
     }
-    Ok(body)
+    Ok((body, set_cookies))
 }
 
 pub fn get_text(url: &str) -> Result<String, Unreachable> {

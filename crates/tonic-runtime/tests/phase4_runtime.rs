@@ -61,7 +61,7 @@ fn screenshot_capture_and_setmode_live_toggle_work_on_offscreen_cpu_render() {
         None,
         None,
         Some(false),
-        DrawSkip::Off,
+        Some(DrawSkip::Off),
         None,
         None,
     )

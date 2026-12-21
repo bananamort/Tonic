@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     gcc \
     git \
+    jq \
     libclang-rt-18-dev \
     libegl-dev \
     libegl1 \

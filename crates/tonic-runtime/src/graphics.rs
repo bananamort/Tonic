@@ -7,6 +7,8 @@
 //! single resolved `[tuning]` line. Linux/Mesa/allocator knobs default to
 //! conservative values in `minimal` and full quality in `cpu-render`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tonic_core::ipc::GraphicsMode;
 use tonic_linker_sys::headless::{
     self, HeadlessConfig, HeadlessEgl, DRAW_SKIP_ALL, DRAW_SKIP_EVERY_N, DRAW_SKIP_OFF,
@@ -38,6 +40,13 @@ pub fn mode_label(mode: GraphicsMode) -> &'static str {
         GraphicsMode::Minimal => "minimal",
         GraphicsMode::CpuRender => "cpu-render",
     }
+}
+
+/// Whether startup has progressed far enough to engage a deferred draw-skip
+/// policy. Mirrors `game_launch::should_dispatch_launch`: the single app shell
+/// boot is ready once it reaches its interactive home.
+pub fn startup_draw_skip_ready(home_interactive: bool) -> bool {
+    home_interactive
 }
 
 /// Parse a `<WxH>` viewport or render size, enforcing positive bounds.
@@ -82,8 +91,7 @@ fn validate_dimensions(what: &str, dimensions: (i32, i32)) -> Result<(), String>
 /// How draw calls (`glDrawArrays` / `glDrawElements`) are skipped.
 ///
 /// `EveryN(n)` performs the first draw call of every group of `n` and skips
-/// the rest, so the first render step always draws even when opting in. The
-/// default is `Off` so the post-gate render step is never starved.
+/// the rest, so the first render step always draws even when opting in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DrawSkip {
     #[default]
@@ -116,7 +124,7 @@ impl DrawSkip {
         }
     }
 
-    /// Parse `--draw-skip <N>`, where `1` is off (the default) and
+    /// Parse `--draw-skip <N>`, where `1` is off and
     /// `2..=i32::MAX` keeps one draw call in every `N`.
     pub fn parse_draw_skip(text: &str) -> Option<Self> {
         let count: u32 = text.trim().parse().ok()?;
@@ -125,6 +133,13 @@ impl DrawSkip {
             1 => Some(Self::Off),
             n if n <= Self::MAX_DRAW_SKIP => Some(Self::EveryN(n)),
             _ => None,
+        }
+    }
+
+    pub fn default_for(mode: GraphicsMode) -> Self {
+        match mode {
+            GraphicsMode::Minimal => Self::All,
+            GraphicsMode::CpuRender => Self::Off,
         }
     }
 
@@ -295,6 +310,7 @@ pub struct GraphicsConfig {
     pub draw_skip: DrawSkip,
     pub llvmpipe_threads: LlvmpipeThreads,
     pub malloc_arena_max: MallocArenaMax,
+    pub draw_skip_explicit: bool,
     pub llvmpipe_threads_explicit: bool,
     pub malloc_arena_max_explicit: bool,
 }
@@ -316,9 +332,10 @@ impl GraphicsConfig {
             target_width,
             target_height,
             skip_swaps: mode == GraphicsMode::Minimal,
-            draw_skip: DrawSkip::Off,
+            draw_skip: DrawSkip::default_for(mode),
             llvmpipe_threads: LlvmpipeThreads::default_for(mode),
             malloc_arena_max: MallocArenaMax::default_for(mode),
+            draw_skip_explicit: false,
             llvmpipe_threads_explicit: false,
             malloc_arena_max_explicit: false,
         }
@@ -333,7 +350,7 @@ impl GraphicsConfig {
         render_size: Option<(i32, i32)>,
         render_scale: Option<f64>,
         skip_swaps: Option<bool>,
-        draw_skip: DrawSkip,
+        draw_skip: Option<DrawSkip>,
         llvmpipe_threads: Option<LlvmpipeThreads>,
         malloc_arena_max: Option<MallocArenaMax>,
     ) -> Result<Self, String> {
@@ -353,10 +370,11 @@ impl GraphicsConfig {
             target_width,
             target_height,
             skip_swaps: skip_swaps.unwrap_or(mode == GraphicsMode::Minimal),
-            draw_skip,
+            draw_skip: draw_skip.unwrap_or_else(|| DrawSkip::default_for(mode)),
             llvmpipe_threads: llvmpipe_threads
                 .unwrap_or_else(|| LlvmpipeThreads::default_for(mode)),
             malloc_arena_max: malloc_arena_max.unwrap_or_else(|| MallocArenaMax::default_for(mode)),
+            draw_skip_explicit: draw_skip.is_some(),
             llvmpipe_threads_explicit: llvmpipe_threads.is_some(),
             malloc_arena_max_explicit: malloc_arena_max.is_some(),
         })
@@ -537,14 +555,134 @@ pub fn install_render_services() {
     crate::screenshot::install_render_callback();
 }
 
+static ACTIVE_GRAPHICS_CONFIG: Mutex<Option<GraphicsConfig>> = Mutex::new(None);
+static DEFERRED_DRAW_SKIP: Mutex<Option<DrawSkip>> = Mutex::new(None);
+static DEFERRED_DRAW_SKIP_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn take_deferred_draw_skip_if_ready(
+    deferred: &Mutex<Option<DrawSkip>>,
+    home_interactive: bool,
+) -> Option<DrawSkip> {
+    if !startup_draw_skip_ready(home_interactive) {
+        return None;
+    }
+    deferred.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Keep the native draw-skip off while a startup deferral is pending. If a
+/// later configuration change targets a different non-Off policy, retarget the
+/// deferral instead of applying it early; switching to Off clears the deferral.
+fn defer_runtime_config(
+    config: &GraphicsConfig,
+    deferred: &mut Option<DrawSkip>,
+) -> GraphicsConfig {
+    let mut effective = *config;
+    if let Some(pending) = *deferred {
+        if effective.draw_skip != pending {
+            *deferred = if effective.draw_skip == DrawSkip::Off {
+                None
+            } else {
+                Some(effective.draw_skip)
+            };
+        }
+    }
+    if deferred.is_some() {
+        effective.draw_skip = DrawSkip::Off;
+    }
+    effective
+}
+
+fn engage_deferred_draw_skip(
+    deferred: &Mutex<Option<DrawSkip>>,
+    active: &GraphicsConfig,
+    home_interactive: bool,
+) -> Option<GraphicsConfig> {
+    let draw_skip = take_deferred_draw_skip_if_ready(deferred, home_interactive)?;
+    let mut engaged = *active;
+    engaged.draw_skip = draw_skip;
+    Some(engaged)
+}
+
+/// Defer a non-Off draw-skip policy until the application shell is ready.
+/// Passing [`DrawSkip::Off`] cancels any pending deferral.
+pub fn set_deferred_draw_skip(draw_skip: DrawSkip) {
+    let mut deferred = DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+    if draw_skip == DrawSkip::Off {
+        *deferred = None;
+        DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
+    } else {
+        *deferred = Some(draw_skip);
+        DEFERRED_DRAW_SKIP_ARMED.store(true, Ordering::Release);
+    }
+}
+
+/// Engage a pending deferred draw-skip exactly once, as soon as startup reaches
+/// the same readiness boundary as `game_launch::tick`. Uses the active graphics
+/// config so a live `SetMode` before engagement keeps its mode, viewport,
+/// target size, swap policy, and FPS.
+pub fn tick_deferred_draw_skip() {
+    if !DEFERRED_DRAW_SKIP_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let home_ready = tonic_linker_sys::game_activity::home_ready();
+    let flags_failed = tonic_linker_sys::game_activity::flags_failed();
+    let home_interactive = tonic_linker_sys::game_activity::home_interactive();
+    if !startup_draw_skip_ready(home_interactive) {
+        return;
+    }
+    let mut active = ACTIVE_GRAPHICS_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(active_config) = *active else {
+        return;
+    };
+    let Some(engaged) =
+        engage_deferred_draw_skip(&DEFERRED_DRAW_SKIP, &active_config, home_interactive)
+    else {
+        return;
+    };
+    DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
+    let draw_skip = engaged.draw_skip;
+    match headless::apply_runtime_config(to_headless_config(&engaged)) {
+        Ok(()) => {
+            *active = Some(engaged);
+            println!(
+                "[graphics] draw-skip engaged: {} (home_ready={} flags_failed={})",
+                draw_skip.label(),
+                home_ready,
+                flags_failed
+            );
+        }
+        Err(e) => println!("[graphics] draw-skip engage failed: {e}"),
+    }
+}
+
 pub fn apply_runtime_config(config: &GraphicsConfig) -> Result<(), String> {
-    headless::apply_runtime_config(to_headless_config(config))
+    let mut active = ACTIVE_GRAPHICS_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut deferred = DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+    let effective = defer_runtime_config(config, &mut deferred);
+    DEFERRED_DRAW_SKIP_ARMED.store(deferred.is_some(), Ordering::Release);
+    let result = headless::apply_runtime_config(to_headless_config(&effective));
+    if result.is_ok() {
+        *active = Some(effective);
+    }
+    result
 }
 
 /// Configure the process-wide adapter from an already-resolved config. Used
 /// after the startup probe drops its temporary context.
 pub fn configure_config(config: &GraphicsConfig) -> Result<(), String> {
-    headless::configure(to_headless_config(config))
+    let result = headless::configure(to_headless_config(config));
+    if result.is_ok() {
+        *ACTIVE_GRAPHICS_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(*config);
+    }
+    *DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
+    result
 }
 
 pub fn current_mode() -> GraphicsMode {
@@ -562,6 +700,10 @@ pub fn current_swap_counts() -> (u64, u64, u64) {
     headless::current_swap_counts()
 }
 
+pub fn current_draw_counts() -> (u64, u64, u64) {
+    headless::current_draw_counts()
+}
+
 pub fn window_backend() -> i32 {
     headless::window_backend()
 }
@@ -576,7 +718,7 @@ pub fn window_x11_id() -> u64 {
 
 pub fn configure_default(mode: GraphicsMode) -> Result<(), String> {
     let config = GraphicsConfig::for_mode(mode);
-    headless::configure(to_headless_config(&config))
+    configure_config(&config)
 }
 
 pub fn software_env_forced() -> bool {
@@ -773,6 +915,70 @@ mod tests {
     }
 
     #[test]
+    fn startup_draw_skip_waits_for_the_single_boot_interactive_home() {
+        assert!(!startup_draw_skip_ready(false));
+        assert!(startup_draw_skip_ready(true));
+    }
+
+    #[test]
+    fn deferred_draw_skip_engages_once_when_startup_is_ready() {
+        let deferred = std::sync::Mutex::new(Some(DrawSkip::All));
+        let mut active = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        active.fps = 7;
+        active.target_width = 160;
+        active.target_height = 90;
+        active.skip_swaps = false;
+        assert_eq!(
+            engage_deferred_draw_skip(&deferred, &active, false),
+            None,
+            "startup must stay deferred until the home is interactive"
+        );
+        assert_eq!(*deferred.lock().unwrap(), Some(DrawSkip::All));
+        let engaged = engage_deferred_draw_skip(&deferred, &active, true)
+            .expect("an interactive home must engage the deferred policy");
+        assert_eq!(engaged.draw_skip, DrawSkip::All);
+        // The active (possibly SetMode-updated) config is preserved.
+        assert_eq!(engaged.fps, 7);
+        assert_eq!((engaged.target_width, engaged.target_height), (160, 90));
+        assert!(!engaged.skip_swaps);
+        assert_eq!(
+            engage_deferred_draw_skip(&deferred, &active, true),
+            None,
+            "engagement must be one-shot"
+        );
+        let clean = std::sync::Mutex::new(Some(DrawSkip::EveryN(2)));
+        let engaged = engage_deferred_draw_skip(&clean, &active, true)
+            .expect("an interactive home must engage the deferred policy");
+        assert_eq!(engaged.draw_skip, DrawSkip::EveryN(2));
+    }
+
+    #[test]
+    fn deferred_draw_skip_masks_native_policy_and_follows_setmode() {
+        let mut active = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        active.draw_skip = DrawSkip::All;
+        active.draw_skip_explicit = true;
+        let mut pending = Some(DrawSkip::All);
+        let masked = defer_runtime_config(&active, &mut pending);
+        assert_eq!(masked.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, Some(DrawSkip::All));
+        // A SetMode-driven change retargets the pending policy without
+        // applying it early.
+        active.draw_skip = DrawSkip::EveryN(3);
+        let retargeted = defer_runtime_config(&active, &mut pending);
+        assert_eq!(retargeted.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, Some(DrawSkip::EveryN(3)));
+        // Explicitly switching the policy to Off clears the deferral.
+        active.draw_skip = DrawSkip::Off;
+        let cleared = defer_runtime_config(&active, &mut pending);
+        assert_eq!(cleared.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, None);
+        // With no pending deferral the requested policy applies directly.
+        active.draw_skip = DrawSkip::All;
+        let applied = defer_runtime_config(&active, &mut pending);
+        assert_eq!(applied.draw_skip, DrawSkip::All);
+    }
+
+    #[test]
     fn mode_defaults_match_phase_one() {
         let minimal = GraphicsConfig::for_mode(GraphicsMode::Minimal);
         assert_eq!(
@@ -782,7 +988,8 @@ mod tests {
         assert_eq!((minimal.target_width, minimal.target_height), (64, 64));
         assert!(minimal.skip_swaps);
         assert_eq!(minimal.fps, 5);
-        assert_eq!(minimal.draw_skip, DrawSkip::Off);
+        assert_eq!(minimal.draw_skip, DrawSkip::All);
+        assert!(!minimal.draw_skip_explicit);
         assert_eq!(minimal.llvmpipe_threads, LlvmpipeThreads::Count(1));
         assert_eq!(minimal.malloc_arena_max, MallocArenaMax::Count(2));
         assert!(!minimal.llvmpipe_threads_explicit);
@@ -792,6 +999,8 @@ mod tests {
         assert_eq!((render.viewport_width, render.viewport_height), (1280, 720));
         assert_eq!((render.target_width, render.target_height), (1280, 720));
         assert!(!render.skip_swaps);
+        assert_eq!(render.draw_skip, DrawSkip::Off);
+        assert!(!render.draw_skip_explicit);
         assert_eq!(render.llvmpipe_threads, LlvmpipeThreads::Auto);
         assert_eq!(render.malloc_arena_max, MallocArenaMax::Auto);
         assert!(!render.llvmpipe_threads_explicit);
@@ -873,7 +1082,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             None,
             None,
         )
@@ -887,7 +1096,7 @@ mod tests {
             None,
             Some(0.5),
             Some(true),
-            DrawSkip::EveryN(3),
+            Some(DrawSkip::EveryN(3)),
             Some(LlvmpipeThreads::Count(4)),
             Some(MallocArenaMax::Count(6)),
         )
@@ -898,6 +1107,7 @@ mod tests {
         assert!(custom.skip_swaps);
         assert_eq!(custom.fps, 12);
         assert_eq!(custom.draw_skip, DrawSkip::EveryN(3));
+        assert!(custom.draw_skip_explicit);
         assert_eq!(custom.llvmpipe_threads, LlvmpipeThreads::Count(4));
         assert_eq!(custom.malloc_arena_max, MallocArenaMax::Count(6));
         assert!(custom.llvmpipe_threads_explicit);
@@ -910,7 +1120,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Auto),
             Some(MallocArenaMax::Auto),
         )
@@ -928,7 +1138,7 @@ mod tests {
                 None,
                 None,
                 None,
-                DrawSkip::Off,
+                None,
                 None,
                 None,
             )
@@ -941,11 +1151,56 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             None,
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn draw_skip_defaults_are_mode_aware_and_explicit_overrides_stick() {
+        assert_eq!(DrawSkip::default_for(GraphicsMode::Minimal), DrawSkip::All);
+        assert_eq!(
+            DrawSkip::default_for(GraphicsMode::CpuRender),
+            DrawSkip::Off
+        );
+        let minimal = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        assert_eq!(minimal.draw_skip, DrawSkip::All);
+        assert!(!minimal.draw_skip_explicit);
+        let render = GraphicsConfig::for_mode(GraphicsMode::CpuRender);
+        assert_eq!(render.draw_skip, DrawSkip::Off);
+        assert!(!render.draw_skip_explicit);
+
+        let minimal_override = GraphicsConfig::resolve(
+            GraphicsMode::Minimal,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            Some(DrawSkip::EveryN(4)),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(minimal_override.draw_skip, DrawSkip::EveryN(4));
+        assert!(minimal_override.draw_skip_explicit);
+
+        let render_override = GraphicsConfig::resolve(
+            GraphicsMode::CpuRender,
+            5,
+            (1280, 720),
+            None,
+            None,
+            None,
+            Some(DrawSkip::All),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(render_override.draw_skip, DrawSkip::All);
+        assert!(render_override.draw_skip_explicit);
     }
 
     #[test]
@@ -974,7 +1229,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Count(4)),
             Some(MallocArenaMax::Count(6)),
         )
@@ -992,7 +1247,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Count(5)),
             Some(MallocArenaMax::Count(3)),
         )
@@ -1010,7 +1265,7 @@ mod tests {
             None,
             None,
             None,
-            DrawSkip::Off,
+            None,
             Some(LlvmpipeThreads::Auto),
             Some(MallocArenaMax::Auto),
         )
@@ -1055,7 +1310,7 @@ mod tests {
             Some((160, 90)),
             None,
             Some(false),
-            DrawSkip::EveryN(2),
+            Some(DrawSkip::EveryN(2)),
             Some(LlvmpipeThreads::Count(3)),
             Some(MallocArenaMax::Count(4)),
         )

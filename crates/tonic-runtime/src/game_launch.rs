@@ -240,18 +240,17 @@ pub fn request_join(target: LaunchTarget) -> Result<(), String> {
     Ok(())
 }
 
-/// How long to wait after the second app shell's `LUA_HOME_PAGE_LOADED` for a
-/// `HOME_PAGE_INTERACTIVE` before treating the loaded home page as ready. The
-/// two notifications arrive back-to-back on a healthy boot; a warm restarted
-/// shell may emit only the former.
+/// How long to wait after `LUA_HOME_PAGE_LOADED` for `HOME_PAGE_INTERACTIVE`
+/// before treating the loaded home page as ready. The two notifications arrive
+/// back-to-back on a healthy boot; a warm restarted shell may emit only the
+/// former.
 const HOME_PAGE_LOADED_SETTLE: Duration = Duration::from_millis(250);
 
 static HOME_PAGE_LOADED_AT: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
 /// Elapsed time since the current app-shell boot first observed
 /// `LUA_HOME_PAGE_LOADED`, keyed by `home_ready` so a `true -> false -> true`
-/// transition between two polls still starts a fresh settle window for the
-/// new boot.
+/// transition between two polls still starts a fresh settle window.
 fn home_page_loaded_elapsed(
     state: &mut Option<(u32, Instant)>,
     home_ready: u32,
@@ -289,7 +288,6 @@ fn should_dispatch_launch(
     signed_in: bool,
     home_interactive: bool,
     home_ready: u32,
-    flags_failed: u32,
     home_page_loaded_for: Option<Duration>,
 ) -> bool {
     if !needs_auth {
@@ -298,38 +296,26 @@ fn should_dispatch_launch(
     if !signed_in {
         return false;
     }
-    // With no flag failure the engine started its only Lua app itself; the
-    // original interactive gate is the right one.
-    if flags_failed == 0 {
-        return home_interactive;
-    }
-    // A launch with onFlagsFailed is followed by the late post-settings/retry
-    // handshake, which begins a second app shell boot. The first shell can
-    // already have reported HOME_PAGE_INTERACTIVE when the account logs in
-    // quickly; dispatching then is finalized at once and the engine returns to
-    // the app shell. Wait for the second boot's Home (home_ready >= 2) and
-    // either its fresh HOME_PAGE_INTERACTIVE or a settled LUA_HOME_PAGE_LOADED.
-    if home_ready < 2 {
-        return false;
-    }
     if home_interactive {
         return true;
     }
-    home_page_loaded_for.is_some_and(|elapsed| elapsed >= HOME_PAGE_LOADED_SETTLE)
+    // Single-boot fallback: a warm shell can report LUA_HOME_PAGE_LOADED
+    // without HOME_PAGE_INTERACTIVE. Only treat it as ready after Home has
+    // been observed and the notification has settled.
+    home_ready >= 1
+        && home_page_loaded_for.is_some_and(|elapsed| elapsed >= HOME_PAGE_LOADED_SETTLE)
 }
 
 pub fn tick() {
     // A cold-start deeplink can make the app shell publish Game.launch before
     // it has finished signing in and before its home screen is interactive.
-    // For an authenticated launch, the engine confirms sign-in with DID_LOG_IN
+    // For an authenticated launch the engine confirms sign-in with DID_LOG_IN
     // and announces readiness with HOME_PAGE_INTERACTIVE; a StartGameParams
     // issued before then launches a DataModel that is immediately finalized
-    // instead of joining. With onFlagsFailed the late retry also starts a
-    // second app shell, so readiness must come from that boot, not the first;
-    // if that boot emits LUA_HOME_PAGE_LOADED without HOME_PAGE_INTERACTIVE,
-    // a 250 ms settle fallback treats the loaded home page as ready.
-    // Guests keep the immediate path because HOME_PAGE_INTERACTIVE may not
-    // fire on a guest/login screen.
+    // instead of joining. If the shell emits LUA_HOME_PAGE_LOADED without
+    // HOME_PAGE_INTERACTIVE, a 250 ms settle fallback after Home treats the
+    // loaded home page as ready. Guests keep the immediate path because
+    // HOME_PAGE_INTERACTIVE may not fire on a guest/login screen.
     let needs_auth = crate::identity::enabled() && crate::identity::known();
     let home_ready = tonic_linker_sys::game_activity::home_ready();
     let launch_ready = should_dispatch_launch(
@@ -337,7 +323,6 @@ pub fn tick() {
         crate::identity::engine_signed_in(),
         tonic_linker_sys::game_activity::home_interactive(),
         home_ready,
-        tonic_linker_sys::game_activity::flags_failed(),
         home_page_loaded_for(home_ready),
     );
     if launch_ready {
@@ -747,32 +732,28 @@ mod tests {
 
     #[test]
     fn a_guest_launches_immediately_but_a_signed_in_launch_waits_for_home_and_login() {
-        assert!(should_dispatch_launch(false, false, false, 0, 1, None));
-        assert!(should_dispatch_launch(false, true, false, 0, 0, None));
-        assert!(!should_dispatch_launch(true, false, false, 2, 1, None));
-        assert!(!should_dispatch_launch(true, true, false, 2, 1, None));
-        assert!(!should_dispatch_launch(true, false, true, 2, 1, None));
-        assert!(should_dispatch_launch(true, true, true, 2, 1, None));
-        assert!(should_dispatch_launch(true, true, true, 1, 0, None));
+        assert!(should_dispatch_launch(false, false, false, 0, None));
+        assert!(should_dispatch_launch(false, true, false, 0, None));
+        assert!(!should_dispatch_launch(true, false, true, 1, None));
+        assert!(!should_dispatch_launch(true, true, false, 0, None));
+        assert!(!should_dispatch_launch(true, true, false, 1, None));
+        assert!(should_dispatch_launch(true, true, true, 0, None));
+        assert!(should_dispatch_launch(true, true, true, 1, None));
     }
 
     #[test]
-    fn a_flag_failed_launch_waits_for_the_second_app_shell_boot() {
-        // The first shell can reach HOME_PAGE_INTERACTIVE once login completes;
-        // it must not be used when the late post/retry cycle still starts a
-        // second shell.
-        assert!(!should_dispatch_launch(true, true, true, 1, 1, None));
-        assert!(!should_dispatch_launch(true, true, false, 2, 1, None));
-        assert!(should_dispatch_launch(true, true, true, 2, 1, None));
-    }
-
-    #[test]
-    fn the_second_boot_falls_back_to_a_settled_lua_home_page_load() {
+    fn a_signed_in_launch_falls_back_to_a_settled_lua_home_page_load_after_home() {
         assert!(!should_dispatch_launch(
             true,
             true,
             false,
-            2,
+            0,
+            Some(HOME_PAGE_LOADED_SETTLE)
+        ));
+        assert!(!should_dispatch_launch(
+            true,
+            true,
+            false,
             1,
             Some(HOME_PAGE_LOADED_SETTLE - Duration::from_millis(1))
         ));
@@ -780,14 +761,20 @@ mod tests {
             true,
             true,
             false,
-            2,
+            1,
+            Some(HOME_PAGE_LOADED_SETTLE)
+        ));
+        assert!(!should_dispatch_launch(
+            true,
+            false,
+            false,
             1,
             Some(HOME_PAGE_LOADED_SETTLE)
         ));
     }
 
     #[test]
-    fn a_new_app_shell_boot_restarts_the_home_page_settle_timer() {
+    fn a_new_home_ready_generation_restarts_the_home_page_settle_timer() {
         let start = Instant::now();
         let mut state = None;
         assert_eq!(
@@ -800,7 +787,7 @@ mod tests {
             Some(HOME_PAGE_LOADED_SETTLE)
         );
         // Even when the loaded flag stayed true across the poll interval, a
-        // new home_ready boot must not inherit the previous boot's timestamp.
+        // new home_ready generation must not inherit the previous timestamp.
         assert_eq!(
             home_page_loaded_elapsed(&mut state, 2, true, settled),
             Some(Duration::ZERO)
@@ -810,11 +797,10 @@ mod tests {
             true,
             false,
             2,
-            1,
             home_page_loaded_elapsed(&mut state, 2, true, settled)
         ));
         // An observed false still clears the timer, and the next true starts
-        // a new window for the same boot count.
+        // a new window for the same generation.
         assert_eq!(
             home_page_loaded_elapsed(&mut state, 2, false, settled),
             None

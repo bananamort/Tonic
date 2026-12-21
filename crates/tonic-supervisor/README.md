@@ -83,7 +83,11 @@ directories are `<root>/<name>/` (mode `0700`) with `flags.json`,
 `--profile <name> --control-socket <root>/<name>/control.sock` and
 `TONIC_PROFILE_ROOT=<root>`; when `cookie_env` is set, the supervisor also
 passes `--cookie-env <VAR>` (and rejects duplicating `--cookie-env` in
-`worker.args`/`args`). Duplicate names and path-like names are refused before
+`worker.args`/`args`). Cookie environment variables are isolated per instance:
+an instance that does not opt in through `cookie_env` or `--cookie-env` has
+the cookie variables referenced elsewhere in the manifest (including
+`ROBLOX_COOKIE`) removed from its environment, so an unauthenticated sibling
+never inherits credentials. Duplicate names and path-like names are refused before
 any process starts. `flags.json` is rewritten from the manifest's `flags` map
 each time `run` prepares an instance, so edits to the generated file are
 overwritten on supervisor startup.
@@ -103,6 +107,12 @@ Tonic injects no built-in Roblox FastFlags; only the user-provided
 below can be appended to `worker.args` or an instance's `args` and work in
 either graphics mode:
 
+- `--skip-draws <off|all|every-n>` / `--draw-skip <N>` (`1` = off)
+  controls draw-call skipping. Default: `all` boot-deferred in `minimal`,
+  `off` in `cpu-render`; both flags override that default in either mode.
+  Live `set-mode` applies the target mode's default when the flag was
+  omitted (preserving explicit overrides), so mode switches do not leave
+  `cpu-render` screenshots draw-starved.
 - `--llvmpipe-threads <1..=64|auto>` sets `LP_NUM_THREADS` before Mesa
   loads. Default: `1` in `minimal` (only when `LP_NUM_THREADS` is unset) and
   `auto` in `cpu-render`. An explicit count overrides the environment; an

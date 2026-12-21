@@ -261,6 +261,12 @@ impl ControlBackend for RuntimeBackend {
         next.target_width = target_width;
         next.target_height = target_height;
         next.skip_swaps = mode == GraphicsMode::Minimal;
+        if !next.draw_skip_explicit {
+            next.draw_skip = crate::graphics::DrawSkip::default_for(mode);
+        }
+        // While a startup-deferred draw-skip is pending, apply_runtime_config
+        // keeps the native draw-skip off and carries any changed target into
+        // the active config; once engaged it applies the requested policy.
         crate::graphics::apply_runtime_config(&next)?;
         let (effective_width, effective_height) = crate::graphics::current_target_size();
         next.target_width = effective_width;
@@ -1229,7 +1235,7 @@ mod tests {
             None,
             None,
             None,
-            crate::graphics::DrawSkip::Off,
+            Some(crate::graphics::DrawSkip::Off),
             None,
             None,
         )
@@ -1291,6 +1297,30 @@ mod tests {
             crate::graphics::current_target_size()
         );
         assert_eq!((stored.target_width, stored.target_height), (64, 64));
+        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::Off);
+        assert!(!stored.draw_skip_explicit);
+
+        backend.set_mode(GraphicsMode::Minimal).unwrap();
+        assert_eq!(backend.mode(), GraphicsMode::Minimal);
+        let stored = backend.current_config();
+        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::All);
+        assert!(!stored.draw_skip_explicit);
+
+        let mut explicit_config = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        explicit_config.draw_skip = crate::graphics::DrawSkip::EveryN(3);
+        explicit_config.draw_skip_explicit = true;
+        let explicit = RuntimeBackend::with_profile_dir(&explicit_config, dir.clone());
+        explicit.set_mode(GraphicsMode::CpuRender).unwrap();
+        let stored = explicit.current_config();
+        assert_eq!(stored.mode, GraphicsMode::CpuRender);
+        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::EveryN(3));
+        assert!(stored.draw_skip_explicit);
+        explicit.set_mode(GraphicsMode::Minimal).unwrap();
+        let stored = explicit.current_config();
+        assert_eq!(stored.mode, GraphicsMode::Minimal);
+        assert_eq!(stored.draw_skip, crate::graphics::DrawSkip::EveryN(3));
+        assert!(stored.draw_skip_explicit);
+
         drop(graphics);
         let _ = std::fs::remove_dir_all(&dir);
     }

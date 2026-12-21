@@ -143,7 +143,7 @@ fn custom_tuning_config_downscales_and_overrides_swaps() {
         None,
         Some(0.5),
         Some(true),
-        DrawSkip::EveryN(3),
+        Some(DrawSkip::EveryN(3)),
         None,
         None,
     )
