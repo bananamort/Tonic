@@ -16,7 +16,7 @@
 //! claimed as verified.
 
 use crate::cli::{EngineOptions, FetchApkOptions};
-use crate::graphics::HeadlessGraphics;
+use crate::graphics::{DrawSkip, HeadlessGraphics};
 use crate::profile;
 use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
@@ -426,7 +426,21 @@ fn run_inner(
             println!("[graphics] renderer: {renderer}");
         }
     }
-    crate::graphics::configure_config(&graphics_config)?;
+    let boot_graphics = if graphics_config.draw_skip == DrawSkip::Off {
+        graphics_config
+    } else {
+        let mut boot = graphics_config;
+        boot.draw_skip = DrawSkip::Off;
+        boot
+    };
+    crate::graphics::configure_config(&boot_graphics)?;
+    if graphics_config.draw_skip != DrawSkip::Off {
+        crate::graphics::set_deferred_draw_skip(graphics_config.draw_skip);
+        println!(
+            "[graphics] draw-skip deferred until startup completes: {}",
+            graphics_config.draw_skip.label()
+        );
+    }
     let _window = VirtualWindow::start(viewport_width, viewport_height, FORMAT_RGBA_8888)?;
     println!(
         "[window] virtual GameActivity {viewport_width}x{viewport_height} focus={}",

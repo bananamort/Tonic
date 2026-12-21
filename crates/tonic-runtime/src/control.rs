@@ -264,6 +264,9 @@ impl ControlBackend for RuntimeBackend {
         if !next.draw_skip_explicit {
             next.draw_skip = crate::graphics::DrawSkip::default_for(mode);
         }
+        // While a startup-deferred draw-skip is pending, apply_runtime_config
+        // keeps the native draw-skip off and carries any changed target into
+        // the active config; once engaged it applies the requested policy.
         crate::graphics::apply_runtime_config(&next)?;
         let (effective_width, effective_height) = crate::graphics::current_target_size();
         next.target_width = effective_width;

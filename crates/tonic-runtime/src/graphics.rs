@@ -7,6 +7,8 @@
 //! single resolved `[tuning]` line. Linux/Mesa/allocator knobs default to
 //! conservative values in `minimal` and full quality in `cpu-render`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tonic_core::ipc::GraphicsMode;
 use tonic_linker_sys::headless::{
     self, HeadlessConfig, HeadlessEgl, DRAW_SKIP_ALL, DRAW_SKIP_EVERY_N, DRAW_SKIP_OFF,
@@ -38,6 +40,15 @@ pub fn mode_label(mode: GraphicsMode) -> &'static str {
         GraphicsMode::Minimal => "minimal",
         GraphicsMode::CpuRender => "cpu-render",
     }
+}
+
+/// Whether startup has progressed far enough to engage a deferred draw-skip
+/// policy. Mirrors `game_launch::should_dispatch_launch`: a clean flag load
+/// reaches its interactive home on the first shell, while a flag failure is
+/// followed by the late post-settings/retry handshake that starts a second
+/// app shell, so readiness comes from `home_ready >= 2`.
+pub fn startup_draw_skip_ready(home_ready: u32, flags_failed: u32, home_interactive: bool) -> bool {
+    home_ready >= 2 || (flags_failed == 0 && home_interactive)
 }
 
 /// Parse a `<WxH>` viewport or render size, enforcing positive bounds.
@@ -546,14 +557,141 @@ pub fn install_render_services() {
     crate::screenshot::install_render_callback();
 }
 
+static ACTIVE_GRAPHICS_CONFIG: Mutex<Option<GraphicsConfig>> = Mutex::new(None);
+static DEFERRED_DRAW_SKIP: Mutex<Option<DrawSkip>> = Mutex::new(None);
+static DEFERRED_DRAW_SKIP_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn take_deferred_draw_skip_if_ready(
+    deferred: &Mutex<Option<DrawSkip>>,
+    home_ready: u32,
+    flags_failed: u32,
+    home_interactive: bool,
+) -> Option<DrawSkip> {
+    if !startup_draw_skip_ready(home_ready, flags_failed, home_interactive) {
+        return None;
+    }
+    deferred.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Keep the native draw-skip off while a startup deferral is pending. If a
+/// later configuration change targets a different non-Off policy, retarget the
+/// deferral instead of applying it early; switching to Off clears the deferral.
+fn defer_runtime_config(
+    config: &GraphicsConfig,
+    deferred: &mut Option<DrawSkip>,
+) -> GraphicsConfig {
+    let mut effective = *config;
+    if let Some(pending) = *deferred {
+        if effective.draw_skip != pending {
+            *deferred = if effective.draw_skip == DrawSkip::Off {
+                None
+            } else {
+                Some(effective.draw_skip)
+            };
+        }
+    }
+    if deferred.is_some() {
+        effective.draw_skip = DrawSkip::Off;
+    }
+    effective
+}
+
+fn engage_deferred_draw_skip(
+    deferred: &Mutex<Option<DrawSkip>>,
+    active: &GraphicsConfig,
+    home_ready: u32,
+    flags_failed: u32,
+    home_interactive: bool,
+) -> Option<GraphicsConfig> {
+    let draw_skip =
+        take_deferred_draw_skip_if_ready(deferred, home_ready, flags_failed, home_interactive)?;
+    let mut engaged = *active;
+    engaged.draw_skip = draw_skip;
+    Some(engaged)
+}
+
+/// Defer a non-Off draw-skip policy until the application shell is ready.
+/// Passing [`DrawSkip::Off`] cancels any pending deferral.
+pub fn set_deferred_draw_skip(draw_skip: DrawSkip) {
+    let mut deferred = DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+    if draw_skip == DrawSkip::Off {
+        *deferred = None;
+        DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
+    } else {
+        *deferred = Some(draw_skip);
+        DEFERRED_DRAW_SKIP_ARMED.store(true, Ordering::Release);
+    }
+}
+
+/// Engage a pending deferred draw-skip exactly once, as soon as startup reaches
+/// the same readiness boundary as `game_launch::tick`. Uses the active graphics
+/// config so a live `SetMode` before engagement keeps its mode, viewport,
+/// target size, swap policy, and FPS.
+pub fn tick_deferred_draw_skip() {
+    if !DEFERRED_DRAW_SKIP_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let home_ready = tonic_linker_sys::game_activity::home_ready();
+    let flags_failed = tonic_linker_sys::game_activity::flags_failed();
+    let home_interactive = tonic_linker_sys::game_activity::home_interactive();
+    if !startup_draw_skip_ready(home_ready, flags_failed, home_interactive) {
+        return;
+    }
+    let mut active = ACTIVE_GRAPHICS_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(active_config) = *active else {
+        return;
+    };
+    let Some(engaged) = engage_deferred_draw_skip(
+        &DEFERRED_DRAW_SKIP,
+        &active_config,
+        home_ready,
+        flags_failed,
+        home_interactive,
+    ) else {
+        return;
+    };
+    DEFERRED_DRAW_SKIP_ARMED.store(false, Ordering::Release);
+    let draw_skip = engaged.draw_skip;
+    match headless::apply_runtime_config(to_headless_config(&engaged)) {
+        Ok(()) => {
+            *active = Some(engaged);
+            println!(
+                "[graphics] draw-skip engaged: {} (home_ready={} flags_failed={})",
+                draw_skip.label(),
+                home_ready,
+                flags_failed
+            );
+        }
+        Err(e) => println!("[graphics] draw-skip engage failed: {e}"),
+    }
+}
+
 pub fn apply_runtime_config(config: &GraphicsConfig) -> Result<(), String> {
-    headless::apply_runtime_config(to_headless_config(config))
+    let mut active = ACTIVE_GRAPHICS_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut deferred = DEFERRED_DRAW_SKIP.lock().unwrap_or_else(|e| e.into_inner());
+    let effective = defer_runtime_config(config, &mut deferred);
+    DEFERRED_DRAW_SKIP_ARMED.store(deferred.is_some(), Ordering::Release);
+    let result = headless::apply_runtime_config(to_headless_config(&effective));
+    if result.is_ok() {
+        *active = Some(effective);
+    }
+    result
 }
 
 /// Configure the process-wide adapter from an already-resolved config. Used
 /// after the startup probe drops its temporary context.
 pub fn configure_config(config: &GraphicsConfig) -> Result<(), String> {
-    headless::configure(to_headless_config(config))
+    let result = headless::configure(to_headless_config(config));
+    if result.is_ok() {
+        *ACTIVE_GRAPHICS_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(*config);
+    }
+    result
 }
 
 pub fn current_mode() -> GraphicsMode {
@@ -589,7 +727,7 @@ pub fn window_x11_id() -> u64 {
 
 pub fn configure_default(mode: GraphicsMode) -> Result<(), String> {
     let config = GraphicsConfig::for_mode(mode);
-    headless::configure(to_headless_config(&config))
+    configure_config(&config)
 }
 
 pub fn software_env_forced() -> bool {
@@ -783,6 +921,82 @@ mod tests {
             DrawSkip::EveryN(u32::MAX).native(),
             (DRAW_SKIP_EVERY_N, i32::MAX)
         );
+    }
+
+    #[test]
+    fn startup_draw_skip_waits_for_the_second_shell_or_an_interactive_clean_home() {
+        // home_ready < 2 with flags_failed > 0 stays deferred even if an
+        // earlier shell reported HOME_PAGE_INTERACTIVE.
+        assert!(!startup_draw_skip_ready(0, 1, false));
+        assert!(!startup_draw_skip_ready(1, 1, false));
+        assert!(!startup_draw_skip_ready(1, 1, true));
+        // The late retry's second app shell reaches home_ready >= 2.
+        assert!(startup_draw_skip_ready(2, 1, false));
+        assert!(startup_draw_skip_ready(2, 1, true));
+        assert!(startup_draw_skip_ready(3, 0, false));
+        // With no flag failure, the first interactive home is ready.
+        assert!(startup_draw_skip_ready(0, 0, true));
+        assert!(startup_draw_skip_ready(1, 0, true));
+        assert!(!startup_draw_skip_ready(0, 0, false));
+        assert!(!startup_draw_skip_ready(1, 0, false));
+    }
+
+    #[test]
+    fn deferred_draw_skip_engages_once_when_startup_is_ready() {
+        let deferred = std::sync::Mutex::new(Some(DrawSkip::All));
+        let mut active = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        active.fps = 7;
+        active.target_width = 160;
+        active.target_height = 90;
+        active.skip_swaps = false;
+        assert_eq!(
+            engage_deferred_draw_skip(&deferred, &active, 1, 1, true),
+            None,
+            "home_ready < 2 with flags_failed > 0 must stay deferred"
+        );
+        assert_eq!(*deferred.lock().unwrap(), Some(DrawSkip::All));
+        let engaged = engage_deferred_draw_skip(&deferred, &active, 2, 1, false)
+            .expect("home_ready >= 2 must engage");
+        assert_eq!(engaged.draw_skip, DrawSkip::All);
+        // The active (possibly SetMode-updated) config is preserved.
+        assert_eq!(engaged.fps, 7);
+        assert_eq!((engaged.target_width, engaged.target_height), (160, 90));
+        assert!(!engaged.skip_swaps);
+        assert_eq!(
+            engage_deferred_draw_skip(&deferred, &active, 2, 1, false),
+            None,
+            "engagement must be one-shot"
+        );
+        let clean = std::sync::Mutex::new(Some(DrawSkip::EveryN(2)));
+        let engaged = engage_deferred_draw_skip(&clean, &active, 0, 0, true)
+            .expect("flags_failed == 0 && home_interactive must engage");
+        assert_eq!(engaged.draw_skip, DrawSkip::EveryN(2));
+    }
+
+    #[test]
+    fn deferred_draw_skip_masks_native_policy_and_follows_setmode() {
+        let mut active = GraphicsConfig::for_mode(GraphicsMode::Minimal);
+        active.draw_skip = DrawSkip::All;
+        active.draw_skip_explicit = true;
+        let mut pending = Some(DrawSkip::All);
+        let masked = defer_runtime_config(&active, &mut pending);
+        assert_eq!(masked.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, Some(DrawSkip::All));
+        // A SetMode-driven change retargets the pending policy without
+        // applying it early.
+        active.draw_skip = DrawSkip::EveryN(3);
+        let retargeted = defer_runtime_config(&active, &mut pending);
+        assert_eq!(retargeted.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, Some(DrawSkip::EveryN(3)));
+        // Explicitly switching the policy to Off clears the deferral.
+        active.draw_skip = DrawSkip::Off;
+        let cleared = defer_runtime_config(&active, &mut pending);
+        assert_eq!(cleared.draw_skip, DrawSkip::Off);
+        assert_eq!(pending, None);
+        // With no pending deferral the requested policy applies directly.
+        active.draw_skip = DrawSkip::All;
+        let applied = defer_runtime_config(&active, &mut pending);
+        assert_eq!(applied.draw_skip, DrawSkip::All);
     }
 
     #[test]
