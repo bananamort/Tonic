@@ -290,6 +290,7 @@ pub fn poll() {
             }
             Event::Disconnected(reason) => {
                 println!("[game] disconnected: {reason}");
+                crate::game_launch::note_disconnected();
             }
         }
         match activity_change(&event) {

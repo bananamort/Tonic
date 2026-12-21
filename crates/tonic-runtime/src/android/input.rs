@@ -3774,6 +3774,7 @@ impl TextField {
         let end = byte_for_utf16(&self.text, self.caret);
         self.text.replace_range(start..end, "");
         self.caret = previous;
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 
@@ -3792,6 +3793,7 @@ impl TextField {
         let start = self.byte_offset();
         let end = byte_for_utf16(&self.text, next);
         self.text.replace_range(start..end, "");
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 
@@ -3846,7 +3848,7 @@ impl TextField {
         let end = if after == 0 {
             caret_byte
         } else {
-            let want = (caret_byte + after).min(self.text.len());
+            let want = caret_byte.saturating_add(after).min(self.text.len());
             boundaries
                 .iter()
                 .rev()
@@ -3861,6 +3863,7 @@ impl TextField {
         let removed_utf16_before_caret = utf16_len(&self.text[start..caret_byte]);
         self.text.replace_range(start..end, "");
         self.caret = self.caret.saturating_sub(removed_utf16_before_caret);
+        self.caret = snap_to_grapheme_boundary(&self.text, self.caret);
         true
     }
 }
@@ -5444,6 +5447,48 @@ mod tests {
                                // delete is therefore the correct, safe answer, not a bug.
         assert!(!f.delete_surrounding(1, 0));
         assert_eq!(f.text, "café");
+    }
+
+    #[test]
+    fn delete_surrounding_saturates_huge_after_and_edits_snap_caret_after_flag_merge() {
+        // A bogus huge `after` must clamp without overflowing `caret_byte + after`.
+        let mut huge = TextField::new();
+        huge.seed("\u{1F1FA}x\u{1F1F8}".into());
+        huge.move_caret(Caret::Home);
+        huge.move_caret(Caret::Right);
+        assert!(huge.delete_surrounding(0, usize::MAX));
+        assert_eq!(huge.text, "\u{1F1FA}");
+        assert_eq!(huge.caret, 2);
+
+        // Removing 'x' merges two lone regional indicators into one flag
+        // cluster; backspace and delete must snap the caret out of the cluster.
+        let mut back = TextField::new();
+        back.seed("\u{1F1FA}x\u{1F1F8}".into());
+        back.move_caret(Caret::Home);
+        back.move_caret(Caret::Right);
+        back.move_caret(Caret::Right);
+        assert_eq!(back.caret, 3);
+        assert!(back.backspace());
+        assert_eq!(back.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(back.caret, 0);
+
+        let mut forward = TextField::new();
+        forward.seed("\u{1F1FA}x\u{1F1F8}".into());
+        forward.move_caret(Caret::Home);
+        forward.move_caret(Caret::Right);
+        assert_eq!(forward.caret, 2);
+        assert!(forward.delete());
+        assert_eq!(forward.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(forward.caret, 0);
+
+        let mut surrounding = TextField::new();
+        surrounding.seed("\u{1F1FA}x\u{1F1F8}".into());
+        surrounding.move_caret(Caret::Home);
+        surrounding.move_caret(Caret::Right);
+        surrounding.move_caret(Caret::Right);
+        assert!(surrounding.delete_surrounding(1, 0));
+        assert_eq!(surrounding.text, "\u{1F1FA}\u{1F1F8}");
+        assert_eq!(surrounding.caret, 0);
     }
 
     #[test]

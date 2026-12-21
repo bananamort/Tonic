@@ -90,13 +90,25 @@ impl LeaveState {
 static LEAVE_STATE: Mutex<LeaveState> = Mutex::new(LeaveState::new());
 static ACTIVE_LAUNCH: Mutex<Option<String>> = Mutex::new(None);
 
+fn clear_active_launch() {
+    *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn active_launch_matches(json: &str) -> bool {
+    ACTIVE_LAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(json)
+}
+
 fn claim_leave_once() -> bool {
     let claimed = LEAVE_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .claim();
     if claimed {
-        *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_active_launch();
     }
     claimed
 }
@@ -112,6 +124,14 @@ fn reset_leave_state() {
 /// session, so a later leave must be able to run cleanup again.
 pub(crate) fn note_join() {
     reset_leave_state();
+}
+
+/// A log-detected disconnect ends the active launch even when the shell never
+/// delivers `gameDidLeave`. Clearing the active payload lets a rejoin to the
+/// same place dispatch again, while leaving the leave-cleanup guard untouched
+/// so the next real leave still runs once.
+pub(crate) fn note_disconnected() {
+    clear_active_launch();
 }
 
 /// A server-targeted or private-server launch requested through the control
@@ -184,12 +204,7 @@ extern "C" fn on_launch(json: *const c_char) {
         return;
     };
     let payload = raw.to_string_lossy().into_owned();
-    if ACTIVE_LAUNCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        == Some(payload.as_str())
-    {
+    if active_launch_matches(&payload) {
         println!(
             "[launch] duplicate active {GAME_LAUNCH} ignored ({} bytes)",
             payload.len()
@@ -450,6 +465,10 @@ pub fn tick() {
                 let lib = LIVE_LIB.lock().ok().and_then(|g| *g);
                 match lib {
                     Some(lib) => {
+                        // An explicit control-socket rejoin must be able to
+                        // publish the same place again even when the previous
+                        // launch is still marked active.
+                        clear_active_launch();
                         if let Err(e) = publish_game_launch(lib, &payload) {
                             println!("[launch] could not publish {GAME_LAUNCH}: {e}");
                         }
@@ -576,12 +595,7 @@ fn leave() {
 
 fn start(json: &str) {
     let Some(armed) = ARMED.get() else { return };
-    if ACTIVE_LAUNCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        == Some(json)
-    {
+    if active_launch_matches(json) {
         println!("[launch] duplicate active {GAME_LAUNCH} ignored");
         return;
     }
@@ -707,6 +721,62 @@ pub(crate) fn parse(json: &str) -> Result<(StartGame, Vec<String>, Vec<String>),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn disconnect_and_explicit_rejoin_clear_the_active_launch_without_claiming_leave() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = r#"{"placeId":1818}"#;
+        clear_active_launch();
+        reset_leave_state();
+        PENDING.lock().unwrap().clear();
+        *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload.to_owned());
+
+        // While active, the same payload is still rejected as a duplicate.
+        assert!(active_launch_matches(payload));
+        let payload_c = CString::new(payload).unwrap();
+        on_launch(payload_c.as_ptr());
+        assert!(
+            PENDING.lock().unwrap().is_empty(),
+            "duplicate active launch must not be queued"
+        );
+
+        // A disconnect clears the active launch without consuming leave cleanup.
+        note_disconnected();
+        assert!(!active_launch_matches(payload));
+        on_launch(payload_c.as_ptr());
+        assert_eq!(
+            PENDING.lock().unwrap().as_slice(),
+            &[payload.to_owned()],
+            "same place launch is accepted after a disconnect"
+        );
+        assert!(claim_leave_once(), "disconnect did not claim leave cleanup");
+        assert!(!claim_leave_once(), "duplicate leave cleanup stays ignored");
+
+        // An explicit control-socket rejoin clears the guard before publishing.
+        reset_leave_state();
+        PENDING.lock().unwrap().clear();
+        *ACTIVE_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload.to_owned());
+        assert!(active_launch_matches(payload));
+        clear_active_launch();
+        on_launch(payload_c.as_ptr());
+        assert_eq!(
+            PENDING.lock().unwrap().as_slice(),
+            &[payload.to_owned()],
+            "explicit rejoin publishes the same payload again"
+        );
+        assert!(
+            claim_leave_once(),
+            "a rejoin leaves leave cleanup available again"
+        );
+        assert!(!claim_leave_once());
+
+        PENDING.lock().unwrap().clear();
+        clear_active_launch();
+        reset_leave_state();
+        ARRIVED.store(false, std::sync::atomic::Ordering::Release);
+    }
 
     #[test]
     fn pending_launches_are_deduplicated_and_capped_at_eight() {
