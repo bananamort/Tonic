@@ -16,7 +16,12 @@ use std::path::Path;
 
 const SHT_DYNSYM: u32 = 11;
 const SHT_DYNAMIC: u32 = 6;
+const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
+const DT_STRSZ: u64 = 10;
+const DT_RELR: u64 = 36;
+const DT_ANDROID_RELR: u64 = 0x6fffe000;
 const STT_OBJECT: u8 = 1;
 const STT_COMMON: u8 = 5;
 const STT_TLS: u8 = 6;
@@ -24,8 +29,17 @@ const SHN_UNDEF: u16 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const EHDR_LEN: usize = 64;
+const PHDR_LEN: usize = 56;
 const SHDR_LEN: usize = 64;
 const SYM_LEN: usize = 24;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_TLS: u32 = 7;
+const MAX_PHDRS: usize = 4096;
+const MAX_DYNAMIC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STRTAB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NEEDED: usize = 4096;
+const MAX_NEEDED_NAME: usize = 4096;
 
 /// Whether the linker must resolve an import or may leave it null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +52,41 @@ pub enum Binding {
 
 /// Every symbol an object imports, and whether it has to be answered.
 pub type Imports = BTreeMap<String, Binding>;
+
+/// A `PT_TLS` segment's size and alignment, as declared by the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsSegment {
+    pub memsz: u64,
+    pub align: u64,
+}
+
+/// The ELF64 metadata an APK preflight and future-version check cares about.
+///
+/// This is parsed independently of `.dynsym` so a build can still be inspected
+/// when it has no usable section table, and every read is bounds-checked before
+/// allocation or slicing so hostile bytes cannot panic the parser.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ElfMetadata {
+    pub machine: u16,
+    pub elf_type: u16,
+    pub load_segments: usize,
+    pub load_align_min: u64,
+    pub load_align_max: u64,
+    /// Every `PT_LOAD` has a power-of-two `p_align` (or 0/1) and a congruent
+    /// `p_vaddr`/`p_offset` pair.
+    pub load_align_valid: bool,
+    pub tls: Option<TlsSegment>,
+    pub has_dynamic: bool,
+    pub has_dt_relr: bool,
+    pub needed: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct LoadSegment {
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+}
 
 fn u16le(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -119,6 +168,260 @@ pub fn read_imports<R: Read + Seek>(reader: &mut R) -> io::Result<Imports> {
     reader.seek(SeekFrom::Start(0))?;
     let label = Path::new("<reader>");
     read_dynsym(reader, label, len).map(|(imports, _, _)| imports)
+}
+
+/// Parse the names an object exports from an arbitrary seekable source.
+pub fn read_exports<R: Read + Seek>(reader: &mut R) -> io::Result<BTreeSet<String>> {
+    let len = stream_len(reader)?;
+    reader.seek(SeekFrom::Start(0))?;
+    read_dynsym(reader, Path::new("<reader>"), len).map(|(_, exports, _)| exports)
+}
+
+/// Program-header metadata for one ELF64 object on disk.
+pub fn metadata(path: &Path) -> io::Result<ElfMetadata> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    read_metadata_len(&mut file, path, len)
+}
+
+/// Program-header metadata for any seekable ELF64 source. This is the entry
+/// point used by the ELF fuzzer.
+pub fn read_metadata<R: Read + Seek>(reader: &mut R) -> io::Result<ElfMetadata> {
+    let len = stream_len(reader)?;
+    reader.seek(SeekFrom::Start(0))?;
+    read_metadata_len(reader, Path::new("<reader>"), len)
+}
+
+fn read_metadata_len<R: Read + Seek>(
+    reader: &mut R,
+    path: &Path,
+    len: u64,
+) -> io::Result<ElfMetadata> {
+    if len < EHDR_LEN as u64 {
+        return Err(bad(format!(
+            "{} is {} bytes, too short to be an ELF object",
+            path.display(),
+            len
+        )));
+    }
+    let ehdr = read_at(reader, 0, EHDR_LEN, "the ELF header")?;
+    if &ehdr[0..4] != b"\x7fELF" {
+        return Err(bad(format!("{} is not an ELF file", path.display())));
+    }
+    if ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err(bad(format!(
+            "{} is not 64-bit little-endian ELF",
+            path.display()
+        )));
+    }
+
+    let e_phoff = u64le(&ehdr, 0x20);
+    let e_phentsize = u16le(&ehdr, 0x36) as usize;
+    let e_phnum = u16le(&ehdr, 0x38) as usize;
+    if e_phnum == 0 {
+        return Err(bad(format!("{} has no program headers", path.display())));
+    }
+    if e_phnum > MAX_PHDRS {
+        return Err(bad(format!(
+            "{} claims {e_phnum} program headers, refusing hostile count",
+            path.display()
+        )));
+    }
+    if e_phentsize != PHDR_LEN {
+        return Err(bad(format!(
+            "{} has {e_phentsize}-byte program headers, expected {PHDR_LEN}",
+            path.display()
+        )));
+    }
+    let ph_table_bytes = e_phnum
+        .checked_mul(PHDR_LEN)
+        .ok_or_else(|| bad("program header table size overflows"))?;
+    if e_phoff == 0 || e_phoff > len || ph_table_bytes as u64 > len - e_phoff {
+        return Err(bad(format!(
+            "truncated: the program header table wants {ph_table_bytes} bytes at offset {e_phoff}, past the end of the file"
+        )));
+    }
+    let phdrs = read_at(reader, e_phoff, ph_table_bytes, "the program header table")?;
+
+    let mut meta = ElfMetadata {
+        machine: u16le(&ehdr, 0x12),
+        elf_type: u16le(&ehdr, 0x10),
+        ..ElfMetadata::default()
+    };
+    meta.load_align_valid = true;
+    let mut load_aligns = Vec::new();
+    let mut loads = Vec::new();
+    let mut tls: Option<TlsSegment> = None;
+    let mut dynamic_segments: Vec<(u64, u64)> = Vec::new();
+
+    for ph in phdrs.chunks_exact(PHDR_LEN) {
+        let p_type = u32le(ph, 0x00);
+        let p_offset = u64le(ph, 0x08);
+        let p_vaddr = u64le(ph, 0x10);
+        let p_filesz = u64le(ph, 0x20);
+        let p_memsz = u64le(ph, 0x28);
+        let p_align = u64le(ph, 0x30);
+        match p_type {
+            PT_LOAD => {
+                if p_filesz > p_memsz {
+                    return Err(bad(format!(
+                        "{} has a PT_LOAD with p_filesz > p_memsz",
+                        path.display()
+                    )));
+                }
+                if p_offset > len || p_filesz > len - p_offset {
+                    return Err(bad(format!(
+                        "truncated: a PT_LOAD wants {p_filesz} bytes at offset {p_offset}, past the end of the file"
+                    )));
+                }
+                meta.load_segments += 1;
+                load_aligns.push(p_align);
+                loads.push(LoadSegment {
+                    offset: p_offset,
+                    vaddr: p_vaddr,
+                    filesz: p_filesz,
+                });
+                let align_ok = p_align == 0
+                    || p_align == 1
+                    || (p_align.is_power_of_two() && p_vaddr % p_align == p_offset % p_align);
+                meta.load_align_valid &= align_ok;
+            }
+            PT_TLS => {
+                if p_filesz > p_memsz {
+                    return Err(bad(format!(
+                        "{} has a PT_TLS with p_filesz > p_memsz",
+                        path.display()
+                    )));
+                }
+                if p_offset > len || p_filesz > len - p_offset {
+                    return Err(bad(format!(
+                        "truncated: a PT_TLS wants {p_filesz} bytes at offset {p_offset}, past the end of the file"
+                    )));
+                }
+                let candidate = TlsSegment {
+                    memsz: p_memsz,
+                    align: p_align,
+                };
+                tls = Some(match tls {
+                    Some(prev) => TlsSegment {
+                        memsz: prev.memsz.max(candidate.memsz),
+                        align: prev.align.max(candidate.align),
+                    },
+                    None => candidate,
+                });
+            }
+            PT_DYNAMIC => {
+                meta.has_dynamic = true;
+                if p_offset > len || p_filesz > len - p_offset {
+                    return Err(bad(format!(
+                        "truncated: a PT_DYNAMIC wants {p_filesz} bytes at offset {p_offset}, past the end of the file"
+                    )));
+                }
+                if p_filesz > MAX_DYNAMIC_BYTES as u64 {
+                    return Err(bad(format!(
+                        "{} has an oversized PT_DYNAMIC ({p_filesz} bytes)",
+                        path.display()
+                    )));
+                }
+                dynamic_segments.push((p_offset, p_filesz));
+            }
+            _ => {}
+        }
+    }
+    meta.load_align_min = load_aligns.iter().copied().min().unwrap_or(0);
+    meta.load_align_max = load_aligns.iter().copied().max().unwrap_or(0);
+    meta.tls = tls;
+
+    let mut needed_offsets: Vec<u64> = Vec::new();
+    let mut strtab_addr: Option<u64> = None;
+    let mut strtab_size: Option<u64> = None;
+    for &(offset, filesz) in &dynamic_segments {
+        let size = usize::try_from(filesz).map_err(|_| bad("PT_DYNAMIC size overflows"))?;
+        let dynamic = read_at(reader, offset, size, "the dynamic segment")?;
+        if size % 16 != 0 {
+            return Err(bad("PT_DYNAMIC size is not a multiple of 16"));
+        }
+        for dynent in dynamic.chunks_exact(16) {
+            let tag = u64le(dynent, 0);
+            let val = u64le(dynent, 8);
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                DT_NEEDED => {
+                    if needed_offsets.len() < MAX_NEEDED {
+                        needed_offsets.push(val);
+                    }
+                }
+                DT_STRTAB => strtab_addr = Some(val),
+                DT_STRSZ => strtab_size = Some(val),
+                DT_RELR | DT_ANDROID_RELR => meta.has_dt_relr = true,
+                _ => {}
+            }
+        }
+    }
+
+    if !needed_offsets.is_empty() {
+        let addr = strtab_addr.ok_or_else(|| {
+            bad(format!(
+                "{} has DT_NEEDED without DT_STRTAB",
+                path.display()
+            ))
+        })?;
+        let size = strtab_size
+            .ok_or_else(|| bad(format!("{} has DT_NEEDED without DT_STRSZ", path.display())))?;
+        if size > MAX_STRTAB_BYTES as u64 {
+            return Err(bad(format!(
+                "{} has an oversized dynamic string table ({size} bytes)",
+                path.display()
+            )));
+        }
+        let offset = loads
+            .iter()
+            .find_map(|seg| {
+                if addr >= seg.vaddr && addr - seg.vaddr < seg.filesz {
+                    seg.offset.checked_add(addr - seg.vaddr)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                bad(format!(
+                    "{}'s DT_STRTAB is not mapped by PT_LOAD",
+                    path.display()
+                ))
+            })?;
+        let size = usize::try_from(size).map_err(|_| bad("DT_STRSZ overflows"))?;
+        if offset > len || size as u64 > len - offset {
+            return Err(bad(format!(
+                "truncated: DT_STRTAB wants {size} bytes at offset {offset}, past the end of the file"
+            )));
+        }
+        let strtab = read_at(reader, offset, size, "DT_STRTAB")?;
+        for name_off in needed_offsets {
+            let start =
+                usize::try_from(name_off).map_err(|_| bad("DT_NEEDED offset overflows a usize"))?;
+            if start >= strtab.len() {
+                return Err(bad(format!(
+                    "{} has a DT_NEEDED offset {start} past its dynamic string table",
+                    path.display()
+                )));
+            }
+            let end = strtab[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|n| start + n)
+                .ok_or_else(|| bad("unterminated DT_NEEDED name"))?;
+            if end - start > MAX_NEEDED_NAME {
+                return Err(bad("DT_NEEDED name is too long"));
+            }
+            let name = std::str::from_utf8(&strtab[start..end])
+                .map_err(|_| bad("DT_NEEDED name is not UTF-8"))?;
+            meta.needed.push(name.to_string());
+        }
+    }
+
+    Ok(meta)
 }
 
 /// The object's `DT_NEEDED` entries, in order. Read from the `SHT_DYNAMIC`
@@ -394,6 +697,226 @@ pub fn defined_symbols_in_dir(dir: &Path) -> BTreeSet<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    //! Synthetic ELF64 fixtures shared by the ELF, ABI, audit and install tests.
+    //! Nothing here contains a byte from Roblox.
+
+    use super::*;
+    use crate::roblox_abi::{self, Requirement};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct SyntheticElf {
+        pub machine: u16,
+        pub exports: Vec<String>,
+        pub strong_imports: Vec<String>,
+        pub weak_imports: Vec<String>,
+        pub needed: Vec<String>,
+        pub version: Option<String>,
+        pub load_align: u64,
+        pub tls: Option<TlsSegment>,
+        pub has_relr: bool,
+    }
+
+    impl SyntheticElf {
+        pub(crate) fn valid(machine: u16) -> Self {
+            let mut exports: Vec<String> = roblox_abi::HOOKS
+                .iter()
+                .filter(|spec| spec.requirement == Requirement::Required)
+                .map(|spec| spec.primary.to_string())
+                .collect();
+            exports.sort();
+            SyntheticElf {
+                machine,
+                exports,
+                strong_imports: vec!["memcpy".to_string(), "strlen".to_string()],
+                weak_imports: vec!["optional_weak_symbol".to_string()],
+                needed: vec!["libc.so".to_string(), "libm.so".to_string()],
+                version: Some("2.749.0.1427".to_string()),
+                load_align: 0x1000,
+                tls: Some(TlsSegment {
+                    memsz: 128,
+                    align: 64,
+                }),
+                has_relr: true,
+            }
+        }
+
+        pub(crate) fn host_machine() -> u16 {
+            if cfg!(target_arch = "aarch64") {
+                183
+            } else {
+                62
+            }
+        }
+
+        pub(crate) fn host_valid() -> Self {
+            Self::valid(Self::host_machine())
+        }
+
+        pub(crate) fn bytes(&self) -> Vec<u8> {
+            const BASE_VADDR: u64 = 0x10_0000;
+            let mut dynstr: Vec<u8> = vec![0];
+            let mut dynsym = vec![0u8; SYM_LEN];
+            for name in &self.exports {
+                let off = intern_str(&mut dynstr, name);
+                let mut e = vec![0u8; SYM_LEN];
+                e[0..4].copy_from_slice(&off.to_le_bytes());
+                e[4] = (STB_GLOBAL << 4) | 2;
+                e[6..8].copy_from_slice(&1u16.to_le_bytes());
+                dynsym.extend(e);
+            }
+            for (names, bind) in [
+                (&self.strong_imports, STB_GLOBAL),
+                (&self.weak_imports, STB_WEAK),
+            ] {
+                for name in names {
+                    let off = intern_str(&mut dynstr, name);
+                    let mut e = vec![0u8; SYM_LEN];
+                    e[0..4].copy_from_slice(&off.to_le_bytes());
+                    e[4] = (bind << 4) | 2;
+                    e[6..8].copy_from_slice(&0u16.to_le_bytes());
+                    dynsym.extend(e);
+                }
+            }
+            let mut needed_offsets = Vec::with_capacity(self.needed.len());
+            for name in &self.needed {
+                needed_offsets.push(intern_str(&mut dynstr, name) as u64);
+            }
+
+            let phnum = if self.tls.is_some() { 3usize } else { 2usize };
+            let mut cursor = align_up(EHDR_LEN + phnum * PHDR_LEN, 8);
+            let dynstr_off = cursor;
+            cursor = align_up(cursor + dynstr.len(), 8);
+            let dynsym_off = cursor;
+            cursor = align_up(cursor + dynsym.len(), 8);
+            let dynamic_off = cursor;
+            let dynamic_entries = needed_offsets.len() + 3 + if self.has_relr { 1 } else { 0 };
+            let dynamic_size = dynamic_entries * 16;
+            cursor = align_up(cursor + dynamic_size, 8);
+            let version_bytes = self
+                .version
+                .as_ref()
+                .map(|v| {
+                    let mut b = vec![0u8];
+                    b.extend_from_slice(b"engine_version=");
+                    b.extend_from_slice(v.as_bytes());
+                    b.push(0);
+                    b
+                })
+                .unwrap_or_default();
+            let version_off = cursor;
+            cursor += version_bytes.len();
+            let shoff = align_up(cursor, 8);
+            let shnum = 4usize;
+            let total_len = shoff + shnum * SHDR_LEN;
+
+            let mut dynamic = Vec::with_capacity(dynamic_size);
+            for off in &needed_offsets {
+                dynamic.extend_from_slice(&DT_NEEDED.to_le_bytes());
+                dynamic.extend_from_slice(&off.to_le_bytes());
+            }
+            dynamic.extend_from_slice(&DT_STRTAB.to_le_bytes());
+            dynamic.extend_from_slice(&(BASE_VADDR + dynstr_off as u64).to_le_bytes());
+            dynamic.extend_from_slice(&DT_STRSZ.to_le_bytes());
+            dynamic.extend_from_slice(&(dynstr.len() as u64).to_le_bytes());
+            if self.has_relr {
+                dynamic.extend_from_slice(&DT_RELR.to_le_bytes());
+                dynamic.extend_from_slice(&0u64.to_le_bytes());
+            }
+            dynamic.extend_from_slice(&DT_NULL.to_le_bytes());
+            dynamic.extend_from_slice(&0u64.to_le_bytes());
+            debug_assert_eq!(dynamic.len(), dynamic_size);
+
+            let phdr =
+                |p_type: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64| {
+                    let mut p = vec![0u8; PHDR_LEN];
+                    p[0..4].copy_from_slice(&p_type.to_le_bytes());
+                    p[8..16].copy_from_slice(&offset.to_le_bytes());
+                    p[16..24].copy_from_slice(&vaddr.to_le_bytes());
+                    p[32..40].copy_from_slice(&filesz.to_le_bytes());
+                    p[40..48].copy_from_slice(&memsz.to_le_bytes());
+                    p[48..56].copy_from_slice(&align.to_le_bytes());
+                    p
+                };
+            let mut phdrs = Vec::new();
+            phdrs.extend(phdr(
+                PT_LOAD,
+                0,
+                BASE_VADDR,
+                total_len as u64,
+                total_len as u64,
+                self.load_align,
+            ));
+            phdrs.extend(phdr(
+                PT_DYNAMIC,
+                dynamic_off as u64,
+                BASE_VADDR + dynamic_off as u64,
+                dynamic.len() as u64,
+                dynamic.len() as u64,
+                8,
+            ));
+            if let Some(tls) = self.tls {
+                phdrs.extend(phdr(PT_TLS, 0, BASE_VADDR, 0, tls.memsz, tls.align));
+            }
+
+            let mut ehdr = vec![0u8; EHDR_LEN];
+            ehdr[0..4].copy_from_slice(b"\x7fELF");
+            ehdr[4] = 2;
+            ehdr[5] = 1;
+            ehdr[6] = 1;
+            ehdr[0x10..0x12].copy_from_slice(&3u16.to_le_bytes());
+            ehdr[0x12..0x14].copy_from_slice(&self.machine.to_le_bytes());
+            ehdr[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            ehdr[0x20..0x28].copy_from_slice(&(EHDR_LEN as u64).to_le_bytes());
+            ehdr[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+            ehdr[0x34..0x36].copy_from_slice(&(EHDR_LEN as u16).to_le_bytes());
+            ehdr[0x36..0x38].copy_from_slice(&(PHDR_LEN as u16).to_le_bytes());
+            ehdr[0x38..0x3a].copy_from_slice(&(phnum as u16).to_le_bytes());
+            ehdr[0x3a..0x3c].copy_from_slice(&(SHDR_LEN as u16).to_le_bytes());
+            ehdr[0x3c..0x3e].copy_from_slice(&(shnum as u16).to_le_bytes());
+
+            let shdr = |ty: u32, off: usize, size: usize, link: u32, align: u64, entsize: u64| {
+                let mut s = vec![0u8; SHDR_LEN];
+                s[0x04..0x08].copy_from_slice(&ty.to_le_bytes());
+                s[0x10..0x18].copy_from_slice(&(BASE_VADDR + off as u64).to_le_bytes());
+                s[0x18..0x20].copy_from_slice(&(off as u64).to_le_bytes());
+                s[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+                s[0x28..0x2c].copy_from_slice(&link.to_le_bytes());
+                s[0x30..0x38].copy_from_slice(&align.to_le_bytes());
+                s[0x38..0x40].copy_from_slice(&entsize.to_le_bytes());
+                s
+            };
+            let mut shdrs = vec![0u8; SHDR_LEN];
+            shdrs.extend(shdr(3, dynstr_off, dynstr.len(), 0, 1, 0));
+            shdrs.extend(shdr(11, dynsym_off, dynsym.len(), 1, 8, SYM_LEN as u64));
+            shdrs.extend(shdr(6, dynamic_off, dynamic.len(), 1, 8, 16));
+            assert_eq!(shdrs.len(), shnum * SHDR_LEN);
+
+            let mut out = vec![0u8; total_len];
+            out[..EHDR_LEN].copy_from_slice(&ehdr);
+            out[EHDR_LEN..EHDR_LEN + phdrs.len()].copy_from_slice(&phdrs);
+            out[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+            out[dynsym_off..dynsym_off + dynsym.len()].copy_from_slice(&dynsym);
+            out[dynamic_off..dynamic_off + dynamic.len()].copy_from_slice(&dynamic);
+            out[version_off..version_off + version_bytes.len()].copy_from_slice(&version_bytes);
+            out[shoff..shoff + shdrs.len()].copy_from_slice(&shdrs);
+            out
+        }
+    }
+
+    fn intern_str(table: &mut Vec<u8>, name: &str) -> u32 {
+        let off = table.len() as u32;
+        table.extend_from_slice(name.as_bytes());
+        table.push(0);
+        off
+    }
+
+    fn align_up(value: usize, align: usize) -> usize {
+        (value + align - 1) & !(align - 1)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -509,7 +1032,7 @@ mod tests {
     #[test]
     fn read_imports_reads_the_same_symbols_from_a_reader() {
         let bytes = synthetic_bytes(false);
-        let mut cursor = io::Cursor::new(bytes);
+        let mut cursor = std::io::Cursor::new(bytes);
         let got = read_imports(&mut cursor).expect("parses");
         assert_eq!(got.get("wanted_from_host"), Some(&Binding::Strong));
         assert_eq!(got.get("optional_hook"), Some(&Binding::Weak));
@@ -524,7 +1047,7 @@ mod tests {
             vec![0x7f, b'E', b'L', b'F', 2, 1, 0, 0],
             vec![0xff; 4096],
         ] {
-            let mut cursor = io::Cursor::new(bad);
+            let mut cursor = std::io::Cursor::new(bad);
             assert!(read_imports(&mut cursor).is_err());
         }
     }
@@ -581,5 +1104,69 @@ mod tests {
         assert_eq!(syms.get(wanted), Some(&Binding::Strong), "{syms:?}");
         assert_eq!(skipped.len(), 1, "expected one skip, got {skipped:?}");
         assert!(skipped[0].0.ends_with("libbad.so"), "{skipped:?}");
+    }
+
+    #[test]
+    fn metadata_reads_program_header_invariants_and_dynamic_needed() {
+        let mut synthetic =
+            test_support::SyntheticElf::valid(test_support::SyntheticElf::host_machine());
+        synthetic.load_align = 0x1000;
+        synthetic.tls = Some(TlsSegment {
+            memsz: 4096,
+            align: 64,
+        });
+        let bytes = synthetic.bytes();
+        let meta = read_metadata(&mut std::io::Cursor::new(bytes.as_slice())).expect("metadata");
+        assert_eq!(meta.machine, synthetic.machine);
+        assert_eq!(meta.elf_type, 3);
+        assert_eq!(meta.load_segments, 1);
+        assert_eq!(meta.load_align_min, 0x1000);
+        assert_eq!(meta.load_align_max, 0x1000);
+        assert!(meta.load_align_valid);
+        assert_eq!(
+            meta.tls,
+            Some(TlsSegment {
+                memsz: 4096,
+                align: 64
+            })
+        );
+        assert!(meta.has_dynamic);
+        assert!(meta.has_dt_relr);
+        assert_eq!(
+            meta.needed,
+            vec!["libc.so".to_string(), "libm.so".to_string()]
+        );
+
+        let dir = Scratch::dir("metadata");
+        let path = dir.path().join("libmeta.so");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(metadata(&path).unwrap(), meta);
+    }
+
+    #[test]
+    fn metadata_rejects_hostile_or_truncated_bytes_without_panicking() {
+        let mut bad_align = test_support::SyntheticElf::valid(62);
+        bad_align.load_align = 3;
+        let meta = read_metadata(&mut std::io::Cursor::new(bad_align.bytes())).expect("parses");
+        assert!(!meta.load_align_valid);
+
+        let valid = test_support::SyntheticElf::valid(183).bytes();
+        for cut in [0, 4, 16, 63, 64, 65, 100, 200, valid.len() - 1] {
+            let mut cursor = std::io::Cursor::new(&valid[..cut.min(valid.len())]);
+            let _ = read_metadata(&mut cursor);
+        }
+        for hostile in [vec![0xff; 4096], b"\x7fELF\x02\x01\x01".to_vec(), {
+            let mut b = vec![0u8; 64];
+            b[0..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+            b[0x38..0x3a].copy_from_slice(&u16::MAX.to_le_bytes());
+            b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+            b
+        }] {
+            let mut cursor = std::io::Cursor::new(hostile);
+            assert!(read_metadata(&mut cursor).is_err());
+        }
     }
 }

@@ -45,8 +45,6 @@ extern "C" {
 
 const PROTOCOL: &str = "PermissionsProtocol";
 const DUAL_RESPONSE_ENV: &str = "TONIC_PERMISSIONS_DUAL_RESPONSE";
-const PUBLISH_RESPONSE_NATIVE: &str =
-    "Java_com_roblox_universalapp_messagebus_MessageBus_publishProtocolMethodResponseRaw";
 
 /// Microphone capture is implemented. LOCAL_NETWORK has no Android runtime
 /// permission to request; actual network access remains subject to host policy.
@@ -139,16 +137,15 @@ fn dual_response_enabled(value: Option<&OsStr>) -> bool {
     value != Some(OsStr::new("0"))
 }
 
-/// Bind discovery, authorisation and dialog queries. `symbol` resolves a name
-/// in the loaded engine.
+/// Bind discovery, authorisation and dialog queries against the loaded
+/// engine.
 ///
 /// Not fatal on failure, like `linking::arm`: a client without voice is still
 /// worth launching.
-pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) {
-    let set =
-        symbol("Java_com_roblox_universalapp_messagebus_MessageBus_setRequestHandlerAsyncRaw");
-    let respond =
-        symbol("Java_com_roblox_universalapp_messagebus_MessageBus_callResponseHandlerRaw");
+pub fn arm(lib: tonic_linker_sys::Library) {
+    use crate::roblox_abi::{resolve, HookId};
+    let set = resolve(&lib, HookId::MessageBusSetRequestHandlerAsyncRaw);
+    let respond = resolve(&lib, HookId::MessageBusCallResponseHandlerRaw);
     let (Some(set), Some(respond)) = (set, respond) else {
         println!("  permissions: async request natives are not exported; the microphone cannot be granted");
         return;
@@ -156,7 +153,7 @@ pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) {
     let configured = std::env::var_os(DUAL_RESPONSE_ENV);
     let dual_response = dual_response_enabled(configured.as_deref());
     let publish = if dual_response {
-        symbol(PUBLISH_RESPONSE_NATIVE)
+        resolve(&lib, HookId::MessageBusPublishProtocolMethodResponseRaw)
     } else {
         None
     };

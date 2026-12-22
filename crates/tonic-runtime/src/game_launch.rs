@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tonic_linker_sys::game_activity::StartGame;
 
+use crate::roblox_abi::{resolve, HookId};
+
 const GAME_LAUNCH: &str = "Game.launch";
 const BUS: &str = "com/roblox/universalapp/messagebus/MessageBus";
 
@@ -228,36 +230,27 @@ extern "C" fn on_launch(json: *const c_char) {
     }
 }
 
-pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>, assets: &str, width: i32, height: i32) {
+pub fn arm(lib: tonic_linker_sys::Library, assets: &str, width: i32, height: i32) {
     if std::env::var_os("TONIC_NO_GAME_LAUNCH").is_some() {
         println!("  launch: not subscribing to {GAME_LAUNCH} (TONIC_NO_GAME_LAUNCH)");
         return;
     }
-    let Some(start_game) =
-        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartGameWithParam")
-    else {
+    let Some(start_game) = resolve(&lib, HookId::NativeAppBridgeV2StartGameWithParam) else {
         println!(
             "  launch: nativeAppBridgeV2StartGameWithParam is not exported; Play will do nothing"
         );
         return;
     };
-    let Some(subscribe) =
-        symbol("Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeRaw")
-    else {
+    let Some(subscribe) = resolve(&lib, HookId::MessageBusDoSubscribeRaw) else {
         println!("  launch: MessageBus.doSubscribeRaw is not exported; Play will do nothing");
         return;
     };
-    let leave_game =
-        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2LeaveGame")
-            .map(|p| p as usize);
-    let session = SESSION_NATIVES.map(|n| {
-        symbol(&format!("Java_com_roblox_engine_jni_NativeGLInterface_{n}")).map(|p| p as usize)
-    });
-    let start_app =
-        symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams")
-            .map(|p| p as usize);
-    let update_surface_app = symbol(
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams",
+    let leave_game = resolve(&lib, HookId::NativeAppBridgeV2LeaveGame).map(|p| p as usize);
+    let session = SESSION_NATIVES.map(|hook| resolve(&lib, hook).map(|p| p as usize));
+    let start_app = resolve(&lib, HookId::NativeAppBridgeV2StartAppWithParams).map(|p| p as usize);
+    let update_surface_app = resolve(
+        &lib,
+        HookId::NativeAppBridgeV2UpdateSurfaceAppWithPlatformParams,
     )
     .map(|p| p as usize);
     if ARMED
@@ -299,11 +292,11 @@ pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>, assets: &str, width: i3
     }
 }
 
-const SESSION_NATIVES: [&str; 4] = [
-    "nativeOnExperienceSessionResume",
-    "nativeOnFragmentStart",
-    "nativeOnExperienceSessionPause",
-    "nativeOnFragmentStop",
+const SESSION_NATIVES: [HookId; 4] = [
+    HookId::NativeOnExperienceSessionResume,
+    HookId::NativeOnFragmentStart,
+    HookId::NativeOnExperienceSessionPause,
+    HookId::NativeOnFragmentStop,
 ];
 
 fn lifecycle() -> bool {
@@ -313,16 +306,17 @@ fn lifecycle() -> bool {
 
 fn session(armed: &Armed, which: &[usize]) {
     for &i in which {
+        let name = SESSION_NATIVES[i].spec().short_name();
         let Some(native) = armed.session[i] else {
-            println!("[launch] {} is not exported; skipped", SESSION_NATIVES[i]);
+            println!("[launch] {name} is not exported; skipped");
             continue;
         };
         // SAFETY: `native` is a `()V` static native resolved from libroblox.so.
         match unsafe {
             tonic_linker_sys::game_activity::appbridge_leave_game(native as *mut c_void)
         } {
-            Ok(()) => println!("[launch] {}", SESSION_NATIVES[i]),
-            Err(e) => println!("[launch] {} failed: {e}", SESSION_NATIVES[i]),
+            Ok(()) => println!("[launch] {name}"),
+            Err(e) => println!("[launch] {name} failed: {e}"),
         }
     }
 }
@@ -496,8 +490,7 @@ fn publish_message(
     message_id: &str,
     payload: &str,
 ) -> Result<(), String> {
-    let Some(publish) = lib.symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
-    else {
+    let Some(publish) = resolve(&lib, HookId::MessageBusPublishRaw) else {
         return Err("MessageBus.publishRaw is not exported".into());
     };
     // SAFETY: resolved publishRaw export; strings outlive the call.

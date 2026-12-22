@@ -23,6 +23,7 @@
 use crate::cli::{EngineOptions, FetchApkOptions};
 use crate::graphics::{DrawSkip, HeadlessGraphics};
 use crate::profile;
+use crate::roblox_abi::HookId;
 use crate::window::VirtualWindow;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -131,27 +132,27 @@ fn resolve_asset_folder(apk: Option<&Path>) -> Result<(String, Option<PathBuf>),
     }
 }
 
-fn symbol_addr(lib: Library, name: &str) -> usize {
-    lib.symbol(name).map_or(0, |p| p as usize)
+fn symbol_addr(lib: Library, hook: HookId) -> usize {
+    crate::roblox_abi::resolve(&lib, hook).map_or(0, |p| p as usize)
 }
 
 fn call_static_strings_native(
     lib: Library,
-    symbol_name: &str,
+    hook: HookId,
     class: &str,
     args: &[&str],
 ) -> Result<(), String> {
-    let Some(f) = lib.symbol(symbol_name) else {
-        return Err(format!("{symbol_name} not exported"));
+    let Some(f) = crate::roblox_abi::resolve(&lib, hook) else {
+        return Err(format!("{} not exported", hook.primary()));
     };
     // SAFETY: `f` is the resolved JNI native named above and every string
     // argument outlives the call.
     unsafe { game_activity::call_static_strings(f, class, args) }
 }
 
-fn call_bare_native(lib: Library, symbol_name: &str) -> Result<(), String> {
-    let Some(f) = lib.symbol(symbol_name) else {
-        return Err(format!("{symbol_name} not exported"));
+fn call_bare_native(lib: Library, hook: HookId) -> Result<(), String> {
+    let Some(f) = crate::roblox_abi::resolve(&lib, hook) else {
+        return Err(format!("{} not exported", hook.primary()));
     };
     // SAFETY: `f` is a zero-argument JNI native resolved from libroblox.so.
     unsafe { game_activity::call_bare(f) }
@@ -444,7 +445,18 @@ fn run_inner(
         code_base,
         code_size
     );
-    let input_missing = crate::android::input::arm(|name| lib.symbol(name));
+    let exports = crate::elf::defined_symbols(&library_path)
+        .map_err(|e| format!("could not read engine exports: {e}"))?;
+    let abi_preflight = crate::roblox_abi::preflight_exports(&exports);
+    abi_preflight.report();
+    if !abi_preflight.ok() {
+        return Err(format!(
+            "ABI preflight failed: {} required hook(s) missing",
+            abi_preflight.missing_required.len()
+        ));
+    }
+
+    let input_missing = crate::android::input::arm(lib);
     if input_missing.is_empty() {
         println!("[engine] input natives resolved");
     } else {
@@ -472,23 +484,20 @@ fn run_inner(
     let settings = settings_body.unwrap_or_default();
 
     let cacert_ready = Path::new(&format!("{files}/exe/cacert.pem")).exists();
-    for (name, args) in [
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetFilesDirectory",
-            vec![files.as_str()],
-        ),
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetCacheDirectory",
-            vec![cache.as_str()],
-        ),
+    for (hook, args) in [
+        (HookId::NativeSetFilesDirectory, vec![files.as_str()]),
+        (HookId::NativeSetCacheDirectory, vec![cache.as_str()]),
     ] {
-        if name.ends_with("nativeSetFilesDirectory") && !cacert_ready {
+        if hook == HookId::NativeSetFilesDirectory && !cacert_ready {
             println!("[engine] early files directory skipped: no cacert.pem link");
             continue;
         }
-        match call_static_strings_native(lib, name, SETTINGS_CLASS, &args) {
-            Ok(()) => println!("[engine] {} ok (early)", short_name(name)),
-            Err(e) => println!("[engine] {} failed (early): {e}", short_name(name)),
+        match call_static_strings_native(lib, hook, SETTINGS_CLASS, &args) {
+            Ok(()) => println!("[engine] {} ok (early)", short_name(hook.primary())),
+            Err(e) => println!(
+                "[engine] {} failed (early): {e}",
+                short_name(hook.primary())
+            ),
         }
     }
 
@@ -499,7 +508,7 @@ fn run_inner(
     let base_url_args = ["https://www.roblox.com/", "https://api.roblox.com/"];
     match call_static_strings_native(
         lib,
-        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseUrl",
+        HookId::NativeSetBaseUrl,
         SETTINGS_CLASS,
         &base_url_args,
     ) {
@@ -507,9 +516,7 @@ fn run_inner(
         Err(e) => println!("[engine] nativeSetBaseUrl failed (early): {e}"),
     }
 
-    let Some(init_native) =
-        lib.symbol("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode")
-    else {
+    let Some(init_native) = crate::roblox_abi::resolve(&lib, HookId::InitializeNativeCode) else {
         return Err("GameActivity.initializeNativeCode is not exported by this build".into());
     };
     println!("[engine] calling GameActivity.initializeNativeCode");
@@ -525,30 +532,22 @@ fn run_inner(
     crate::android::system::set_files_dir(Path::new(&files));
     create_layout(&root);
 
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetDeviceInfo")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativeSetDeviceInfo) {
         // SAFETY: resolved setDeviceInfo export from libroblox.so.
         match unsafe { game_activity::set_device_info(f, viewport_width, viewport_height) } {
             Ok(()) => println!("[engine] device info set"),
             Err(e) => println!("[engine] nativeSetDeviceInfo failed: {e}"),
         }
     }
-    if let Some(f) = lib
-        .symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativePassCurrentDisplayRefreshRate")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativePassCurrentDisplayRefreshRate) {
         // SAFETY: resolved refresh-rate export from libroblox.so.
         let _ = unsafe { game_activity::pass_current_refresh_rate(f, 60.0) };
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativePassSupportedRefreshRates")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativePassSupportedRefreshRates) {
         // SAFETY: resolved refresh-rate export from libroblox.so.
         let _ = unsafe { game_activity::pass_supported_refresh_rates(f, &[60.0]) };
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_client_LocalStorageManager_initStorageManagerNativeV3")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::InitStorageManagerNativeV3) {
         // SAFETY: resolved storage-manager export; both paths outlive the call.
         match unsafe { game_activity::init_storage_manager(f, &files, &cache) } {
             Ok(()) => println!("[engine] storage manager initialised"),
@@ -562,64 +561,54 @@ fn run_inner(
     let version_args = [engine_ver.as_str()];
     let platform_args = ["GoogleAndroidApp"];
     let channel_args = ["production"];
-    let dirs2: [(&str, &str, &[&str]); 6] = [
+    let dirs2: [(HookId, &str, &[&str]); 6] = [
         (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetDefaultAppPolicyFile",
+            HookId::NativeSetDefaultAppPolicyFile,
             SETTINGS_CLASS,
             &policy,
         ),
         (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetPreferencesFile",
+            HookId::NativeSetPreferencesFile,
             SETTINGS_CLASS,
             &prefs_args,
         ),
+        (HookId::NativeSetAssetPath, MAIN_ACTIVITY_CLASS, &asset_args),
         (
-            "Java_com_roblox_client_startup_MainGameActivity_nativeSetAssetPath",
-            MAIN_ACTIVITY_CLASS,
-            &asset_args,
-        ),
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetRobloxVersion",
+            HookId::NativeSetRobloxVersion,
             SETTINGS_CLASS,
             &version_args,
         ),
         (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeOverrideChannelPlatformName",
+            HookId::NativeOverrideChannelPlatformName,
             SETTINGS_CLASS,
             &platform_args,
         ),
         (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetRobloxChannel",
+            HookId::NativeSetRobloxChannel,
             SETTINGS_CLASS,
             &channel_args,
         ),
     ];
-    for (name, class, args) in dirs2 {
-        match call_static_strings_native(lib, name, class, args) {
-            Ok(()) => println!("[engine] {} ok", short_name(name)),
-            Err(e) => println!("[engine] {} failed: {e}", short_name(name)),
+    for (hook, class, args) in dirs2 {
+        match call_static_strings_native(lib, hook, class, args) {
+            Ok(()) => println!("[engine] {} ok", short_name(hook.primary())),
+            Err(e) => println!("[engine] {} failed: {e}", short_name(hook.primary())),
         }
     }
 
-    if let Some(f) = lib.symbol("Java_com_roblox_client_JNIAAssetManagerSetup_initNative") {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::JniAssetManagerSetupInitNative) {
         // SAFETY: resolved asset-manager init export from libroblox.so.
         match unsafe { game_activity::asset_manager_init(f) } {
             Ok(()) => println!("[engine] initNative asset manager ok"),
             Err(e) => println!("[engine] initNative asset manager failed: {e}"),
         }
     }
-    if let Some(f) = lib.symbol(
-        "Java_com_roblox_protocols_localstorageplatforminterface_generated_ILocalStorageHandlerCore_setPlatformImpl",
-    ) {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::LocalStorageSetPlatformImpl) {
         let mut err = vec![0u8; 512];
         // SAFETY: `f` is the resolved setPlatformImpl export and `err` is a
         // live writable buffer.
         let rc = unsafe {
-            cordial_local_storage_set_platform_impl(
-                f,
-                err.as_mut_ptr() as *mut c_char,
-                err.len(),
-            )
+            cordial_local_storage_set_platform_impl(f, err.as_mut_ptr() as *mut c_char, err.len())
         };
         if rc == 0 {
             println!("[engine] setPlatformImpl ok");
@@ -627,9 +616,7 @@ fn run_inner(
             println!("[engine] setPlatformImpl failed: {}", take_c_err(err));
         }
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_client_startup_MainGameActivity_nativeAppBridgeSetInitParams")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativeAppBridgeSetInitParams) {
         // SAFETY: resolved setInitParams export; asset folder outlives call.
         match unsafe {
             game_activity::set_init_params(f, &asset_folder, viewport_width, viewport_height)
@@ -638,9 +625,7 @@ fn run_inner(
             Err(e) => println!("[engine] init params failed: {e}"),
         }
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeInputInterface_nativeUpdateScreenOrientation")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativeUpdateScreenOrientation) {
         let mut err = vec![0u8; 512];
         // SAFETY: `f` is the resolved orientation export and `err` is live.
         let rc = unsafe {
@@ -666,35 +651,21 @@ fn run_inner(
     let cache_args = [cache.as_str()];
     let external_args = [external.as_str()];
     let base_data_args = [files.as_str(), cache.as_str()];
-    let dirs: [(&str, &[&str]); 4] = [
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetFilesDirectory",
-            &files_args,
-        ),
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetCacheDirectory",
-            &cache_args,
-        ),
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetExternalDirectory",
-            &external_args,
-        ),
-        (
-            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseDataDirectories",
-            &base_data_args,
-        ),
+    let dirs: [(HookId, &[&str]); 4] = [
+        (HookId::NativeSetFilesDirectory, &files_args),
+        (HookId::NativeSetCacheDirectory, &cache_args),
+        (HookId::NativeSetExternalDirectory, &external_args),
+        (HookId::NativeSetBaseDataDirectories, &base_data_args),
     ];
-    for (name, args) in dirs {
-        match call_static_strings_native(lib, name, SETTINGS_CLASS, args) {
-            Ok(()) => println!("[engine] {} ok", short_name(name)),
-            Err(e) => println!("[engine] {} failed: {e}", short_name(name)),
+    for (hook, args) in dirs {
+        match call_static_strings_native(lib, hook, SETTINGS_CLASS, args) {
+            Ok(()) => println!("[engine] {} ok", short_name(hook.primary())),
+            Err(e) => println!("[engine] {} failed: {e}", short_name(hook.primary())),
         }
     }
 
-    let push =
-        lib.symbol("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies");
-    let pull =
-        lib.symbol("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain");
+    let push = crate::roblox_abi::resolve(&lib, HookId::NativeSetMultipleCookies);
+    let pull = crate::roblox_abi::resolve(&lib, HookId::NativeGetCookiesForDomain);
     match push {
         Some(f) => {
             // SAFETY: `f` is the resolved nativeSetMultipleCookies export.
@@ -709,9 +680,7 @@ fn run_inner(
         }
         None => println!("[cookies] nativeGetCookiesForDomain not exported"),
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_universalapp_cookie_JNICookieProtocol_updateOnSetCookieHandler")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::UpdateOnSetCookieHandler) {
         // SAFETY: `f` is the resolved cookie-handler export and sink is static.
         match unsafe { game_activity::cookies_register_handler(f, crate::cookies::observe_host) } {
             Ok(()) => println!("[cookies] OnSetCookieHandler registered"),
@@ -719,13 +688,13 @@ fn run_inner(
         }
     }
 
-    for name in [
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativeGameGlobalInit",
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateAdapterInit",
+    for hook in [
+        HookId::NativeGameGlobalInit,
+        HookId::NativeUpdateAdapterInit,
     ] {
-        match call_bare_native(lib, name) {
-            Ok(()) => println!("[engine] {} ok", short_name(name)),
-            Err(e) => println!("[engine] {} failed: {e}", short_name(name)),
+        match call_bare_native(lib, hook) {
+            Ok(()) => println!("[engine] {} ok", short_name(hook.primary())),
+            Err(e) => println!("[engine] {} failed: {e}", short_name(hook.primary())),
         }
     }
 
@@ -735,10 +704,7 @@ fn run_inner(
     // nativePostClientSettingsLoadedInitialization3(List)V takes the empty
     // previous-exit-reason list. This replaces Cordial's deferred two-boot
     // handshake and late post-settings retry.
-    let settings_native = symbol_addr(
-        lib,
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
-    );
+    let settings_native = symbol_addr(lib, HookId::NativeInitClientSettings);
     if settings_native == 0 {
         println!(
             "[boot] +{}ms nativeInitClientSettings not exported by this build",
@@ -776,10 +742,7 @@ fn run_inner(
             document: Box::new(crate::client_settings::reapply_document),
         });
     }
-    let post_native = symbol_addr(
-        lib,
-        "Java_com_roblox_engine_jni_NativeGLInterface_nativePostClientSettingsLoadedInitialization3",
-    );
+    let post_native = symbol_addr(lib, HookId::NativePostClientSettingsLoadedInitialization3);
     if post_native == 0 {
         println!(
             "[boot] +{}ms nativePostClientSettingsLoadedInitialization3 not exported by this build",
@@ -800,8 +763,7 @@ fn run_inner(
         }
     }
 
-    let Some(ab_init) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2InitWithParams")
+    let Some(ab_init) = crate::roblox_abi::resolve(&lib, HookId::NativeAppBridgeV2InitWithParams)
     else {
         return Err("nativeAppBridgeV2InitWithParams is not exported by this build".into());
     };
@@ -818,9 +780,7 @@ fn run_inner(
         let restored = unsafe { crate::cookies::restore(f) };
         println!("[cookies] restored {restored} domain(s)");
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetUserId")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativeSetUserId) {
         // SAFETY: `f` is the resolved nativeSetUserId export; the helper does
         // not log the user id.
         if unsafe { crate::identity::push_user_id(f) } {
@@ -831,8 +791,8 @@ fn run_inner(
         let outcome = crate::deeplink::deliver(lib, url);
         println!("[deeplink] outcome: {outcome:?}");
     }
-    crate::linking::arm(|name| lib.symbol(name));
-    crate::permissions::arm(|name| lib.symbol(name));
+    crate::linking::arm(lib);
+    crate::permissions::arm(lib);
     // Tonic boots the app shell through the app bridge, not Roblox's Java
     // `ActivityNativeMain`, so nothing else subscribes to `Game.launch`. The
     // 2.749 live run showed that without this subscriber the app shell
@@ -844,27 +804,18 @@ fn run_inner(
         .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
         .unwrap_or(true);
     if arm_launch {
-        crate::game_launch::arm(
-            |name| lib.symbol(name),
-            &asset_folder,
-            viewport_width,
-            viewport_height,
-        );
+        crate::game_launch::arm(lib, &asset_folder, viewport_width, viewport_height);
         crate::game_launch::arm_live(lib);
     }
 
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeStartLuaAppDM")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::NativeAppBridgeStartLuaAppDM) {
         // SAFETY: resolved StartLuaAppDM export from libroblox.so.
         match unsafe { game_activity::appbridge_call_bare(f) } {
             Ok(()) => println!("[engine] Lua app DataModel started"),
             Err(e) => println!("[engine] StartLuaAppDM failed: {e}"),
         }
     }
-    if let Some(f) =
-        lib.symbol("Java_com_roblox_engine_jni_NativeGLInterface_setTaskSchedulerBackgroundMode")
-    {
+    if let Some(f) = crate::roblox_abi::resolve(&lib, HookId::SetTaskSchedulerBackgroundMode) {
         // SAFETY: resolved scheduler-mode export; literals outlive the call.
         match unsafe {
             game_activity::call_static_bool_string(
@@ -878,8 +829,8 @@ fn run_inner(
             Err(e) => println!("[engine] setTaskSchedulerBackgroundMode failed: {e}"),
         }
     }
-    let Some(start_app) = lib
-        .symbol("Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams")
+    let Some(start_app) =
+        crate::roblox_abi::resolve(&lib, HookId::NativeAppBridgeV2StartAppWithParams)
     else {
         return Err("nativeAppBridgeV2StartAppWithParams is not exported by this build".into());
     };
@@ -895,17 +846,17 @@ fn run_inner(
     .map_err(|e| format!("StartApp failed: {e}"))?;
     println!("[engine] app started with surface");
 
-    for (name, game) in [
+    for (hook, game) in [
         (
-            "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams",
+            HookId::NativeAppBridgeV2UpdateSurfaceAppWithPlatformParams,
             false,
         ),
         (
-            "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams",
+            HookId::NativeAppBridgeV2UpdateSurfaceGameWithPlatformParams,
             true,
         ),
     ] {
-        match lib.symbol(name) {
+        match crate::roblox_abi::resolve(&lib, hook) {
             Some(f) => {
                 // SAFETY: resolved UpdateSurface export; strings outlive call.
                 match unsafe {
@@ -917,12 +868,18 @@ fn run_inner(
                         game,
                     )
                 } {
-                    Ok(()) => println!("[engine] UpdateSurface {} ok", if game { "game" } else { "app" }),
+                    Ok(()) => println!(
+                        "[engine] UpdateSurface {} ok",
+                        if game { "game" } else { "app" }
+                    ),
                     Err(e) => println!("[engine] UpdateSurface failed: {e}"),
                 }
             }
             None => {
-                println!("[engine] UpdateSurface {} not exported", if game { "game" } else { "app" });
+                println!(
+                    "[engine] UpdateSurface {} not exported",
+                    if game { "game" } else { "app" }
+                );
                 crate::unimplemented::placeholder(
                     if game {
                         "nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams"
