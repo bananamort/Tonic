@@ -116,6 +116,21 @@ impl LibraryReport {
     pub fn ok(&self) -> bool {
         self.issues.is_empty()
     }
+
+    fn symtab_status(&self) -> &'static str {
+        if self.symtab_checked {
+            "checked"
+        } else if self.machine.is_none() {
+            "skipped (no metadata)"
+        } else if self
+            .machine
+            .is_some_and(|machine| machine != host_machine())
+        {
+            "skipped (cross-arch)"
+        } else {
+            "skipped (no symbols)"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,11 +208,7 @@ impl AuditReport {
                 lib.beyond_stub,
                 lib.strong_unprovidable,
                 lib.weak_unprovidable,
-                if lib.symtab_checked {
-                    "checked"
-                } else {
-                    "skipped (cross-arch)"
-                },
+                lib.symtab_status(),
             );
             if !lib.missing_required_hooks.is_empty() {
                 println!(
@@ -1129,6 +1140,7 @@ mod tests {
         assert_eq!((lib.load_align_min, lib.load_align_max), (0x1000, 0x1000));
         assert!(lib.missing_required_hooks.is_empty());
         assert!(lib.symtab_checked);
+        assert_eq!(lib.symtab_status(), "checked");
         assert!(
             !lib.missing_optional_hooks.is_empty(),
             "optional hooks absent from the fixture should be reported"
@@ -1290,7 +1302,30 @@ mod tests {
         let lib = &report.libraries[0];
         assert_eq!(lib.machine, Some(cross_machine));
         assert!(!lib.symtab_checked);
+        assert_eq!(lib.symtab_status(), "skipped (cross-arch)");
         assert_eq!(lib.strong_unprovidable, 0);
+        assert_eq!(
+            report.to_json()["libraries"][0]["symtab_checked"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn unparsable_elf_metadata_reports_skipped_without_a_cross_arch_claim() {
+        let dir = Scratch::new("bad-metadata");
+        let path = dir.path().join("libroblox.so");
+        write_at(&path, b"\x7fELF");
+        let report = audit_path(&path);
+        assert!(!report.ok());
+        assert!(
+            report.failure_codes().contains(&"elf_metadata"),
+            "{}",
+            report.summary()
+        );
+        let lib = &report.libraries[0];
+        assert_eq!(lib.machine, None);
+        assert!(!lib.symtab_checked);
+        assert_eq!(lib.symtab_status(), "skipped (no metadata)");
         assert_eq!(
             report.to_json()["libraries"][0]["symtab_checked"].as_bool(),
             Some(false)
