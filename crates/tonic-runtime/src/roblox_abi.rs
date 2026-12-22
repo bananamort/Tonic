@@ -241,35 +241,35 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::NativeAppBridgeV2StartGameWithParam,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartGameWithParam",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::GameLaunch,
     ),
     hook(
         HookId::NativeAppBridgeV2UpdateSurfaceAppWithPlatformParams,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::AppBridge,
     ),
     hook(
         HookId::NativeAppBridgeV2UpdateSurfaceGameWithPlatformParams,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::AppBridge,
     ),
     hook(
         HookId::NativeAppBridgeV2LeaveGame,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2LeaveGame",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::GameLaunch,
     ),
     hook(
         HookId::NativeAppBridgeStartLuaAppDM,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeStartLuaAppDM",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::AppBridge,
     ),
     hook(
@@ -297,21 +297,21 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::NativeInitClientSettings,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Settings,
     ),
     hook(
         HookId::NativePostClientSettingsLoadedInitialization3,
         "Java_com_roblox_engine_jni_NativeGLInterface_nativePostClientSettingsLoadedInitialization3",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Settings,
     ),
     hook(
         HookId::SetTaskSchedulerBackgroundMode,
         "Java_com_roblox_engine_jni_NativeGLInterface_setTaskSchedulerBackgroundMode",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::AppBridge,
     ),
     hook(
@@ -339,14 +339,14 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::NativeSetFilesDirectory,
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetFilesDirectory",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Settings,
     ),
     hook(
         HookId::NativeSetCacheDirectory,
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetCacheDirectory",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Settings,
     ),
     hook(
@@ -367,7 +367,7 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::NativeSetBaseUrl,
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseUrl",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Settings,
     ),
     hook(
@@ -430,14 +430,14 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::NativeSetMultipleCookies,
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Cookies,
     ),
     hook(
         HookId::NativeGetCookiesForDomain,
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeGetCookiesForDomain",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Cookies,
     ),
     hook(
@@ -458,7 +458,7 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::JniAssetManagerSetupInitNative,
         "Java_com_roblox_client_JNIAAssetManagerSetup_initNative",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::Storage,
     ),
     hook(
@@ -500,7 +500,7 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::MessageBusPublishRaw,
         "Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::MessageBus,
     ),
     hook(
@@ -514,7 +514,7 @@ pub const HOOKS: &[HookSpec] = &[
         HookId::MessageBusDoSubscribeRaw,
         "Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeRaw",
         &[],
-        Requirement::Optional,
+        Requirement::Required,
         Subsystem::MessageBus,
     ),
     hook(
@@ -945,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn required_hooks_are_the_three_fatal_boot_exports() {
+    fn required_hooks_are_the_verified_core_exports() {
         let required: Vec<HookId> = HOOKS
             .iter()
             .filter(|spec| spec.requirement == Requirement::Required)
@@ -957,6 +957,22 @@ mod tests {
                 HookId::InitializeNativeCode,
                 HookId::NativeAppBridgeV2InitWithParams,
                 HookId::NativeAppBridgeV2StartAppWithParams,
+                HookId::NativeAppBridgeV2StartGameWithParam,
+                HookId::NativeAppBridgeV2UpdateSurfaceAppWithPlatformParams,
+                HookId::NativeAppBridgeV2UpdateSurfaceGameWithPlatformParams,
+                HookId::NativeAppBridgeV2LeaveGame,
+                HookId::NativeAppBridgeStartLuaAppDM,
+                HookId::NativeInitClientSettings,
+                HookId::NativePostClientSettingsLoadedInitialization3,
+                HookId::SetTaskSchedulerBackgroundMode,
+                HookId::NativeSetFilesDirectory,
+                HookId::NativeSetCacheDirectory,
+                HookId::NativeSetBaseUrl,
+                HookId::NativeSetMultipleCookies,
+                HookId::NativeGetCookiesForDomain,
+                HookId::JniAssetManagerSetupInitNative,
+                HookId::MessageBusPublishRaw,
+                HookId::MessageBusDoSubscribeRaw,
             ]
         );
     }
@@ -965,16 +981,18 @@ mod tests {
     fn preflight_names_missing_required_and_lists_optional_once() {
         let mut exports = BTreeSet::new();
         for spec in HOOKS {
-            if spec.requirement == Requirement::Optional && spec.id != HookId::NativePassText {
-                exports.insert(spec.primary.to_string());
+            match spec.requirement {
+                Requirement::Optional if spec.id == HookId::NativePassText => {}
+                Requirement::Required
+                    if matches!(
+                        spec.id,
+                        HookId::InitializeNativeCode | HookId::NativeAppBridgeV2StartAppWithParams
+                    ) => {}
+                _ => {
+                    exports.insert(spec.primary.to_string());
+                }
             }
         }
-        exports.insert(
-            HookId::NativeAppBridgeV2InitWithParams
-                .spec()
-                .primary
-                .to_string(),
-        );
         let report = preflight_exports(&exports);
         assert!(!report.ok());
         assert_eq!(

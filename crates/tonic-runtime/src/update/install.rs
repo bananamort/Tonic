@@ -66,15 +66,6 @@ fn io(path: &Path, e: std::io::Error) -> Failed {
     }
 }
 
-fn is_valid_version(v: &str) -> bool {
-    !v.is_empty()
-        && v.len() <= 128
-        && v != "."
-        && v != ".."
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
 /// Install an archive set that has already passed [`provider::verify_archives`].
 ///
 /// Obtained can only be constructed by the verified provider entry points, so
@@ -148,13 +139,7 @@ fn install_staged(
     };
 
     let staged_lib_dir = staging.join("lib").join(apk::HOST_ABI);
-    let staged_library = apk::extract(carrier, apk::LIBRARY_IN_APK, &staged_lib_dir)?;
-    let version = engine::version_of(&staged_library)
-        .filter(|v| is_valid_version(v))
-        .ok_or_else(|| Failed::Io {
-            path: staged_library.display().to_string(),
-            why: "the engine carries no version Tonic can read".into(),
-        })?;
+    apk::extract(carrier, apk::LIBRARY_IN_APK, &staged_lib_dir)?;
 
     // An incompatible APK must be refused here, before any rename touches the
     // working install already at dest.
@@ -164,6 +149,13 @@ fn install_staged(
             detail: report.summary(),
         });
     }
+    let version = report
+        .libraries
+        .first()
+        .and_then(|library| library.version.clone())
+        .ok_or_else(|| Failed::Preflight {
+            detail: "audit passed without a readable engine version".into(),
+        })?;
 
     let final_base = dest.join(BASE_APK);
     let final_lib_dir = dest.join("lib").join(apk::HOST_ABI);
@@ -171,7 +163,8 @@ fn install_staged(
     write_stamp_for(&staged_lib_dir, &staged_base, &final_base)?;
     write_signer_for(&staged_lib_dir, certificate, &staged_base, &final_base)?;
 
-    commit_staged(dest, staging)?;
+    let has_split = staged_split.is_some();
+    commit_staged(dest, staging, has_split)?;
     let final_split = staged_split.map(|_| dest.join(SPLIT_APK));
     let library = final_lib_dir.join(engine::LIBRARY);
     Ok(Installed {
@@ -253,41 +246,147 @@ fn exchange_paths(_a: &Path, _b: &Path) -> bool {
     false
 }
 
-/// Move the fully staged tree beside `dest` (same filesystem), then atomically
-/// exchange it with the old install on Linux (`RENAME_EXCHANGE`), or fall back
-/// to backup + rename where the filesystem does not support exchange. Any
-/// failure restores the old tree.
-fn commit_staged(dest: &Path, staging: &Path) -> Result<(), Failed> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tonic-install".to_string());
+enum Committed {
+    Exchanged {
+        staged: PathBuf,
+        final_path: PathBuf,
+    },
+    Added {
+        staged: PathBuf,
+        final_path: PathBuf,
+    },
+    Replaced {
+        staged: PathBuf,
+        backup: PathBuf,
+        final_path: PathBuf,
+    },
+    Removed {
+        final_path: PathBuf,
+        backup: PathBuf,
+    },
+}
+
+fn backup_path(staging: &Path, label: &str, suffix: &str) -> PathBuf {
+    staging.join(format!(".old-{label}-{suffix}"))
+}
+
+/// Put one staged artifact in place, using `RENAME_EXCHANGE` when both sides
+/// exist on Linux and falling back to backup + rename elsewhere.
+fn place_artifact(staged: &Path, final_path: &Path, backup: &Path) -> Result<Committed, Failed> {
+    if final_path.exists() {
+        if exchange_paths(final_path, staged) {
+            return Ok(Committed::Exchanged {
+                staged: staged.to_path_buf(),
+                final_path: final_path.to_path_buf(),
+            });
+        }
+        std::fs::rename(final_path, backup).map_err(|e| io(final_path, e))?;
+        if let Err(e) = std::fs::rename(staged, final_path) {
+            let _ = std::fs::rename(backup, final_path);
+            return Err(io(final_path, e));
+        }
+        Ok(Committed::Replaced {
+            staged: staged.to_path_buf(),
+            backup: backup.to_path_buf(),
+            final_path: final_path.to_path_buf(),
+        })
+    } else {
+        std::fs::rename(staged, final_path).map_err(|e| io(final_path, e))?;
+        Ok(Committed::Added {
+            staged: staged.to_path_buf(),
+            final_path: final_path.to_path_buf(),
+        })
+    }
+}
+
+/// Move a stale artifact owned by Tonic into staging so rollback can restore it.
+fn remove_stale(final_path: &Path, backup: &Path) -> Result<Option<Committed>, Failed> {
+    if !final_path.exists() {
+        return Ok(None);
+    }
+    std::fs::rename(final_path, backup).map_err(|e| io(final_path, e))?;
+    Ok(Some(Committed::Removed {
+        final_path: final_path.to_path_buf(),
+        backup: backup.to_path_buf(),
+    }))
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn rollback(committed: &mut Vec<Committed>) {
+    while let Some(op) = committed.pop() {
+        match op {
+            Committed::Exchanged { staged, final_path } => {
+                let _ = exchange_paths(&final_path, &staged);
+            }
+            Committed::Added { staged, final_path } => {
+                let _ = std::fs::rename(&final_path, &staged);
+            }
+            Committed::Replaced {
+                staged,
+                backup,
+                final_path,
+            } => {
+                if std::fs::rename(&final_path, &staged).is_err() {
+                    let _ = remove_any(&final_path);
+                }
+                let _ = std::fs::rename(&backup, &final_path);
+            }
+            Committed::Removed { final_path, backup } => {
+                let _ = std::fs::rename(&backup, &final_path);
+            }
+        }
+    }
+}
+
+fn place_committed(
+    dest: &Path,
+    staging: &Path,
+    has_split: bool,
+    suffix: &str,
+    committed: &mut Vec<Committed>,
+) -> Result<(), Failed> {
+    let staged_lib = staging.join("lib").join(apk::HOST_ABI);
+    let final_lib = dest.join("lib").join(apk::HOST_ABI);
+    let backup_lib = backup_path(staging, "lib", suffix);
+    committed.push(place_artifact(&staged_lib, &final_lib, &backup_lib)?);
+
+    let staged_base = staging.join(BASE_APK);
+    let final_base = dest.join(BASE_APK);
+    let backup_base = backup_path(staging, "base", suffix);
+    committed.push(place_artifact(&staged_base, &final_base, &backup_base)?);
+
+    let final_split = dest.join(SPLIT_APK);
+    let backup_split = backup_path(staging, "split", suffix);
+    if has_split {
+        let staged_split = staging.join(SPLIT_APK);
+        committed.push(place_artifact(&staged_split, &final_split, &backup_split)?);
+    } else if let Some(op) = remove_stale(&final_split, &backup_split)? {
+        committed.push(op);
+    }
+    Ok(())
+}
+
+/// Swap only Tonic-owned artifacts inside `dest` (`lib/<HOST_ABI>`, `base.apk`
+/// and the host split APK), rolling back prior swaps on failure, then delete
+/// only `staging`. Unrelated files under `dest` are never touched.
+fn commit_staged(dest: &Path, staging: &Path, has_split: bool) -> Result<(), Failed> {
+    let lib_root = dest.join("lib");
+    std::fs::create_dir_all(&lib_root).map_err(|e| io(&lib_root, e))?;
     let suffix = unique_suffix();
-    let swap = parent.join(format!(".{name}.new-{suffix}"));
-    let backup = parent.join(format!(".{name}.old-{suffix}"));
-    std::fs::rename(staging, &swap).map_err(|e| io(&swap, e))?;
-    let had_dest = dest.exists();
-    if had_dest && exchange_paths(dest, &swap) {
-        let _ = std::fs::remove_dir_all(&swap);
-        return Ok(());
+    let mut committed = Vec::new();
+    if let Err(e) = place_committed(dest, staging, has_split, &suffix, &mut committed) {
+        rollback(&mut committed);
+        return Err(e);
     }
-    if had_dest {
-        if let Err(e) = std::fs::rename(dest, &backup) {
-            let _ = std::fs::remove_dir_all(&swap);
-            return Err(io(&backup, e));
-        }
-    }
-    if let Err(e) = std::fs::rename(&swap, dest) {
-        if had_dest {
-            let _ = std::fs::rename(&backup, dest);
-        }
-        let _ = std::fs::remove_dir_all(&swap);
-        return Err(io(dest, e));
-    }
-    if had_dest {
-        let _ = std::fs::remove_dir_all(&backup);
-    }
+    let _ = std::fs::remove_dir_all(staging);
     Ok(())
 }
 
@@ -489,6 +588,12 @@ mod tests {
         std::fs::create_dir_all(&old_lib).unwrap();
         std::fs::write(dest.join(BASE_APK), b"old base").unwrap();
         std::fs::write(old_lib.join(engine::LIBRARY), b"old engine").unwrap();
+        let keep = dest.join("keep.txt");
+        let other_abi_keep = dest.join("lib").join("other-abi").join("keep.so");
+        std::fs::create_dir_all(other_abi_keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, b"keep me").unwrap();
+        std::fs::write(&other_abi_keep, b"other abi keep").unwrap();
+        std::fs::write(dest.join(SPLIT_APK), b"stale split").unwrap();
 
         let apk_path = dir.join("base.apk");
         let synthetic = crate::elf::test_support::SyntheticElf::host_valid();
@@ -516,6 +621,15 @@ mod tests {
             &installed.lib_dir,
             &installed.apk
         ));
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep me".as_slice());
+        assert_eq!(
+            std::fs::read(&other_abi_keep).unwrap(),
+            b"other abi keep".as_slice()
+        );
+        assert!(
+            !dest.join(SPLIT_APK).exists(),
+            "a universal install must remove the stale host split APK"
+        );
         assert_no_staging_leftovers(&dest);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1304,25 +1304,19 @@ pub fn arm(lib: tonic_linker_sys::Library) -> Vec<&'static str> {
     use crate::roblox_abi::{resolve, HookId};
     let sym = |hook: HookId| resolve(&lib, hook).unwrap_or(std::ptr::null_mut());
     let input = [
-        ("nativePassMouseMove", HookId::NativePassMouseMove),
-        ("nativePassMouseButton", HookId::NativePassMouseButton),
-        ("nativePassMouseWheel", HookId::NativePassMouseWheel),
-        ("nativePassKeyEvent", HookId::NativePassKeyEvent),
-        ("nativePassText", HookId::NativePassText),
+        ("nativePassMouseMove", sym(HookId::NativePassMouseMove)),
+        ("nativePassMouseButton", sym(HookId::NativePassMouseButton)),
+        ("nativePassMouseWheel", sym(HookId::NativePassMouseWheel)),
+        ("nativePassKeyEvent", sym(HookId::NativePassKeyEvent)),
+        ("nativePassText", sym(HookId::NativePassText)),
         (
             "syncTextboxTextAndCursorPosition2",
-            HookId::SyncTextboxTextAndCursorPosition2,
+            sym(HookId::SyncTextboxTextAndCursorPosition2),
         ),
-        ("updateKeyboardSize", HookId::UpdateKeyboardSize),
+        ("updateKeyboardSize", sym(HookId::UpdateKeyboardSize)),
     ];
     set_input_natives(
-        sym(input[0].1),
-        sym(input[1].1),
-        sym(input[2].1),
-        sym(input[3].1),
-        sym(input[4].1),
-        sym(input[5].1),
-        sym(input[6].1),
+        input[0].1, input[1].1, input[2].1, input[3].1, input[4].1, input[5].1, input[6].1,
     );
     let pass_input = sym(HookId::NativePassInput);
     set_pass_input_native(pass_input);
@@ -1341,8 +1335,8 @@ pub fn arm(lib: tonic_linker_sys::Library) -> Vec<&'static str> {
         sym(HookId::NativeSetGamepadSupportedMotionWithGamepadType),
     );
     let mut missing = Vec::new();
-    for (name, hook) in input {
-        if sym(hook).is_null() {
+    for (name, address) in input {
+        if address.is_null() {
             missing.push(name);
         }
     }

@@ -6,9 +6,11 @@
 //!
 //! Checks:
 //! * ELF architecture is supported and matches the ABI path / host (install).
-//! * Imports resolve through `symtab::build` minus sibling `.so` exports; any
-//!   strong `unprovidable` import fails, while weak/stub/beyond-stub counts are
-//!   reported.
+//! * Imports resolve through `symtab::build` minus the transitive
+//!   `DT_NEEDED` closure's sibling `.so` exports on matching host
+//!   architectures; any strong `unprovidable` import fails, while
+//!   weak/stub/beyond-stub counts are reported. Cross-arch audits skip the
+//!   host symbol table rather than applying the wrong ABI's overrides.
 //! * `roblox_abi::preflight_exports` requires every `Required` JNI hook and
 //!   reports missing `Optional` hooks.
 //! * `PT_LOAD` `p_align` validity, `DT_RELR` presence, readable engine version,
@@ -18,7 +20,7 @@
 use crate::elf::{self, Binding, ElfMetadata, Imports};
 use crate::roblox_abi;
 use crate::update::engine;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -64,6 +66,7 @@ pub struct LibraryReport {
     pub tls_reserve: Option<u64>,
     pub tls_headroom_percent: Option<f64>,
     pub version: Option<String>,
+    pub symtab_checked: bool,
     pub imports_total: usize,
     pub strong_unprovidable: usize,
     pub weak_unprovidable: usize,
@@ -95,6 +98,7 @@ impl LibraryReport {
             tls_reserve: None,
             tls_headroom_percent: None,
             version: None,
+            symtab_checked: false,
             imports_total: 0,
             strong_unprovidable: 0,
             weak_unprovidable: 0,
@@ -163,7 +167,7 @@ impl AuditReport {
         }
         for lib in &self.libraries {
             println!(
-                "[audit] {}: abi={} machine={} version={} load_align={}..{} dt_relr={} tls_memsz={} tls_align={} tls_headroom={} imports={} (tonic={} host={} stub={} beyond_stub={}) unprovidable={} strong, {} weak",
+                "[audit] {}: abi={} machine={} version={} load_align={}..{} dt_relr={} tls_memsz={} tls_align={} tls_headroom={} imports={} (tonic={} host={} stub={} beyond_stub={}) unprovidable={} strong, {} weak symtab={}",
                 lib.source,
                 lib.abi.as_deref().unwrap_or("unknown"),
                 lib.machine
@@ -189,6 +193,11 @@ impl AuditReport {
                 lib.beyond_stub,
                 lib.strong_unprovidable,
                 lib.weak_unprovidable,
+                if lib.symtab_checked {
+                    "checked"
+                } else {
+                    "skipped (cross-arch)"
+                },
             );
             if !lib.missing_required_hooks.is_empty() {
                 println!(
@@ -252,6 +261,7 @@ fn library_json(lib: &LibraryReport) -> serde_json::Value {
         "tls_reserve": lib.tls_reserve,
         "tls_headroom_percent": lib.tls_headroom_percent,
         "version": &lib.version,
+        "symtab_checked": lib.symtab_checked,
         "imports_total": lib.imports_total,
         "strong_unprovidable": lib.strong_unprovidable,
         "weak_unprovidable": lib.weak_unprovidable,
@@ -326,7 +336,7 @@ fn is_shared_object(name: &str) -> bool {
 #[derive(Default)]
 struct ArchiveGroup {
     library: Option<Vec<u8>>,
-    siblings: Vec<Vec<u8>>,
+    siblings: BTreeMap<String, Vec<u8>>,
 }
 
 type ArchiveGroups = BTreeMap<String, ArchiveGroup>;
@@ -335,7 +345,7 @@ struct Candidate {
     source: String,
     abi_hint: Option<String>,
     library: Vec<u8>,
-    siblings: Vec<Vec<u8>>,
+    siblings: BTreeMap<String, Vec<u8>>,
 }
 
 fn read_limited<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>, String> {
@@ -419,7 +429,8 @@ fn scan_zip_entries<R: Read + std::io::Seek>(
                             .entry(abi.to_string())
                             .or_default()
                             .siblings
-                            .push(bytes);
+                            .entry(file.to_string())
+                            .or_insert(bytes);
                     }
                     Err(e) => {
                         issues.push(Issue::new("archive_read", format!("{label}!{name}: {e}")))
@@ -530,23 +541,28 @@ fn candidate_from_lib_dir(
             return None;
         }
     };
-    let mut sibling_paths: Vec<_> = std::fs::read_dir(dir)
+    let mut sibling_paths: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n != LIBRARY_FILE && is_shared_object(n))
+        .filter_map(|path| {
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name().and_then(|n| n.to_str())?.to_string();
+            if name == LIBRARY_FILE || !is_shared_object(&name) {
+                return None;
+            }
+            Some((name, path))
         })
         .collect();
-    sibling_paths.sort();
-    let mut siblings = Vec::new();
-    for path in sibling_paths {
+    sibling_paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut siblings = BTreeMap::new();
+    for (name, path) in sibling_paths {
         match read_library_bytes(&path) {
-            Ok(bytes) => siblings.push(bytes),
+            Ok(bytes) => {
+                siblings.insert(name, bytes);
+            }
             Err(e) => issues.push(Issue::new("io", e)),
         }
     }
@@ -576,26 +592,32 @@ fn discover(path: &Path) -> (Vec<Candidate>, Vec<Issue>) {
         if n == 4 && &head == b"\x7fELF" {
             match read_library_bytes(path) {
                 Ok(library) => {
-                    let mut siblings = Vec::new();
+                    let mut siblings = BTreeMap::new();
                     if let Some(parent) = path.parent() {
-                        let mut sibling_paths: Vec<_> = std::fs::read_dir(parent)
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                            .map(|entry| entry.path())
-                            .filter(|candidate| {
-                                candidate.as_path() != path
-                                    && candidate.is_file()
-                                    && candidate
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(is_shared_object)
-                            })
-                            .collect();
-                        sibling_paths.sort();
-                        for sibling in sibling_paths {
+                        let mut sibling_paths: Vec<(String, std::path::PathBuf)> =
+                            std::fs::read_dir(parent)
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .map(|entry| entry.path())
+                                .filter_map(|candidate| {
+                                    if candidate.as_path() == path || !candidate.is_file() {
+                                        return None;
+                                    }
+                                    let name =
+                                        candidate.file_name().and_then(|n| n.to_str())?.to_string();
+                                    if !is_shared_object(&name) {
+                                        return None;
+                                    }
+                                    Some((name, candidate))
+                                })
+                                .collect();
+                        sibling_paths.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (name, sibling) in sibling_paths {
                             match read_library_bytes(&sibling) {
-                                Ok(bytes) => siblings.push(bytes),
+                                Ok(bytes) => {
+                                    siblings.insert(name, bytes);
+                                }
                                 Err(e) => issues.push(Issue::new("io", e)),
                             }
                         }
@@ -727,7 +749,7 @@ fn inspect_candidate(candidate: Candidate, require_host: bool) -> LibraryReport 
             }
         };
 
-    if let Some(meta) = metadata {
+    if let Some(meta) = &metadata {
         report.machine = Some(meta.machine);
         report.elf_type = Some(meta.elf_type);
         report.abi = abi_for_machine(meta.machine).map(|abi| abi.to_string());
@@ -871,11 +893,38 @@ fn inspect_candidate(candidate: Candidate, require_host: bool) -> LibraryReport 
             }
         }
     }
-    for (index, sibling) in candidate.siblings.iter().enumerate() {
-        let sibling_label = format!("{} sibling .so #{index}", candidate.source);
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut visited_siblings: BTreeSet<String> = BTreeSet::new();
+    if let Some(meta) = &metadata {
+        for name in &meta.needed {
+            if candidate.siblings.contains_key(name) && visited_siblings.insert(name.clone()) {
+                pending.push_back(name.clone());
+            }
+        }
+    }
+    while let Some(name) = pending.pop_front() {
+        let Some(bytes) = candidate.siblings.get(&name) else {
+            continue;
+        };
+        let sibling_label = format!("{} sibling {name}", candidate.source);
+        match elf::read_metadata(&mut Cursor::new(bytes.as_slice())) {
+            Ok(meta) => {
+                for needed in meta.needed {
+                    if candidate.siblings.contains_key(&needed)
+                        && visited_siblings.insert(needed.clone())
+                    {
+                        pending.push_back(needed);
+                    }
+                }
+            }
+            Err(e) => issues.push(Issue::new(
+                "sibling_elf",
+                format!("{sibling_label}: ELF metadata: {e}"),
+            )),
+        }
         match (
-            elf::read_imports(&mut Cursor::new(sibling.as_slice())),
-            elf::read_exports(&mut Cursor::new(sibling.as_slice())),
+            elf::read_imports(&mut Cursor::new(bytes.as_slice())),
+            elf::read_exports(&mut Cursor::new(bytes.as_slice())),
         ) {
             (Ok(sibling_imports), Ok(sibling_exports)) => {
                 merge_imports(&mut imports, sibling_imports);
@@ -922,32 +971,38 @@ fn inspect_candidate(candidate: Candidate, require_host: bool) -> LibraryReport 
 
     let needs_symbol_table = library_symbols_ok || !imports.is_empty();
     if needs_symbol_table {
-        let table = crate::symtab::build(false, &imports);
-        let stats = table.totals();
         report.imports_total = imports.len();
-        report.tonic = stats.tonic;
-        report.host = stats.host;
-        report.stub = stats.stub;
-        report.beyond_stub = table.beyond_stub_table.len();
-        let unresolved = table.unprovidable;
-        for item in unresolved {
-            if all_exports.contains(&item.symbol) {
-                continue;
-            }
-            match item.binding {
-                Binding::Strong => {
-                    report.strong_unprovidable += 1;
-                    issues.push(Issue::new(
-                        "strong_unprovidable",
-                        format!(
-                            "{}: strong import {} is unprovidable ({})",
-                            candidate.source, item.symbol, item.why
-                        ),
-                    ));
+        if metadata
+            .as_ref()
+            .is_some_and(|meta| meta.machine == host_machine())
+        {
+            report.symtab_checked = true;
+            let table = crate::symtab::build(false, &imports);
+            let stats = table.totals();
+            report.tonic = stats.tonic;
+            report.host = stats.host;
+            report.stub = stats.stub;
+            report.beyond_stub = table.beyond_stub_table.len();
+            let unresolved = table.unprovidable;
+            for item in unresolved {
+                if all_exports.contains(&item.symbol) {
+                    continue;
                 }
-                Binding::Weak => {
-                    report.weak_unprovidable += 1;
-                    report.weak_unprovidable_names.push(item.symbol);
+                match item.binding {
+                    Binding::Strong => {
+                        report.strong_unprovidable += 1;
+                        issues.push(Issue::new(
+                            "strong_unprovidable",
+                            format!(
+                                "{}: strong import {} is unprovidable ({})",
+                                candidate.source, item.symbol, item.why
+                            ),
+                        ));
+                    }
+                    Binding::Weak => {
+                        report.weak_unprovidable += 1;
+                        report.weak_unprovidable_names.push(item.symbol);
+                    }
                 }
             }
         }
@@ -1073,6 +1128,7 @@ mod tests {
         assert!(lib.has_dt_relr);
         assert_eq!((lib.load_align_min, lib.load_align_max), (0x1000, 0x1000));
         assert!(lib.missing_required_hooks.is_empty());
+        assert!(lib.symtab_checked);
         assert!(
             !lib.missing_optional_hooks.is_empty(),
             "optional hooks absent from the fixture should be reported"
@@ -1082,6 +1138,7 @@ mod tests {
         let json = report.to_json();
         assert_eq!(json["ok"].as_bool(), Some(true));
         assert_eq!(json["libraries"][0]["version"], "2.749.0.1427");
+        assert_eq!(json["libraries"][0]["symtab_checked"].as_bool(), Some(true));
         assert!(json["libraries"].is_array());
         assert!(json["issues"].is_array());
 
@@ -1101,12 +1158,18 @@ mod tests {
         engine
             .strong_imports
             .push("tonic_sibling_only_export".to_string());
+        engine.needed.push("libsibling.so".to_string());
         let mut sibling = SyntheticElf::valid(SyntheticElf::host_machine());
         sibling
             .exports
             .push("tonic_sibling_only_export".to_string());
+        let mut unrelated = SyntheticElf::valid(SyntheticElf::host_machine());
+        unrelated
+            .strong_imports
+            .push("tonic_unrelated_sdk_bogus_import".to_string());
         let engine_bytes = engine.bytes();
         let sibling_bytes = sibling.bytes();
+        let unrelated_bytes = unrelated.bytes();
 
         let alone = dir.path().join("libroblox.so");
         write_at(&alone, &engine_bytes);
@@ -1122,9 +1185,11 @@ mod tests {
 
         let lib_entry = format!("lib/{abi}/libroblox.so");
         let sibling_entry = format!("lib/{abi}/libsibling.so");
+        let unrelated_entry = format!("lib/{abi}/libunrelated_sdk.so");
         let apk = apk_bytes(&[
             (lib_entry.as_str(), engine_bytes.as_slice()),
             (sibling_entry.as_str(), sibling_bytes.as_slice()),
+            (unrelated_entry.as_str(), unrelated_bytes.as_slice()),
         ]);
         let apk_path = dir.path().join("base.apk");
         write_at(&apk_path, &apk);
@@ -1138,7 +1203,10 @@ mod tests {
         assert!(xapk_report.ok(), "{}", xapk_report.summary());
 
         let split_dir = dir.path().join("split-set");
-        let base_apk = apk_bytes(&[(sibling_entry.as_str(), sibling_bytes.as_slice())]);
+        let base_apk = apk_bytes(&[
+            (sibling_entry.as_str(), sibling_bytes.as_slice()),
+            (unrelated_entry.as_str(), unrelated_bytes.as_slice()),
+        ]);
         let split_apk = apk_bytes(&[(lib_entry.as_str(), engine_bytes.as_slice())]);
         write_at(&split_dir.join("base.apk"), &base_apk);
         write_at(&split_dir.join("split_config.apk"), &split_apk);
@@ -1148,8 +1216,85 @@ mod tests {
         let extracted = dir.path().join("extracted").join(abi);
         write_at(&extracted.join("libroblox.so"), &engine_bytes);
         write_at(&extracted.join("libsibling.so"), &sibling_bytes);
+        write_at(&extracted.join("libunrelated_sdk.so"), &unrelated_bytes);
         let extracted_report = audit_lib_dir(&extracted);
         assert!(extracted_report.ok(), "{}", extracted_report.summary());
+    }
+
+    #[test]
+    fn needed_sibling_closure_includes_transitive_imports_and_fails_bad_strong_import() {
+        let dir = Scratch::new("needed-sibling");
+        let abi = crate::apk::HOST_ABI;
+        let mut engine = SyntheticElf::host_valid();
+        engine
+            .strong_imports
+            .push("tonic_transitive_sibling_export".to_string());
+        engine.needed.push("libparent.so".to_string());
+        let mut parent = SyntheticElf::valid(SyntheticElf::host_machine());
+        parent.needed.push("libbad_sibling.so".to_string());
+        let mut bad = SyntheticElf::valid(SyntheticElf::host_machine());
+        bad.exports
+            .push("tonic_transitive_sibling_export".to_string());
+        bad.strong_imports
+            .push("tonic_bad_sibling_strong_import".to_string());
+        let engine_bytes = engine.bytes();
+        let parent_bytes = parent.bytes();
+        let bad_bytes = bad.bytes();
+        let engine_entry = format!("lib/{abi}/libroblox.so");
+        let parent_entry = format!("lib/{abi}/libparent.so");
+        let bad_entry = format!("lib/{abi}/libbad_sibling.so");
+        let apk = apk_bytes(&[
+            (engine_entry.as_str(), engine_bytes.as_slice()),
+            (parent_entry.as_str(), parent_bytes.as_slice()),
+            (bad_entry.as_str(), bad_bytes.as_slice()),
+        ]);
+        let apk_path = dir.path().join("base.apk");
+        write_at(&apk_path, &apk);
+        let report = audit_path(&apk_path);
+        assert!(!report.ok());
+        assert!(
+            report.failure_codes().contains(&"strong_unprovidable"),
+            "{}",
+            report.summary()
+        );
+        assert!(
+            report.summary().contains("tonic_bad_sibling_strong_import"),
+            "{}",
+            report.summary()
+        );
+        assert!(
+            !report.summary().contains("tonic_transitive_sibling_export"),
+            "needed transitive export should resolve the engine import: {}",
+            report.summary()
+        );
+    }
+
+    #[test]
+    fn cross_arch_audit_skips_host_symtab_and_does_not_false_fail() {
+        let cross_machine = if host_machine() == MACHINE_X86_64 {
+            MACHINE_AARCH64
+        } else {
+            MACHINE_X86_64
+        };
+        let mut cross = SyntheticElf::valid(cross_machine);
+        cross.strong_imports.push("pthread_atfork".to_string());
+        cross.strong_imports.push("__tls_get_addr".to_string());
+        cross
+            .strong_imports
+            .push("tonic_cross_arch_only_symbol".to_string());
+        let dir = Scratch::new("cross-arch");
+        let path = dir.path().join("libroblox.so");
+        write_at(&path, &cross.bytes());
+        let report = audit_path(&path);
+        assert!(report.ok(), "{}", report.summary());
+        let lib = &report.libraries[0];
+        assert_eq!(lib.machine, Some(cross_machine));
+        assert!(!lib.symtab_checked);
+        assert_eq!(lib.strong_unprovidable, 0);
+        assert_eq!(
+            report.to_json()["libraries"][0]["symtab_checked"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1159,6 +1304,12 @@ mod tests {
             .exports
             .retain(|name| !name.contains("initializeNativeCode"));
         assert_failure("missing-hook", &missing_hook, "missing_required_hook");
+
+        let mut missing_core = SyntheticElf::host_valid();
+        missing_core
+            .exports
+            .retain(|name| !name.contains("nativeInitClientSettings"));
+        assert_failure("missing-core-hook", &missing_core, "missing_required_hook");
 
         let mut strong = SyntheticElf::host_valid();
         strong
